@@ -6,6 +6,7 @@ const sessionToken = tokenFromHash ?? sessionStorage.getItem('hivem1nd.session')
 history.replaceState({}, '', '/');
 let currentStep;
 let busy = false;
+let viewerOpening = false;
 // Every button that starts an action shows a spinner while the action runs, so none of them looks stuck.
 let busyButton = null;
 const painters = new Map();
@@ -79,13 +80,14 @@ async function api(path, { method = 'GET', body } = {}) {
 }
 function renderProgress(step) {
   elements.progress.replaceChildren();
-  for (let number = 1; number <= 4; number += 1) {
+  const total = step.total ?? 4;
+  for (let number = 1; number <= total; number += 1) {
     const item = el('li', number === step.number ? 'current' : number < step.number ? 'complete' : '');
-    item.append(el('span', 'visually-hidden', ui()['step' + number + 'Title']));
+    item.append(el('span', 'visually-hidden', ui()['step' + (total === 2 ? number + 1 : number) + 'Title']));
     if (number === step.number) item.setAttribute('aria-current', 'step');
     elements.progress.append(item);
   }
-  stepCount.textContent = ui().stepOfFour.replace('{step}', String(step.number));
+  stepCount.textContent = (total === 2 ? ui().stepOfTwo : ui().stepOfFour).replace('{step}', String(step.number));
 }
 function offer(title, body, { id, checked = false, disabled = false, badge = null } = {}) {
   const label = el('label', 'setup-offer' + (disabled ? ' relay-plus' : ''));
@@ -128,10 +130,25 @@ function renderLocation(step) {
   browse.addEventListener('click', () => browseFolder(input, browse));
   input.addEventListener('change', () => changeFolder(browse));
   path.append(icon('folder'), input, browse); field.append(label, path); elements.fields.append(field);
+  if (step.folderState) {
+    const state = el('div', 'o-state-note'); state.id = 'folder-state'; state.dataset.kind = step.folderState.kind;
+    state.setAttribute('role', 'status');
+    input.setAttribute('aria-describedby', 'folder-state');
+    input.setAttribute('aria-invalid', String(step.blocked === true));
+    const image = el('span', 'bullet-icon'); image.append(icon('folder'));
+    const copy = el('div'); copy.append(el('p', 'o-sn1', step.folderState.title), el('p', 'o-sn2', step.folderState.body));
+    state.append(image, copy); elements.fields.append(state);
+  }
   if (step.join) elements.fields.append(offer(step.join.title, step.join.body, { id: 'join-mind', checked: step.values.attach }));
   else if (step.legacy) elements.fields.append(offer(step.legacy.title, step.legacy.body, { id: 'migrate-legacy', checked: step.values.migrateLegacy }));
-  if (step.shortcut) elements.fields.append(offer(step.shortcut.title, '', { id: 'desktop-shortcut', checked: step.values.desktopShortcut }));
-  elements.fields.append(offer(step.relayPlus.title, step.relayPlus.body, { id: 'relay-plus', disabled: true, badge: step.relayPlus.badge }));
+  if (step.shortcut) {
+    if (step.total === 2) {
+      const label = el('label', 'o-shortcut');
+      const checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.id = 'desktop-shortcut'; checkbox.checked = step.values.desktopShortcut;
+      label.append(checkbox, el('span', '', step.shortcut.title)); elements.fields.append(label);
+    } else elements.fields.append(offer(step.shortcut.title, '', { id: 'desktop-shortcut', checked: step.values.desktopShortcut }));
+  }
+  if (step.relayPlus) elements.fields.append(offer(step.relayPlus.title, step.relayPlus.body, { id: 'relay-plus', disabled: true, badge: step.relayPlus.badge }));
 }
 async function reviewFolder() {
   render(await api('answer', { method: 'POST', body: { values: { mindPath: document.getElementById('mind-path').value.trim(), changeFolder: true, ...shortcutValue() } } }));
@@ -246,13 +263,27 @@ function render(step) {
   }
   if (step.id === 'location') renderLocation(step);
   if (step.id === 'service') renderService(step);
-  if (step.id === 'ready') renderReady(step);
+  if (step.id === 'ready' && step.total !== 2) renderReady(step);
+  if (step.id === 'ready' && step.total === 2) renderService(step);
+  elements['continue-button'].dataset.permanentDisabled = String(step.blocked === true);
+  elements['continue-button'].hidden = step.total === 2 && step.id !== 'location' && !step.failure && !(step.preview?.conflicts?.length);
   if (step.legacy?.confirmation) renderLegacyDialog(step);
   elements['step-title'].tabIndex = -1;
   if (previousId !== step.id) elements['step-title'].focus({ preventScroll: true });
   setBusy(busy);
 }
 async function runInstall() {
+  if (currentStep.busy) {
+    setBusy(true);
+    try {
+      while (currentStep.busy) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        render(await api('step'));
+      }
+      if (currentStep.total === 2) await openApp();
+    } finally { setBusy(false); }
+    return;
+  }
   if (currentStep.preview?.conflicts?.some(conflict => !document.querySelector('[data-conflict-path="' + CSS.escape(conflict.path) + '"] input:checked'))) return;
   const conflicts = Object.fromEntries([...elements.fields.querySelectorAll('[data-conflict-path]')].map(field => [field.dataset.conflictPath, field.querySelector('input:checked')?.value]));
   setBusy(true, elements['continue-button']); setError();
@@ -265,12 +296,27 @@ async function runInstall() {
   finally { await poll; setBusy(false); render(await api('step')); }
   // A failed step already explains itself in its own notice; the raw request error is shown only without one.
   if (failed && !currentStep.failure) throw failed;
+  if (currentStep.total === 2) await openApp();
+}
+
+async function openApp() {
+  if (viewerOpening || currentStep.id !== 'ready' || !currentStep.done || currentStep.result?.completed !== true || !currentStep.result.viewerUrl) return;
+  viewerOpening = true;
+  try {
+    const opened = await api('open', { method: 'POST', body: {} });
+    if (opened.viewerUrl) location.assign(opened.viewerUrl);
+  } catch (error) {
+    viewerOpening = false;
+    elements['continue-button'].hidden = false;
+    throw error;
+  }
 }
 elements['step-form'].addEventListener('submit', async event => {
   event.preventDefault(); if (busy || !elements['step-form'].reportValidity()) return;
   setBusy(true, elements['continue-button']); setError();
   try {
-    if (currentStep.id === 'ready') { const opened = await api('open', { method: 'POST', body: {} }); if (opened.viewerUrl) location.assign(opened.viewerUrl); }
+    if (currentStep.id === 'ready' && currentStep.total === 2) await openApp();
+    else if (currentStep.id === 'ready') { const opened = await api('open', { method: 'POST', body: {} }); if (opened.viewerUrl) location.assign(opened.viewerUrl); }
     else if (currentStep.id === 'service') await runInstall();
     else { render(await api('answer', { method: 'POST', body: { values: collectValues() } })); if (currentStep.id === 'service') await runInstall(); }
   } catch (error) { setError(error.message); }
@@ -283,4 +329,5 @@ elements['back-button'].addEventListener('click', async () => {
 try {
   render(await api('step'));
   if (currentStep.id === 'service' && !currentStep.failure) await runInstall();
+  if (currentStep.total === 2) await openApp();
 } catch (error) { setError(error.message); }

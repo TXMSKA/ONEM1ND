@@ -84,6 +84,18 @@ export function incomingMessage(thread, message, authoritative = false) {
 export const NEAR_BOTTOM_PX = 24;
 export const MESSAGE_WINDOW = 40;
 
+export function retainThreadViewport(thread, host, composer = null) {
+  if (!thread) return;
+  if (host && host.getAttribute('data-chat') === thread.chat?.id) {
+    thread.scrollTop = host.scrollTop;
+    updateNearBottom(thread, host);
+  }
+  if (composer && composer.getAttribute('data-chat') === thread.chat?.id) {
+    thread.composer = composer.value;
+    thread.composerSelection = [composer.selectionStart, composer.selectionEnd];
+  }
+}
+
 export function acknowledgeVisible(thread) {
   return [...thread.visibleIds].filter((id) => {
     const message = thread.messages.find((item) => item.id === id);

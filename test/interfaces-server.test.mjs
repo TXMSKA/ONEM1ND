@@ -87,7 +87,7 @@ test("wizard serves only allow-listed assets with security headers", async (cont
 });
 
 test("wizard serves the four-step board layout with authenticated assets",async context=>{
- const {server}=await start();context.after(()=>server.close());const script=await(await fetch(server.origin+'/app.js')).text();const styles=await(await fetch(server.origin+'/styles.css')).text();assert.match(script,/sessionStorage/);assert.match(script,/renderLocation/);assert.match(script,/renderService/);assert.match(script,/renderReady/);assert.doesNotMatch(script,/renderAgents|renderProjects|originKind|installMode/);assert.match(styles,/width:\s*640px/);assert.match(styles,/border-radius:\s*24px/);assert.match(styles,/--accent:\s*#ff2d55/);assert.match(styles,/\[hidden\]/);assert.match(styles,/@media/);
+ const {server}=await start();context.after(()=>server.close());const script=await(await fetch(server.origin+'/app.js')).text();const styles=await(await fetch(server.origin+'/styles.css')).text();assert.match(script,/sessionStorage/);assert.match(script,/renderLocation/);assert.match(script,/renderService/);assert.match(script,/renderReady/);assert.doesNotMatch(script,/renderAgents|renderProjects|originKind|installMode/);assert.match(styles,/width:\s*640px/);assert.match(styles,/--radius-panel:\s*18px/);assert.match(styles,/--accent:\s*#7b956e/);assert.match(styles,/\[hidden\]/);assert.match(styles,/@media/);
 });
 
 test("wizard serves only the four local Atkinson faces with a same-origin font policy", async context => {

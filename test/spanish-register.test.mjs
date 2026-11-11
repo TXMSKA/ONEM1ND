@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { helpText, runCli } from '../cli/index.mjs';
 import { text } from '../engine/texts.mjs';
 import { DICTIONARIES } from '../gui/app/i18n.mjs';
+import { START_COPY } from '../gui/app/start-copy.mjs';
 
 const ROOT = new URL('../', import.meta.url);
 
@@ -173,6 +174,7 @@ test('every Spanish source is read and holds no voseo and no tuteo', async () =>
     'the installer texts': [await installerCopy(), 100],
     'the terminal setup': [await terminalCopy(), 25],
     'the GUI source templates': [await guiSourceCopy('es'), 400],
+    'the conversation source templates': [Object.entries(START_COPY).map(([key, pair]) => [`START_COPY.${key}`, pair[1]]), 100],
     'the Void document sample': [await voidDocumentCopy(), 1],
     'the Void board sample': [await boardCopy(), 8],
     'the Genesis role': [await genesisCopy(), 8],
@@ -189,6 +191,18 @@ test('every Spanish source is read and holds no voseo and no tuteo', async () =>
 
 // M1ND is feminine in Spanish: an article, demonstrative or adjective that agrees with it is feminine too.
 const MASCULINE_M1ND = /(?<![\p{L}\p{N}_])(?:el|del|al|este|ese|aquel|un|otro|mismo|todo|ningún|cada)\s+M1ND(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])M1ND\s+(?:anterior\s+)?(?:\p{L}{3,}(?:ado|ido)s?|vacío)(?![\p{L}\p{N}_])/giu;
+
+test('no Spanish string names the Settings screen Configuración', async () => {
+  const setup = await copyTable('engine/setup.mjs', 'SETUP_COPY');
+  const entries = [
+    ...await installerCopy().then(list => list.filter(([where]) => !where.endsWith('.documentTitle'))),
+    ...await guiSourceCopy('es'),
+    ...Object.entries(setup.es).map(([key, value]) => [`engine/setup.mjs SETUP_COPY.es.${key}`, value]),
+    ...Object.entries(START_COPY).map(([key, values]) => [`gui/app/start-copy.mjs START_COPY.${key}`, Array.isArray(values) ? values[1] : values?.es]),
+  ];
+  const hits = entries.filter(([, value]) => /Configuración/.test(String(value ?? '')));
+  assert.deepEqual(hits.map(([where]) => where), []);
+});
 
 test('Spanish copy treats M1ND as feminine', async () => {
   const found = (value) => [...value.matchAll(MASCULINE_M1ND)].map((match) => match[0]);

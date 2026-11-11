@@ -16,6 +16,7 @@ import { openSync } from '../sync/store.mjs';
 import { convertMedia, webpPayload } from '../sync/media.mjs';
 import { clearResource, startResourceWatch } from './watch.mjs';
 import { readUnitState } from './state.mjs';
+import { prepareBoardCanvasRemoval } from './canvas.mjs';
 
 const ASSET_LIMIT = 10000000;
 const PNG_RAW_LIMIT = 32_000_000;
@@ -876,7 +877,7 @@ export async function readAttachments(context, id) {
   return { attached: [...(value.attached ?? [])], revision: loaded.revision };
 }
 
-export async function writeAttachments(context, id, input) {
+export async function writeAttachments(context, id, input, { status = 200 } = {}) {
   const found = await resourceOf(context, id);
   const file = bindingFile(context, id);
   const loaded = await loadBytes(file);
@@ -890,12 +891,13 @@ export async function writeAttachments(context, id, input) {
     updatedAt: clock(context),
   });
   const revision = hashBytes(bytes);
+  const result = { attached, revision };
   await commit(context, [record(file, loaded.revision, bytes)], [{
     name: 'editor.attachments.changed',
     resourceId: id,
     data: { resourceId: id, attached, revision },
-  }]);
-  return { attached, revision: hashBytes(bytes) };
+  }, { name: 'view.changed', data: { revision, collections: ['canvas'] } }], { status, body: result });
+  return result;
 }
 
 async function canonicalAttachments(context, list) {
@@ -2568,6 +2570,8 @@ async function removeBundlePlan(context, bundles, entries) {
     const file = indexFile(first.project), loaded = await loadBytes(file);
     if (loaded.bytes) entries.push(byteEntry(file, loaded.bytes, jsonBytes(removeIndex(parseJson(loaded.bytes), ids))));
   }
+  const boards = bundles.filter((bundle) => bundle.entry.kind === 'blueprint').map((bundle) => bundle.entry.id);
+  if (boards.length) entries.push(...await prepareBoardCanvasRemoval(context, boards));
 }
 
 function invalidateEditor(context, id) {
@@ -2589,6 +2593,9 @@ async function finishRemoval(context, bundles, library, entries, resourceIds, ki
   const undo = await prepareChangeUndo(context, { id, permission: 'editor.write', resourceIds, entries: unique, events: [...undoEvents,
     { name: 'view.changed', data: { collections: ['editors'], revision: id } }] });
   const events = [...kinds].map((kind) => libraryEvent(library, kind));
+  const layout = unique.find((entry) => entry.resource === 'user/gui/layout.json');
+  if (unique.some((entry) => entry.resource.startsWith('user/gui/canvas/'))) events.push({ name: 'view.changed', data: { revision: id, collections: ['canvas'] } });
+  if (layout) events.unshift({ name: 'layout.changed', data: { layout: JSON.parse(layout.afterBytes), revision: revisionOf(layout.afterBytes) } });
   for (const bundle of bundles) {
     events.push({ name: 'editor.removed', resourceId: bundle.entry.id, data: { resourceId: bundle.entry.id, changeId: id, undoUntil: undo.undoUntil } });
     const attached = (await readAttachments(context, bundle.entry.id)).attached;

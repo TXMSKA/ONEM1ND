@@ -1,4 +1,5 @@
 import { createOperation, request } from "./api.mjs";
+import { applyLookTokens } from "./looks.mjs";
 import { element, icon, labelDialog, labeledField, pathIcon } from "./components.mjs";
 import { cardinal, formatNumber, formatShortTime, formatWhen, limitsUsage, syncUsage } from "./i18n.mjs";
 import { encodeHomeQr } from "./qr.mjs";
@@ -328,9 +329,17 @@ function renderGeneral(document, model, t, actions) {
   const service = model.service ?? {};
   const looks = element(document, "div", { class: "settings-looks" });
   for (const look of LOOK_OPTIONS) {
-    const preview = renderLookPreview(document, look, model.look === look.id, actions.onLook);
+    const preview = renderLookPreview(document, { id: look.id, label: t(look.label) }, model.look === look.id, actions.onLook);
     preview.disabled = !model.canWrite;
     looks.append(preview);
+  }
+  for (const look of model.importedLooks ?? []) {
+    const label = model.language === "es" ? look.name?.es : look.name?.en;
+    const choice = renderLookPreview(document, { id: look.id, label: label || look.id, tokens: look.tokens }, model.look === look.id, actions.onLook);
+    choice.disabled = !model.canWrite;
+    const remove = settingsButton(document, "settings-look-remove", t("removeLook"), () => actions.onRemoveLook?.(look), !model.canWrite, true);
+    remove.setAttribute("data-look", look.id);
+    looks.append(element(document, "div", { class: "look-imported" }, choice, remove));
   }
   const language = element(document, "div", { class: "settings-segment" },
     choice(document, "language", "en", t("english"), model.language === "en", actions.onLanguage),
@@ -352,9 +361,27 @@ function renderGeneral(document, model, t, actions) {
   if (model.limits) relay.append(renderLimits(document, model, t));
   if (model.issues?.length) relay.append(renderIssues(document, model, t, actions));
   const coming = settingsButton(document, "relay-coming-soon", t("settingsComingSoon"), null, true);
+  const importLook = settingsButton(document, "settings-import-look", model.importing ? t("importingTheme") : t("importTheme"), actions.onImportLook,
+    !model.canWrite || model.importing, true, pathIcon(document, "M12 15V4M7 9l5-5 5 5M5 20h14"));
+  const lookNotes = [element(document, "div", { class: "settings-look-hints" },
+    element(document, "p", { class: "settings-hint", text: t("finalPreviewHint") }),
+    element(document, "p", { class: "settings-hint", text: t("importLookHint") }))];
+  // One line under the hints carries the import outcome: checking, refused, already there, or done.
+  if (model.importing) {
+    lookNotes.push(element(document, "p", { class: "settings-look-status", role: "status", "data-look-status": "importing", text: t("lookChecking", { file: model.lookFile || "ZIP" }) }));
+  } else if (model.lookError) {
+    lookNotes.push(element(document, "p", { class: "settings-look-status is-error", role: "alert", "data-look-error": "true" }, icon(document, "alert"), element(document, "span", { text: model.lookError })));
+  } else if (model.lookDuplicate) {
+    lookNotes.push(element(document, "div", { class: "settings-look-duplicate", "data-look-duplicate": "true" },
+      element(document, "p", { class: "settings-look-status", role: "status", text: t("lookDuplicate", { name: model.lookDuplicate }) }),
+      element(document, "div", { class: "settings-look-actions" },
+        settingsButton(document, "settings-look-replace", t("replaceLook"), actions.onReplaceLook, !model.canWrite),
+        settingsButton(document, "settings-look-keep", t("cancel"), actions.onKeepLook, false, true))));
+  } else if (model.lookNotice) {
+    lookNotes.push(element(document, "p", { class: "settings-look-status", role: "status", "data-look-notice": "true", text: model.lookNotice }));
+  }
   return element(document, "div", { class: "settings-columns" },
-    element(document, "div", { class: "settings-column" }, settingsSection(document, t("finalLook"), looks,
-      element(document, "p", { class: "settings-hint", text: t("finalPreviewHint") })),
+    element(document, "div", { class: "settings-column" }, settingsCard(document, t("finalLook"), importLook, looks, ...lookNotes),
     settingsSection(document, t("settingsLanguage"), language)),
     element(document, "div", { class: "settings-column" }, relay, renderHome(document, model, t, actions),
       settingsDisclosure(document, "settings-relay-plus", "Relay+", t("settingsComingSoon"), false, coming, element(document, "p", { text: t("settingsRelayPlus") })),
@@ -851,9 +878,11 @@ function homeFields(home) {
 }
 
 export const LOOK_OPTIONS = Object.freeze([
-  { id: 'modern', label: 'Modern' }, { id: 'high-contrast', label: 'Nocturne' },
-  { id: 'nebula', label: 'Nebula' }, { id: 'txmska', label: 'Waves' },
-  { id: 'coffee-cat', label: 'Toxic' }, { id: 'ntk', label: 'Kinetic' },
+  { id: 'modern', label: 'lookSalvia' }, { id: 'high-contrast', label: 'highContrast' },
+  { id: 'terminal', label: 'lookTerminal' },
+  { id: 'nocturne', label: 'lookNocturne' },
+  { id: 'nebula', label: 'lookNebula' }, { id: 'txmska', label: 'lookWaves' },
+  { id: 'coffee-cat', label: 'lookToxic' }, { id: 'ntk', label: 'lookKinetic' },
 ]);
 export const LOOK_IDS = Object.freeze(LOOK_OPTIONS.map((look) => look.id));
 export function renderLookPreview(document, look, selected, onChoose) {
@@ -861,8 +890,9 @@ export function renderLookPreview(document, look, selected, onChoose) {
     'data-action': `settings-look-${look.id}`,
     'aria-label': look.label, 'aria-pressed': String(selected), onclick: () => onChoose?.(look.id) });
   const preview = element(document, 'span', { class: 'look-preview', 'data-look': look.id, 'aria-hidden': 'true' });
+  const frame = element(document, 'span', { class: 'look-preview-frame' });
   preview.addEventListener('click', event => { if (button.disabled) return; event.stopPropagation?.(); onChoose?.(look.id); });
-  preview.append(element(document, 'span', { class: 'look-preview-bar' },
+  frame.append(element(document, 'span', { class: 'look-preview-bar' },
     element(document, 'span', { class: 'look-preview-mark' }),
     element(document, 'span', { class: 'look-preview-modes' })));
   const panels = element(document, 'span', { class: 'look-preview-panels' });
@@ -878,7 +908,9 @@ export function renderLookPreview(document, look, selected, onChoose) {
       style: 'width: ' + width + 'px; height: ' + height + 'px' }));
   }
   panels.append(side, map, inspector);
-  preview.append(panels);
+  frame.append(panels);
+  preview.append(frame);
+  if (look.tokens) applyLookTokens(preview, look.tokens);
   const label = element(document, 'span', { class: 'look-preview-name' },
     element(document, 'span', { class: 'look-preview-radio', 'aria-hidden': 'true' }), look.label);
   button.append(preview, label);

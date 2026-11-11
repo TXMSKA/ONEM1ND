@@ -189,8 +189,12 @@ export function toScreen(world, rect, view) {
 
 // The slop is in screen pixels: a fingertip needs more of it than a mouse pointer.
 export function hitNode(point, nodes, zoom, slop = 6) {
-  return [...nodes].reverse().find((node) =>
-    Math.hypot(point.x - node.x, point.y - node.y) <= node.radius + slop / zoom) ?? null;
+  return [...nodes].reverse().find((node) => {
+    if (!node.box) return Math.hypot(point.x - node.x, point.y - node.y) <= node.radius + slop / zoom;
+    const box = node.box, pad = slop / zoom;
+    if (box.round) return Math.hypot(point.x - box.x - box.w / 2, point.y - box.y - box.h / 2) <= Math.min(box.w, box.h) / 2 + pad;
+    return point.x >= box.x - pad && point.x <= box.x + box.w + pad && point.y >= box.y - pad && point.y <= box.y + box.h + pad;
+  }) ?? null;
 }
 
 export function marqueeIds(a, b, nodes) {
@@ -543,4 +547,69 @@ export function layoutClusters(clusters, saved = {}, focusedId = null, units = u
 // Flying the camera into a folder must not move that folder: a larger frame would cover the clusters beside it.
 export function clusterFrames(clusters, saved = {}, focusedId = null, units = undefined) {
   return layoutClusters(clusters, saved, focusedId, units).frames;
+}
+
+export function canvasDetail(zoom, far = false) {
+  return far ? zoom <= 0.78 : zoom < 0.7;
+}
+
+export function canvasCardBox(card, far = 0) {
+  const size = card.kind === 'agent' ? 64 : card.kind === 'note' ? 26 : 24;
+  const w = card.width + (size - card.width) * far;
+  const h = card.height + (size - card.height) * far;
+  return { x: card.x + (card.width - w) / 2, y: card.y + (card.height - h) / 2, w, h, round: far > 0.5 && card.kind !== 'note' };
+}
+
+export function canvasFrameBounds(members, anchor = { x: 0, y: 0 }) {
+  if (!members.length) return { x: anchor.x, y: anchor.y, w: 244, h: 160 };
+  const x = Math.min(...members.map(card => card.x)) - 24;
+  const y = Math.min(...members.map(card => card.y)) - 48;
+  return { x, y, w: Math.max(...members.map(card => card.x + card.width)) + 24 - x,
+    h: Math.max(...members.map(card => card.y + card.height)) + 24 - y };
+}
+
+// Placement runs only for a card without saved or in-progress coordinates. A saved origin is a valid drop.
+export function initialCanvasPositions(cards, layout = {}, current = {}) {
+  const placed = {};
+  const missing = [];
+  for (const card of cards) {
+    const saved = card.kind === 'agent' ? layout.nodes?.[card.id] : layout.cards?.[card.ref];
+    const point = current[card.id] ?? saved;
+    if (Number.isFinite(point?.x) && Number.isFinite(point?.y)) placed[card.id] = { x: point.x, y: point.y };
+    else missing.push(card);
+  }
+  const reserved = cards.filter(card => placed[card.id]).map(card => ({ ...card, ...placed[card.id] }));
+  let slot = 0;
+  for (const card of missing.sort(byId)) {
+    let next;
+    do {
+      next = { x: 28 + (slot % 4) * 244, y: 64 + Math.floor(slot / 4) * 180, w: card.width, h: card.height };
+      slot += 1;
+    } while (reserved.some(other => rectsOverlap({ x: next.x - 24, y: next.y - 24, w: next.w + 48, h: next.h + 48 },
+      { x: other.x, y: other.y, w: other.width, h: other.height })));
+    placed[card.id] = { x: next.x, y: next.y };
+    reserved.push({ ...card, ...placed[card.id] });
+  }
+  return placed;
+}
+
+export function straightCanvasRoute(a, b) {
+  const from = { x: a.x + a.w / 2, y: a.y + a.h / 2 };
+  const to = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+  const dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy) || 1;
+  const nx = dx / length, ny = dy / length;
+  const start = [from.x + nx * Math.min(a.w, a.h) / 2, from.y + ny * Math.min(a.w, a.h) / 2];
+  const end = [to.x - nx * Math.min(b.w, b.h) / 2, to.y - ny * Math.min(b.w, b.h) / 2];
+  const base = [end[0] - nx * 9, end[1] - ny * 9];
+  return { d: `M${start[0]} ${start[1]}L${end[0] - nx * 7} ${end[1] - ny * 7}`,
+    arrow: `M${end[0]} ${end[1]}L${base[0] - ny * 4.5} ${base[1] + nx * 4.5}L${base[0] + ny * 4.5} ${base[1] - nx * 4.5}Z`,
+    dot: `M${start[0] - 3} ${start[1]}a3 3 0 1 0 6 0a3 3 0 1 0-6 0Z`, start, mid: [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2] };
+}
+
+export function canvasRoutePoint(route, fraction) {
+  const values = route.d.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi).map(Number);
+  const t = Math.max(0, Math.min(1, fraction)), u = 1 - t;
+  if (route.d.includes('C')) return [0, 1].map(axis => u ** 3 * values[axis] + 3 * u ** 2 * t * values[axis + 2]
+    + 3 * u * t ** 2 * values[axis + 4] + t ** 3 * values[axis + 6]);
+  return [values[0] + (values[2] - values[0]) * t, values[1] + (values[3] - values[1]) * t];
 }

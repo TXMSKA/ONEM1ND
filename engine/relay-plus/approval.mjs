@@ -132,7 +132,25 @@ export function openApprovalEnvelope(envelope, privateKey, transcript) {
   }
 }
 
+// Approval is offered only when this runtime can generate, export, import and agree on X25519 keys.
+let x25519Probe;
+export function x25519Available() {
+  if (x25519Probe === undefined) {
+    let secret;
+    try {
+      const own = privateFromSeed(randomBytes(32));
+      const peer = generateKeyPairSync('x25519');
+      const raw = publicRaw(peer.privateKey);
+      secret = diffieHellman({ privateKey: own, publicKey: createPublicKey({ key: concat([SPKI, raw]), format: 'der', type: 'spki' }) });
+      x25519Probe = raw.length === 32 && secret.length === 32;
+    } catch { x25519Probe = false; }
+    zero(secret);
+  }
+  return x25519Probe;
+}
+
 export async function approverAvailable(client) {
+  if (!x25519Available()) return false;
   const result = await client.request('/v1/key-approvers/availability');
   return result?.available === true;
 }

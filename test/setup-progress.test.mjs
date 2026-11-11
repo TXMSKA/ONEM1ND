@@ -94,3 +94,26 @@ test('the starting row reports files done out of the total in the session langua
   assert.equal((await installation).completed, true);
   assert.equal((await session.getStep()).id, 'ready');
 });
+
+test('one-screen progress keeps two stages across a failed start and retry without a legacy row', async context => {
+  const root = await temporary(context), kitPath = path.join(root, 'kit'), homeDir = path.join(root, 'home'), mindPath = path.join(root, 'mind');
+  await mkdir(kitPath); await mkdir(homeDir);
+  await writeFile(path.join(kitPath, 'package.json'), JSON.stringify({ name: 'onem1nd', version: '1.0.0-beta.1', files: ['rules.md'] }));
+  await writeFile(path.join(kitPath, 'rules.md'), 'Rules.\n');
+  let starts = 0;
+  const session = await createSetupSession({ kitPath, homeDir, mindPath, cosmicPath: path.join(root, 'Cosmic'), hostname: 'TESTBOX', env: { PATH: '' },
+    language: 'en', oneScreenInstall: true, aclRunner: stubAclRunner(), serviceProtect: false, serviceSetup: true, serviceDryRun: false,
+    serviceRunner: async () => assert.fail('No login registration'), serviceQuery: async () => assert.fail('No login query'),
+    serviceStart: async () => { if (++starts === 1) throw Object.assign(new Error('listen EADDRINUSE: address already in use 127.0.0.1:49321'), { code: 'EADDRINUSE', port: 49321 }); return { viewerUrl: 'http://127.0.0.1:9/gui/viewer' }; } });
+  await session.answer({ mindPath }); await session.answer({ confirm: true });
+  assert.equal((await session.install()).completed, false);
+  const failed = await session.getStep();
+  assert.deepEqual([failed.id, failed.number, failed.total, failed.action, failed.back], ['service', 2, 2, 'Retry', false]);
+  assert.deepEqual(failed.progress.map(row => row.id), ['folder', 'registration', 'start', 'open']);
+  assert.equal(failed.progress.find(row => row.id === 'start').state, 'fail');
+  assert.equal((await session.install()).completed, true);
+  const ready = await session.getStep();
+  assert.deepEqual([ready.number, ready.total, ready.done], [2, 2, true]);
+  assert.equal(ready.progress.every(row => row.state === 'done'), true);
+  assert.equal(starts, 2);
+});

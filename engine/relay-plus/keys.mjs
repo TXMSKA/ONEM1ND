@@ -1,6 +1,7 @@
 ﻿import { createCipheriv, createDecipheriv, hkdfSync, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { CoreError } from '../service/identity.mjs';
 import { openPasswordEnvelope, PASSWORD_ALGORITHM } from './account-key.mjs';
+import { x25519Available } from './approval.mjs';
 import { readAccountKey, writeAccountKey } from './cosmic-keys/index.mjs';
 
 const PHRASE = 'QNT_PBKDF2_SHA256_AES256GCM_V1';
@@ -98,7 +99,7 @@ export function createRelayPlusKeys({ client, loadState, saveState, deviceId, mi
     const listed = await client.request('/v1/keys');
     const rows = Array.isArray(listed?.keys) ? listed.keys : [];
     let approval = false;
-    try {
+    if (x25519Available()) try {
       const result = await client.request('/v1/key-approvers/availability');
       approval = result?.available === true;
     } catch (error) {

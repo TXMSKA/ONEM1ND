@@ -21,6 +21,7 @@ import { ACCOUNT_CLIENTS, accountEnv, accountHome, accountList, accountsView, ad
 import { launchBoundary, validateRunsIn } from './runs-in.mjs';
 import { readUnitState, stateHeader, stateRunsIn } from './state.mjs';
 import { configureOwnedService } from './install.mjs';
+import { attachLooks } from './looks.mjs';
 import { applyClientConfigChanges, buildClientConfig, clientConfigPaths, readConfigBytes, restoreClientConfig } from '../relay/config.mjs';
 
 // The Settings contract is registered here so the existing bus also serves it.
@@ -501,7 +502,8 @@ export async function readMachineSettings(context, machine = context.paths.machi
     discoveryOffer: machine === context.paths.machine ? await discoveryOffer(ownerOf(context), { wait: !context.store.projectionCache }) : report?.discoveryOffer ?? null };
   if (section) fail(422, 'invalid_body', 'The Settings section is not valid.');
   const settingsBytes = await readBytes(context.store, absolute(context, 'user/gui/settings.json'));
-  return { settings: shared, revision: revisionOf(settingsBytes), selectedMachine: machine, readOnly, reportedAt: report?.reportedAt ?? null,
+  const attached = await attachLooks(context, shared);
+  return { settings: attached.settings, looks: attached.looks, revision: revisionOf(settingsBytes), selectedMachine: machine, readOnly, reportedAt: report?.reportedAt ?? null,
     service: report?.service ?? { machine, state: 'unknown', version: null, startedAt: null, startWithWindows: false, revision: null },
     locations: report?.locations ?? { mind: '', staging: '' } };
 }

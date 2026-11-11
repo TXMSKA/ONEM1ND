@@ -13,6 +13,7 @@ import { additionsForUnit } from './additions.mjs';
 import { gitRead } from './cluster-git.mjs';
 import { readApproval, requestApproval } from './approvals.mjs';
 import { classifyApprovalAction, ownsSessionExecution } from './adapters.mjs';
+import { readUnitState, stateHeader } from './state.mjs';
 
 import { FILE_DISPLAY_MAX as NATIVE_DISPLAY_MAX } from './approvals.mjs';
 
@@ -87,6 +88,8 @@ function scopePath(context, sessionId) {
 
 // This is an owner-only snapshot, never a request-supplied filesystem capability.
 export async function prepareLaunchScope(context, request) {
+  const state = await readUnitState(context, parseUnitId(request.unitId));
+  if (!state || stateHeader(state.bytes, 'removed') === 'true') fail('scope_unavailable', 'The agent is unavailable.');
   const choice = await clusterChoices(context, request.unitId);
   if (choice.ambiguous) fail('scope_unresolved', 'Choose a cluster before launching this agent.');
   const cluster = choice.clusterId ? await readCluster(context, choice.clusterId, { machine: context.paths.machine }) : null;
@@ -101,6 +104,7 @@ export async function prepareLaunchScope(context, request) {
   const permissions = repository ? (await import('./settings.mjs').then(module => module.readAgentPermissions(context))).filter(item => item.client === request.client) : [];
   const launchCwd = mapping?.localPath ?? directory;
   const scope = { id: randomUUID(), sessionId: request.id, attemptId: null, unitId: request.unitId,
+    workspaceRevision: stateHeader(state.bytes, 'workspace-revision'),
     clusterId: cluster?.id ?? null, clusterRevision: cluster?.revision ?? null, machine: context.paths.machine,
     repositoryId: repository?.id ?? null,
     launchCwd, launchCwdIdentity: await directoryIdentity(launchCwd),
@@ -140,16 +144,18 @@ export async function verifiedSessionScope(context) {
     || await context.adapters?.[scope.client]?.confirm?.({ unitId: scope.unitId, client: scope.client, nativeSessionId: scope.nativeSessionId, pid: scope.pid, executionId: scope.executionId, machine: scope.machine, sessionId: scope.sessionId }) !== true) {
     fail('scope_unavailable', 'The native scope binding is no longer owned.');
   }
-  const state = await import('./state.mjs').then(module => module.readUnitState(context, parseUnitId(scope.unitId)));
+  const state = await readUnitState(context, parseUnitId(scope.unitId));
   if (!state || /^removed:\s*true$/m.test(state.bytes.toString('utf8').split(/\r?\n\r?\n/)[0])) fail('scope_unavailable', 'The agent is unavailable.');
+  const choice = await clusterChoices(context, scope.unitId);
+  // Only a session launched in a cluster is tied to that cluster's choice; any session is tied to its workspace assignment.
+  if (scope.clusterId && (choice.ambiguous || choice.clusterId !== scope.clusterId) || stateHeader(state.bytes, 'workspace-revision') !== (scope.workspaceRevision ?? null)) fail('scope_unavailable', 'The assigned workspace changed.');
   if (scope.clusterId) {
-    const choice = await clusterChoices(context, scope.unitId);
     const cluster = choice.clusterId === scope.clusterId && await readCluster(context, scope.clusterId, { machine: scope.machine });
     // Write authority follows the agent's cluster and its link, checked below; a new member or a rename changes the
     // cluster's revision without changing what this session may write, so the revision alone does not revoke it.
     if (!cluster || choice.ambiguous) fail('scope_unavailable', 'The approved cluster changed.');
     const mapping = cluster.link.kind !== 'none' && await resolveClusterLink(context, cluster.link, scope.machine).catch(() => fail('scope_unavailable', 'The cluster link changed.'));
-    if (scope.writeRoots.length && (!mapping || !scope.writeRoots.some(root => pathKey(root.realPath) === pathKey(mapping.localPath)))) fail('scope_unavailable', 'The cluster link changed.');
+    if (Boolean(mapping) !== Boolean(scope.writeRoots.length) || scope.writeRoots.length && !scope.writeRoots.some(root => pathKey(root.realPath) === pathKey(mapping.localPath))) fail('scope_unavailable', 'The cluster link changed.');
   }
   const additions = await additionsForUnit(context, scope.unitId);
   scope.contentScope.additionIds = scope.contentScope.additionIds.filter(id => additions.some(item => item.record.id === id));

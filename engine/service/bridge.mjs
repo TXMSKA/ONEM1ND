@@ -11,6 +11,7 @@ import { bindManualAdditionContent } from '../relay/local-wake.mjs';
 import { verifiedSessionScope } from './file-access.mjs';
 import { callLocalTool, localToolNames } from './mcp.mjs';
 import { readUnitState } from './state.mjs';
+import { mayCreateTeam } from './conversations.mjs';
 import { assertPlanActor, ingestPlanSignal, waitForPlanActor } from './runs.mjs';
 import { createRelay } from '../relay/store.mjs';
 
@@ -32,6 +33,7 @@ export async function bindLocalTools(context, registration) {
   // Only the lead of a cluster is offered plan_propose; the call itself checks the lead again.
   bound.localLead = !bound.localPlanBinding && Boolean(actor.unitId)
     && await import('./plans.mjs').then(({ leadClusterIds }) => leadClusterIds(bound, actor.unitId)).then(ids => ids.length > 0, () => false);
+  bound.localCreation = !bound.localPlanBinding && await mayCreateTeam(bound);
   const state = actor.unitId ? await readUnitState(bound, parseUnitId(actor.unitId)) : null;
   const role = plan?.role ?? state?.bytes.toString('utf8').match(/^role:\s*(\S+)/m)?.[1];
   const names = localToolNames(bound);

@@ -13,7 +13,7 @@ Read this file, open only the category the work touches, and from there only the
 - [containers](categories/containers.md): cards, panels and sections, lists and rows, tables.
 - [navigation](categories/navigation.md): top bar and mobile menu, side rail, tabs, breadcrumbs, in-page aids, pagination.
 - [overlays](categories/overlays.md): modal, drawer and sheet, popover, toast, tooltip, banners and consent, permission requests.
-- [states](categories/states.md): empty, loading, error, success, disabled, first use, not found.
+- [states](categories/states.md): empty, loading, error, success, disabled, first use, model output, not found.
 - [data-display](categories/data-display.md): dashboards, charts, metrics, dense tables, live values.
 - [media-and-icons](categories/media-and-icons.md): icons, images, video, fonts, brand marks, illustration and texture.
 - [motion](categories/motion.md): entrances, feedback, state transitions, scroll and storytelling, gestures, reduced motion.

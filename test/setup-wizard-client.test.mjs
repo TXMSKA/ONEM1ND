@@ -94,9 +94,10 @@ async function openWizard(step, routes, hivem1nd) { // Compatibility: browser st
   const document = createWizardDocument();
   const session = new Map([["hivem1nd.session", "test-token"]]); // Compatibility: browser storage and desktop bridge names remain stable.
   const calls = [];
+  const assigned = [];
   const source = await readFile(new URL("../gui/app.js", import.meta.url), "utf8");
   const start = new AsyncFunction("document", "location", "sessionStorage", "history", "fetch", "window", "CSS", "setTimeout", source);
-  await start(document, { hash: "#session=test-token", assign() {} },
+  await start(document, { hash: "#session=test-token", assign(url) { assigned.push(url); } },
     { getItem: (key) => session.get(key) ?? null, setItem: (key, value) => session.set(key, String(value)) }, { replaceState() {} },
     async (url, options = {}) => {
       const route = String(url).split("/api/v1/")[1];
@@ -105,7 +106,7 @@ async function openWizard(step, routes, hivem1nd) { // Compatibility: browser st
       const reply = handler ? await handler(options) : { data: step };
       return { ok: reply.error === undefined, status: reply.error ? 501 : 200, json: async () => reply };
     }, { hivem1nd }, { escape: (value) => String(value) }, (fn) => setTimeout(fn, 0)); // Compatibility: browser storage and desktop bridge names remain stable.
-  return { document, calls };
+  return { document, calls, assigned };
 }
 const spinnerIn = (node) => node.querySelector(".button-spinner");
 
@@ -367,3 +368,96 @@ function createWizardDocument() {
 }
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+const oneScreenLocation = {
+  ...locationStep, number: 1, total: 2, back: false, action: 'Install', legacy: undefined, relayPlus: undefined,
+  values: { mindPath: 'C:/M1ND', desktopShortcut: true },
+  shortcut: { title: 'Add a shortcut to the desktop' },
+  folderState: { kind: 'missing', title: 'The folder will be created.', body: 'No folder exists at this path yet.' },
+  ui: { ...locationStep.ui, stepOfTwo: 'Step {step} of 2' },
+};
+
+test('one-screen client shows two stages, the folder explanation and a plain shortcut checkbox', async () => {
+  const { document } = await openWizard(oneScreenLocation, {});
+  assert.equal(document.querySelector('.step-count').textContent, 'Step 1 of 2');
+  assert.equal(document.getElementById('progress').children.length, 2);
+  assert.equal(document.querySelector('.o-sn1').textContent, oneScreenLocation.folderState.title);
+  assert.equal(document.getElementById('mind-path').getAttribute('aria-describedby'), 'folder-state');
+  assert.equal(document.getElementById('desktop-shortcut').parent.className, 'o-shortcut');
+  assert.equal(document.getElementById('back-button').hidden, true);
+  assert.equal(document.getElementById('migrate-legacy'), null);
+  assert.equal(document.getElementById('relay-plus'), null);
+});
+
+test('one-screen client blocks an earlier mind and re-enables Install after another folder is reviewed', async () => {
+  const blocked = { ...oneScreenLocation, blocked: true, folderState: { kind: 'older', title: 'Another version.', body: 'The Overseer can bring in the earlier data.' } };
+  const { document, calls } = await openWizard(blocked, { answer: async () => ({ data: oneScreenLocation }) });
+  assert.equal(document.getElementById('continue-button').disabled, true);
+  assert.equal(document.getElementById('mind-path').disabled, false);
+  assert.equal(document.getElementById('mind-path').getAttribute('aria-invalid'), 'true');
+  await document.getElementById('mind-path').listeners.get('change')[0]();
+  assert.equal(document.getElementById('continue-button').disabled, false);
+  assert.equal(calls.at(-1).body.values.changeFolder, true);
+});
+
+test('one-screen client installs once and opens verified completion automatically without a ready summary', async () => {
+  const ready = { ...oneScreenLocation, id: 'ready', number: 2, done: true, fields: [], progress: [],
+    result: { completed: true, viewerUrl: 'http://127.0.0.1:9/gui/viewer' } };
+  let current = oneScreenLocation;
+  const { document, calls, assigned } = await openWizard(current, {
+    step: async () => ({ data: current }),
+    answer: async () => { current = { ...oneScreenLocation, id: 'service', number: 2, fields: [], progress: [], preview: { conflicts: [] } }; return { data: current }; },
+    install: async () => { current = ready; return { data: ready.result }; },
+    open: async () => ({ data: { viewerUrl: ready.result.viewerUrl } }),
+  });
+  await document.getElementById('step-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(calls.filter(call => call.route === 'install').length, 1);
+  assert.equal(calls.filter(call => call.route === 'open').length, 1);
+  assert.deepEqual(assigned, [ready.result.viewerUrl]);
+  assert.equal(document.querySelector('.setup-summary'), null);
+  assert.equal(document.getElementById('continue-button').hidden, true);
+  assert.deepEqual(calls.find(call => call.route === 'answer').body.values, { mindPath: 'C:/M1ND', desktopShortcut: true });
+});
+
+test('one-screen client opens a completed checkpoint once and never opens an incomplete result', async () => {
+  const ready = { ...oneScreenLocation, id: 'ready', number: 2, done: true, progress: [], result: { completed: true, viewerUrl: 'http://127.0.0.1:9/gui/viewer' } };
+  const complete = await openWizard(ready, { open: async () => ({ data: { opened: true, viewerUrl: null } }) });
+  assert.equal(complete.calls.filter(call => call.route === 'open').length, 1);
+  assert.equal(complete.calls.some(call => call.route === 'install'), false);
+  const incomplete = await openWizard({ ...ready, result: { ...ready.result, completed: false } }, {});
+  assert.equal(incomplete.calls.some(call => call.route === 'open'), false);
+});
+
+test('one-screen client retains a retry action when opening the completed app fails', async () => {
+  const ready = { ...oneScreenLocation, id: 'ready', number: 2, done: true, progress: [], result: { completed: true, viewerUrl: 'http://127.0.0.1:9/gui/viewer' } };
+  let attempts = 0;
+  const result = await openWizard(ready, { open: async () => ++attempts === 1 ? { error: { message: 'The app could not open.' } } : { data: { opened: true } } });
+  assert.equal(result.document.getElementById('status-message').textContent, 'The app could not open.');
+  assert.equal(result.document.getElementById('continue-button').hidden, false);
+  await result.document.getElementById('step-form').listeners.get('submit')[0]({ preventDefault() {} });
+  assert.equal(attempts, 2);
+});
+
+test('one-screen client reopening an active installation polls it without submitting another install', async () => {
+  const ready = { ...oneScreenLocation, id: 'ready', number: 2, done: true, progress: [], result: { completed: true, viewerUrl: 'http://127.0.0.1:9/gui/viewer' } };
+  const active = { ...oneScreenLocation, id: 'service', number: 2, busy: true, progress: [], fields: [], preview: { conflicts: [] } };
+  let reads = 0;
+  const result = await openWizard(active, {
+    step: async () => ({ data: ++reads === 1 ? active : ready }),
+    install: async () => assert.fail('An active installation must not be submitted again'),
+    open: async () => ({ data: { opened: true } }),
+  });
+  assert.equal(result.calls.filter(call => call.route === 'open').length, 1);
+  assert.equal(result.calls.some(call => call.route === 'install'), false);
+  assert.equal(result.document.getElementById('step-form').getAttribute('aria-busy'), 'false');
+});
+
+test('one-screen client cancelling Browse keeps the folder and shortcut choice without advancing', async () => {
+  const result = await openWizard(oneScreenLocation, { browse: async () => ({ data: { path: null } }) });
+  result.document.getElementById('desktop-shortcut').checked = false;
+  await result.document.getElementById('browse-folder').listeners.get('click')[0]();
+  assert.equal(result.document.getElementById('mind-path').value, 'C:/M1ND');
+  assert.equal(result.document.getElementById('desktop-shortcut').checked, false);
+  assert.equal(result.document.getElementById('continue-button').disabled, false);
+  assert.equal(result.calls.some(call => call.route === 'answer' || call.route === 'install'), false);
+});

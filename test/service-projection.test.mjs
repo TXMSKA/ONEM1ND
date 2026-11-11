@@ -19,6 +19,48 @@ import { dispose, makeCoreFixture } from './core-fixture.mjs';
 
 const NOW = Date.parse('2026-10-10T12:00:00.000Z');
 
+test('connection projection preserves typed semantics and omits corrupt endpoints without exposing them to phone or agents', async t => {
+  const fixture = await mind(t), context = { ...serviceContext(fixture), principal: { audience: 'desktop' } };
+  const { createCanvasCard } = await import('../engine/service/canvas.mjs');
+  const { createCanvasConnection } = await import('../engine/service/canvas-connections.mjs');
+  for (const name of ['one', 'two']) await writeFile(path.join(context.paths.mind, `user/state/${name}.md`), stateFile({ unit: name, 'unit-id': `root:${name}`, role: 'executor', state: 'out', machine: 'DESKTOP' }));
+  const note = await createCanvasCard(context, { kind: 'note', title: 'Private context', text: 'Attached text.' });
+  const contextEdge = await createCanvasConnection(context, { from: 'agent:root:one', to: note.ref, kind: 'context' });
+  await createCanvasConnection(context, { from: 'agent:root:one', to: 'agent:root:two', kind: 'handoff' });
+  const view = await readProjection(context);
+  assert.deepEqual(view.canvas.connections.map(connection => connection.kind).sort(), ['context', 'handoff']);
+  const file = path.join(context.paths.mind, `user/gui/canvas/connections/${contextEdge.id}.json`), record = JSON.parse(await readFile(file));
+  await writeFile(file, JSON.stringify({ ...record, to: `note:${randomUUID()}` }));
+  const after = await readProjection(context);
+  assert.deepEqual(after.canvas.connections.map(connection => connection.kind), ['handoff']);
+  assert.ok(after.issues.some(issue => issue.path.endsWith(`${contextEdge.id}.json`)));
+  for (const audience of ['phone', 'agent']) {
+    const scoped = await readProjection({ ...context, principal: { audience, unitId: 'root:one' } });
+    assert.equal(JSON.stringify(scoped.canvas).includes(note.title), false);
+    assert.equal(Object.hasOwn(scoped.canvas, 'connections'), false);
+  }
+});
+
+test('typed canvas projection adapts old layouts, omits dangling groups and keeps note text private to desktop', async t => {
+  const fixture = await mind(t), context = { ...serviceContext(fixture), principal: { audience: 'desktop' } };
+  const { createCanvasCard, createCanvasGroup } = await import('../engine/service/canvas.mjs');
+  const card = await createCanvasCard(context, { kind: 'note', title: 'Plan', text: 'Private canvas context.' });
+  const group = await createCanvasGroup(context, { title: 'Frame', members: [card.ref] });
+  const desktop = await readProjection(context);
+  assert.equal(desktop.canvas.cards[0].text, 'Private canvas context.');
+  assert.equal(desktop.canvas.groups[0].id, group.id);
+  assert.deepEqual(desktop.layout.cards, {}); assert.deepEqual(desktop.layout.nodes, {});
+  assert.deepEqual(desktop.groups, []);
+  for (const audience of ['agent', 'phone']) assert.deepEqual((await readProjection({ ...context, principal: { audience, unitId: 'root:executor' } })).canvas, { cards: [], groups: [] });
+  const file = path.join(context.paths.mind, `user/gui/canvas/groups/${group.id}.json`);
+  const record = JSON.parse(await readFile(file));
+  record.members = [`board:${card.id}`];
+  await writeFile(file, JSON.stringify(record));
+  const malformed = await readProjection(context);
+  assert.deepEqual(malformed.canvas.groups, []);
+  assert.ok(malformed.issues.some(issue => issue.path.endsWith(`${group.id}.json`)));
+});
+
 function stateFile(fields, body = 'Ready.\n') {
   return `${Object.entries(fields).map(([key, value]) => `${key}: ${value}`).join('\n')}\n\n${body}`;
 }
@@ -908,11 +950,11 @@ test('Send to agent persists separately from theme and language', async (t) => {
   await assert.rejects(patchSettings(context, { sendToAgent: 'false', expectedRevision: revisionOf(await readFile(file)) }), { code: 'invalid_body' });
 });
 
-test('all six looks persist while existing high-contrast remains compatible', async (t) => {
+test('every look persists and an existing high-contrast value stays valid', async (t) => {
   const fixture = await mind(t);
   const context = serviceContext(fixture);
   let revision = null;
-  for (const look of ['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk']) {
+  for (const look of ['modern', 'high-contrast', 'terminal', 'nocturne', 'nebula', 'txmska', 'coffee-cat', 'ntk']) {
     await patchSettings(context, { look, expectedRevision: revision });
     const file = path.join(fixture.paths.mind, 'user', 'gui', 'settings.json');
     const bytes = await readFile(file);

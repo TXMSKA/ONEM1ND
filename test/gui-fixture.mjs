@@ -35,7 +35,7 @@ const CLUSTER_ROLES = new Set(["executor", "overlord", ...PRESET_ROLES, "custom"
 const ROLES = new Set(["overseer", "adjutant", "executive", "overlord", "executor", "incubator", "genesis", "master", ...PRESET_ROLES, "custom"]);
 const DESKTOP_CAPS = ["read", "chat.post", "chat.manage", "mailbox.read", "approval.answer", "grant.revoke", "task.status", "task.undo", "unit.create", "unit.connect", "session.start", "session.stop", "layout.write", "settings.write", "home.manage", "editor.read", "editor.write", "comment.write", "proposal.answer", "asset.write", "watch", "viewer.write"];
 const PHONE_CAPS = ["read", "chat.post", "master.read", "approval.answer", "task.accept", "task.send-back"];
-const APP_FILES = ["index.html", "favicon.svg", "main.mjs", "api.mjs", "stream.mjs", "state.mjs", "i18n.mjs", "styles.css", "components.mjs", "lists.mjs", "map-geometry.mjs", "map.mjs", "hierarchy.mjs", "chats.mjs", "chat-media.mjs", "inspector.mjs", "actions.mjs", "settings.mjs", "qr.mjs", "qr-render.mjs", "phone.mjs", "embed.mjs", "embedded-apps.mjs", "markup.mjs", "start-api.mjs", "start-copy.mjs", "cluster-geometry.mjs", "clusters.mjs", "plan-view.mjs", "session-work.mjs", "plan-controller.mjs", "queue.mjs", "add-api.mjs", "add-view.mjs", "add-controller.mjs", "atkinson-400.woff2", "atkinson-400-italic.woff2", "atkinson-700.woff2", "atkinson-700-italic.woff2"];
+const APP_FILES = ["index.html", "favicon.svg", "main.mjs", "api.mjs", "stream.mjs", "state.mjs", "i18n.mjs", "styles.css", "components.mjs", "lists.mjs", "workspace.mjs", "conversation-list.mjs", "map-geometry.mjs", "map.mjs", "router.mjs", "canvas-model.mjs", "hierarchy.mjs", "chats.mjs", "chat-media.mjs", "inspector.mjs", "actions.mjs", "settings.mjs", "qr.mjs", "qr-render.mjs", "phone.mjs", "embed.mjs", "embedded-apps.mjs", "markup.mjs", "looks.mjs", "start-api.mjs", "start-copy.mjs", "cluster-geometry.mjs", "clusters.mjs", "plan-view.mjs", "session-work.mjs", "plan-controller.mjs", "queue.mjs", "add-api.mjs", "add-view.mjs", "add-controller.mjs", "atkinson-400.woff2", "atkinson-400-italic.woff2", "atkinson-700.woff2", "atkinson-700-italic.woff2"];
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 class HttpError extends Error {
@@ -556,7 +556,7 @@ async function loadTasks(fx, byId, issues) {
           revision: sha256(bytes),
           request: section(parsed.body, "Request"),
           report,
-          undoAvailable: false,
+          undoAvailable: fx.taskUndo?.has(id) === true,
           file,
         });
       } catch {
@@ -1411,7 +1411,7 @@ async function mutate(fx, request, route, body, principal, requestId) {
     const prepared = await route.prepare(body, principal, key);
     await fixtureTouchHistory(fx, prepared, principal);
     await fixtureTouchLibrary(fx, prepared);
-    const response = prepared.status === 204 ? null : success(fx, prepared.data, requestId, planCursor(fx, prepared.events.length), prepared.sync ?? "local");
+    const response = prepared.status === 204 ? null : success(fx, prepared.data, requestId, planCursor(fx, route.homeGrant ? 0 : prepared.events.length), prepared.sync ?? "local");
     const createdAt = clock(fx).toISOString();
     const expiresAt = new Date(fx.nowMs + DAY_MS).toISOString();
     if (route.runtime) {
@@ -2122,7 +2122,7 @@ function validateSettings(body) {
   requireKeys(body, ["expectedRevision"]);
   if (!("look" in body) && !("language" in body) && !("sendToAgent" in body)) throw new HttpError(422, "invalid_body", "The request body is not valid.");
   if ("sendToAgent" in body && typeof body.sendToAgent !== "boolean") throw new HttpError(422, "invalid_body", "Send to agent must be a boolean.");
-  if ("look" in body && !["modern", "high-contrast", "nebula", "txmska", "coffee-cat", "ntk"].includes(body.look)) throw new HttpError(422, "invalid_body", "The request body is not valid.");
+  if ("look" in body && !["modern", "high-contrast", "terminal", "nocturne", "nebula", "txmska", "coffee-cat", "ntk"].includes(body.look)) throw new HttpError(422, "invalid_body", "The request body is not valid.");
   if ("language" in body && !["en", "es"].includes(body.language)) throw new HttpError(422, "invalid_body", "The request body is not valid.");
   revisionField(body.expectedRevision);
 }
@@ -3980,7 +3980,7 @@ function validateViewer(body) {
   requireObject(body, ["look", "language", "dirty"]);
   const present = ["look", "language", "dirty"].filter((key) => body[key] !== undefined);
   if (!present.length) throw new HttpError(422, "invalid_body", "The viewer change is empty.");
-  if (body.look !== undefined && body.look !== null && !["modern", "high-contrast", "nebula", "txmska", "coffee-cat", "ntk"].includes(body.look)) throw new HttpError(422, "invalid_body", "The look is not valid.");
+  if (body.look !== undefined && body.look !== null && !["modern", "high-contrast", "terminal", "nocturne", "nebula", "txmska", "coffee-cat", "ntk"].includes(body.look)) throw new HttpError(422, "invalid_body", "The look is not valid.");
   if (body.language !== undefined && body.language !== null && !["en", "es"].includes(body.language)) throw new HttpError(422, "invalid_body", "The language is not valid.");
   if (body.dirty !== undefined && typeof body.dirty !== "boolean") throw new HttpError(422, "invalid_body", "The dirty flag is not valid.");
 }
@@ -5424,7 +5424,7 @@ async function handleAuth(fx, request, response, audience, path, requestId) {
     const hostOrigin = body.embedded ? canonicalOrigin(body.hostOrigin) : null;
     if (body.embedded && !hostOrigin) throw new HttpError(422, "invalid_host_origin", "The host origin is not valid.");
     if (!body.embedded && body.hostOrigin !== null) throw new HttpError(422, "invalid_host_origin", "The host origin is not valid.");
-    if (![null, "modern", "high-contrast", "nebula", "txmska", "coffee-cat", "ntk"].includes(body.look)) throw new HttpError(422, "invalid_body", "The look is not valid.");
+    if (![null, "modern", "high-contrast", "terminal", "nocturne", "nebula", "txmska", "coffee-cat", "ntk"].includes(body.look)) throw new HttpError(422, "invalid_body", "The look is not valid.");
     if (![null, "en", "es"].includes(body.language)) throw new HttpError(422, "invalid_body", "The language is not valid.");
     const viewer = createViewer(fx, { embedded: body.embedded, hostOrigin, look: body.look, language: body.language, audience: "desktop" });
     sendJson(response, 201, success(fx, {

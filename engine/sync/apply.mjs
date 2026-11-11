@@ -8,6 +8,9 @@ import { openLedger } from './limits.mjs';
 import { projectPathSet, resolveIncoming, targetKey } from './store.mjs';
 import { bindProjects, resolveAuthorized, withLocalChanges } from '../service/store.mjs';
 import { writeDurable } from './origin.mjs';
+import { validateCanvasBundle } from '../service/canvas.mjs';
+import { validateWorkspaceBundle } from '../service/clusters.mjs';
+import { stateUnitId } from '../service/state.mjs';
 
 const FUTURE_MS = 30000;
 const RESULT_FORMATS = new Set([
@@ -176,10 +179,23 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
     await chargeReceipt(ledger, decoded, packBytes, incoming.objects);
     return { status: 'pending', missing: incoming.missing, packHash: incoming.packHash };
   }
-  const prepared = decoded.changes.map((change) => {
+  const prepared = orderCanvasChanges(decoded.changes.map((change) => {
     const raw = change.operation === 'delete' ? null : incoming.objects.get(change.hash);
     return { change, raw, record: parseRecord(raw), headers: parseHeaders(raw) };
-  });
+  }));
+  const canvasTransactions = new Map();
+  for (const item of prepared) {
+    const id = item.change.transactionId ?? item.change.id;
+    const entries = canvasTransactions.get(id) ?? [];
+    entries.push({ target: item.change.target, bytes: item.raw, deleted: item.change.operation === 'delete' });
+    canvasTransactions.set(id, entries);
+  }
+  const canvasSnapshot = new Map();
+  for (const entries of canvasTransactions.values()) {
+    for (const entry of entries) canvasSnapshot.set(targetKey(entry.target), entry);
+    await validateCanvasBundle(sync, [...canvasSnapshot.values()], decoded.header.machine);
+    await validateWorkspaceBundle(sync, [...canvasSnapshot.values()], decoded.header.machine);
+  }
   if (prepared.some(item => item.change.target.kind === 'mind' && /^user\/(?:additions|features|knowledge)\//.test(item.change.target.path))) {
     const { validateAdditionBundle } = await import('../service/additions.mjs');
     await validateAdditionBundle(sync, prepared.map(item => ({ target: item.change.target, bytes: item.raw, deleted: item.change.operation === 'delete' })), decoded.header.machine);
@@ -222,6 +238,7 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
   }
   for (const item of prepared) await resolveTarget(sync.paths, item.change.target, { projects: resolvedProjects });
   const versions = await readVersions(sync);
+  const committedVersions = structuredClone(versions);
   const tombstones = new Set(await readGrantTombstones(sync));
   for (const item of prepared) {
     if (item.record?.format === 'hivem1nd-grant-revocation-result-v1' && item.record.grantId) tombstones.add(item.record.grantId); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -241,7 +258,7 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
     plans.push(planChange(item, localBytes, localVersion, located, tombstones));
     if (plans[plans.length - 1].version) versions.targets[key] = plans[plans.length - 1].version;
   }
-  const libraryGroups = new Set(prepared.filter((item) => item.change.transactionId && (item.change.target.path === 'docs/flows/library.json' || item.change.target.path.startsWith('user/additions/') || item.change.target.path.startsWith('user/gui/groups/'))).map((item) => item.change.transactionId));
+  const libraryGroups = new Set(prepared.filter((item) => item.change.transactionId && (item.change.target.path === 'docs/flows/library.json' || item.change.target.path.startsWith('user/additions/') || item.change.target.path.startsWith('user/gui/groups/') || item.change.target.path.startsWith('user/gui/canvas/') || item.change.target.path === 'user/gui/layout.json')).map((item) => item.change.transactionId));
   for (const id of libraryGroups) {
     const indexes = prepared.map((item, index) => item.change.transactionId === id ? index : -1).filter((index) => index >= 0);
     const loses = indexes.some((index) => plans[index].version?.id !== prepared[index].change.id
@@ -264,7 +281,8 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
   bindProjects(sync.store, resolvedProjects);
   let completed = 0;
   for (const group of groups) {
-    const versionBytes = Buffer.from(`${canonicalJson(versions)}\n`, 'utf8');
+    for (const [key, version] of group.versions) committedVersions.targets[key] = version;
+    const versionBytes = Buffer.from(`${canonicalJson(committedVersions)}\n`, 'utf8');
     const ops = [...group.ops];
     if (group.version) ops.push({ kind: 'write', file: versionPath(sync), bytes: versionBytes.toString('base64') });
     if (tombstones.size > 0) {
@@ -552,14 +570,50 @@ function groupPlans(prepared, plans) {
   const groups = new Map();
   prepared.forEach((item, index) => {
     const id = item.change.transactionId ?? item.change.id;
-    const group = groups.get(id) ?? { id, ops: [], events: [], version: false, changes: [] };
+    const group = groups.get(id) ?? { id, ops: [], events: [], version: false, changes: [], versions: [] };
     group.changes.push(item.change);
     group.ops.push(...plans[index].ops);
     group.events.push(...plans[index].events);
-    if (plans[index].version) group.version = true;
+    if (plans[index].version) { group.version = true; group.versions.push([targetKey(item.change.target), plans[index].version]); }
     groups.set(id, group);
   });
   return [...groups.values()];
+}
+
+function orderCanvasChanges(prepared) {
+  if (!prepared.some(item => item.change.target.kind === 'mind' && item.change.target.path.startsWith('user/gui/canvas/'))) return prepared;
+  const groups = new Map(), hashes = new Map(), creations = new Map();
+  for (const item of prepared) {
+    const id = item.change.transactionId ?? item.change.id;
+    const group = groups.get(id) ?? { items: [], dependencies: new Set() };
+    group.items.push(item); groups.set(id, group);
+    const key = targetKey(item.change.target);
+    if (item.change.hash) hashes.set(`${key}:${item.change.hash}`, id);
+    if (item.change.target.kind === 'mind' && item.change.baseHash === null && item.record?.deleted === false) creations.set(item.change.target.path, id);
+    if (item.change.target.kind === 'mind' && item.change.baseHash === null && item.raw && /^user\/(?:state|(?:projects|envs)\/[^/]+\/state)\/[^/]+\.md$/.test(item.change.target.path)) creations.set(`agent:${stateUnitId(item.raw, item.change.target.path)}`, id);
+  }
+  for (const [id, group] of groups) for (const item of group.items) {
+    const prior = hashes.get(`${targetKey(item.change.target)}:${item.change.baseHash}`);
+    if (prior && prior !== id) group.dependencies.add(prior);
+    const refs = [...(Array.isArray(item.record?.members) ? item.record.members : []), item.record?.from, item.record?.to];
+    const required = refs.filter(ref => typeof ref === 'string' && /^(note|board|repository):/.test(ref)).map(ref => `user/gui/canvas/cards/${ref.slice(ref.indexOf(':') + 1)}.json`);
+    required.push(...refs.filter(ref => typeof ref === 'string' && ref.startsWith('agent:')));
+    if (item.change.target.path === 'user/gui/layout.json') {
+      for (const ref of Object.keys(item.record?.cards ?? {})) required.push(`user/gui/canvas/cards/${ref.slice(ref.indexOf(':') + 1)}.json`);
+      for (const frame of Object.keys(item.record?.frames ?? {})) required.push(`user/gui/canvas/groups/${frame}.json`);
+    }
+    for (const target of required) {
+      const creator = creations.get(target);
+      if (creator && creator !== id) group.dependencies.add(creator);
+    }
+  }
+  const ordered = [], done = new Set();
+  while (done.size < groups.size) {
+    const ready = [...groups].find(([id, group]) => !done.has(id) && [...group.dependencies].every(dependency => done.has(dependency)));
+    if (!ready) throw new CoreError(422, 'invalid_canvas', 'The canvas transaction dependencies contain a cycle.');
+    done.add(ready[0]); ordered.push(...ready[1].items);
+  }
+  return ordered;
 }
 
 async function recordedChange(sync, change) {
@@ -572,6 +626,8 @@ async function validateClusterOperations(sync, ops) {
   const entries = ops.filter(op => ['write', 'remove'].includes(op.kind) && !op.conflict && insideRoot(sync.paths.mind, op.file))
     .map(op => ({ target: { kind: 'mind', path: path.relative(sync.paths.mind, op.file).replaceAll('\\', '/') },
       bytes: op.kind === 'write' ? Buffer.from(op.bytes, 'base64') : null, deleted: op.kind === 'remove' }));
+  await validateCanvasBundle(sync, entries);
+  await validateWorkspaceBundle(sync, entries);
   if (!entries.some(entry => entry.target.path.startsWith('user/gui/groups/'))) return;
   const { validateClusterBundle } = await import('../service/clusters.mjs');
   await validateClusterBundle(sync, entries);

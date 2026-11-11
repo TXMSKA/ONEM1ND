@@ -9,7 +9,7 @@ function fixture() {
   let covered = false, stageVisible = true, statusListener;
   const stage = { getBoundingClientRect: () => rect };
   const view = {
-    getComputedStyle: () => ({ getPropertyValue: name => ({ "--bg": " #07040a ", "--panel": " #110a0e ", "--text": " #f3e6ea ", "--body": " #d9c4ca ", "--line2": " rgba(255, 45, 85, 0.22) " }[name] ?? "") }),
+    getComputedStyle: () => ({ getPropertyValue: name => ({ "--bg": " #191c19 ", "--panel": " #222522 ", "--text": " #e6ebe6 ", "--body": " #b3b9b3 ", "--line2": " rgba(230, 235, 230, 0.24) " }[name] ?? "") }),
     addEventListener(name, listener) { listeners.set(name, listener); }, removeEventListener(name) { listeners.delete(name); },
     ResizeObserver: class { constructor(callback) { this.callback = callback; observers.push(this); } observe(node) { this.node = node; } disconnect() { this.disconnected = true; } },
   };
@@ -44,8 +44,8 @@ test("native bounds follow the stage, panels, resize, locale, colors and hidden 
   assert.equal(f.updates.at(-1).app, "blueprint");
   assert.deepEqual(f.updates.at(-1).bounds, { x: 13, y: 65, width: 1099, height: 699 });
   assert.equal(f.updates.at(-1).locale, "es");
-  assert.equal(f.updates.at(-1).tokens.background, "#07040a");
-  assert.equal(f.updates.at(-1).tokens.surface, "#110a0e");
+  assert.equal(f.updates.at(-1).tokens.background, "#191c19");
+  assert.equal(f.updates.at(-1).tokens.surface, "#222522");
   assert.equal(f.observers[0].node.getBoundingClientRect().width, 1100.5);
   const count = f.updates.length; syncEmbeddedApp(f.app); assert.equal(f.updates.length, count);
   f.setRect({ left: 12, top: 64, width: 744, height: 640 }); f.observers[0].callback();
@@ -92,6 +92,15 @@ test("only bridge stream events reach the native host and statuses stay app scop
   const event = { name: "app.bridge", envelope: { data: { app: "blueprint", name: "blueprint.changed", params: { location: "project", id: "board" } } } };
   forwardEmbeddedEvent(f.app, event); forwardEmbeddedEvent(f.app, { name: "view.changed" });
   assert.deepEqual(f.forwarded, [event]);
-  assert.equal(embeddedTokens(f.document).border, "rgba(255, 45, 85, 0.22)");
+  assert.equal(embeddedTokens(f.document).border, "rgba(230, 235, 230, 0.24)");
   f.app.disposed = true; disposeEmbeddedApps(f.app);
+});
+
+test('B06 conversation workspace assets are served by the production allowlist', async () => {
+  const { BROWSER_STATIC_FILES, serveStatic } = await import('../engine/service/http.mjs');
+  const { resolve } = await import('node:path');
+  for (const name of ['workspace.mjs', 'conversation-list.mjs', 'router.mjs', 'canvas-model.mjs']) {
+    assert.ok(BROWSER_STATIC_FILES.includes(name));
+    assert.ok((await serveStatic(resolve('gui/app'), name)).length > 0);
+  }
 });

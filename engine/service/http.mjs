@@ -8,10 +8,14 @@ import { CoreError, canonicalJson, hashText, isUuid, parseUnitId } from './ident
 import { assertNoLinks } from './paths.mjs';
 import { closeReceiptCleanup, pruneReceipts, undoChange, withReceipt, writeReceipt } from './store.mjs';
 import { authorize, checkHost, checkLimits, checkOrigin, checkPeer, createSecuritySink, safeError } from './security.mjs';
-import { readCollection, readDetail, readProjection, readSync, viewBatch } from './projection.mjs';
+import { paginate, readCollection, readDetail, readProjection, readSync, viewBatch } from './projection.mjs';
 import { connectLead, createUnit, patchLayout, patchSettings, removeUnit, resolveUnitCluster, setUnitAlias, setUnitRunsIn } from './units.mjs';
 import { createChat, deliverNotifications, patchChat, postChat, postChatAsset, postMailbox, readChat, readChatAsset, readMailbox } from './chats.mjs';
 import { createGroup, listGroups, patchGroup, removeGroup } from './groups.mjs';
+import { createCanvasCard, createCanvasGroup, patchCanvasCard, patchCanvasGroup, readCanvas, removeCanvasRecord } from './canvas.mjs';
+import { createCanvasConnection, removeCanvasConnection } from './canvas-connections.mjs';
+import { createConversation } from './conversations.mjs';
+import { listRoleTemplates } from './role-templates.mjs';
 import { clusterOwner, createCluster, listClusters, patchCluster, readCluster, removeCluster } from './clusters.mjs';
 import { openClusterEditor, readClusterChanges, readClusterGit } from './cluster-git.mjs';
 import { answerDiscoveryOffer, createClusterLink, removeClusterLink } from './settings.mjs';
@@ -29,10 +33,11 @@ import { createFolder, duplicateEditor, importBoard, listFolders, moveEditor, pa
 import { listHistory, restoreHistory, resolveConflict } from './editors.mjs';
 import { chatContains, createWatch, dispose as disposeWatch, disposeViewer, recordActivity, start as startWatch, stop as stopWatch } from './watch.mjs';
 import { dispatch as dispatchMcp } from './mcp.mjs';
+import { importLook, lookKnown, removeImportedLook } from './looks.mjs';
 import { changeAccounts, mutateMachineSettings, readAccountsPanel, readContent, readMachineSettings, validateSettingsBody, writeContent } from './settings.mjs';
 import { applyAdditions, assertAdditionRequest, cancelAdditionPreview, cancelAdditionUpload, closeAdditionJobs, inspectAddition, openAdditionUpload, readAdditions, readAdditionPreview, removeAddition, retryAdditionPreview, writeAdditionChunk } from './additions.mjs';
 
-const MARK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-44 -44 88 88"><path fill="none" stroke="#e0103a" stroke-width="4.5" stroke-linecap="round" d="M9.3 -16.0L11.5 -19.9M18.5 0.0L23.0 0.0M9.3 16.0L11.5 19.9M-9.2 16.0L-11.5 19.9M-18.5 0.0L-23.0 0.0M-9.3 -16.0L-11.5 -19.9"/><path fill="#a30c2c" d="M16.5 -20.1 9.1 -24.3 9.1 -32.8 16.5 -37.1 23.9 -32.8 23.9 -24.3ZM33.0 8.5 25.6 4.2 25.6 -4.3 33.0 -8.5 40.4 -4.3 40.4 4.2ZM16.5 37.1 9.1 32.8 9.1 24.3 16.5 20.1 23.9 24.3 23.9 32.8ZM-16.5 37.1 -23.9 32.8 -23.9 24.3 -16.5 20.1 -9.1 24.3 -9.1 32.8ZM-33.0 8.5 -40.4 4.3 -40.4 -4.2 -33.0 -8.5 -25.6 -4.2 -25.6 4.3ZM-16.5 -20.1 -23.9 -24.3 -23.9 -32.8 -16.5 -37.1 -9.1 -32.8 -9.1 -24.3Z"/><path fill="#ff2d55" d="M0.0 17.0 -14.7 8.5 -14.7 -8.5 0.0 -17.0 14.7 -8.5 14.7 8.5Z"/></svg>\n';
+const MARK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-44 -44 88 88"><path fill="none" stroke="var(--ring, #82977a)" stroke-width="4.5" stroke-linecap="round" d="M9.3 -16.0L11.5 -19.9M18.5 0.0L23.0 0.0M9.3 16.0L11.5 19.9M-9.2 16.0L-11.5 19.9M-18.5 0.0L-23.0 0.0M-9.3 -16.0L-11.5 -19.9"/><path fill="var(--mark-node, #688c3e)" d="M16.5 -20.1 9.1 -24.3 9.1 -32.8 16.5 -37.1 23.9 -32.8 23.9 -24.3ZM33.0 8.5 25.6 4.2 25.6 -4.3 33.0 -8.5 40.4 -4.3 40.4 4.2ZM16.5 37.1 9.1 32.8 9.1 24.3 16.5 20.1 23.9 24.3 23.9 32.8ZM-16.5 37.1 -23.9 32.8 -23.9 24.3 -16.5 20.1 -9.1 24.3 -9.1 32.8ZM-33.0 8.5 -40.4 4.3 -40.4 -4.2 -33.0 -8.5 -25.6 -4.2 -25.6 4.3ZM-16.5 -20.1 -23.9 -24.3 -23.9 -32.8 -16.5 -37.1 -9.1 -32.8 -9.1 -24.3Z"/><path fill="var(--accent, #7b956e)" d="M0.0 17.0 -14.7 8.5 -14.7 -8.5 0.0 -17.0 14.7 -8.5 14.7 8.5Z"/></svg>\n';
 
 export const EMBEDDED_BROWSER_FILES = Object.freeze({
   'mark.svg': MARK_SVG,
@@ -41,11 +46,11 @@ export const EMBEDDED_BROWSER_FILES = Object.freeze({
 
 export const BROWSER_STATIC_FILES = Object.freeze([
   'index.html', 'styles.css', 'main.mjs', 'api.mjs', 'stream.mjs', 'state.mjs', 'i18n.mjs', 'components.mjs',
-  'lists.mjs', 'map-geometry.mjs', 'map.mjs', 'hierarchy.mjs', 'chats.mjs', 'chat-media.mjs', 'inspector.mjs', 'actions.mjs',
+  'lists.mjs', 'workspace.mjs', 'conversation-list.mjs', 'map-geometry.mjs', 'map.mjs', 'router.mjs', 'canvas-model.mjs', 'hierarchy.mjs', 'chats.mjs', 'chat-media.mjs', 'inspector.mjs', 'actions.mjs',
   'start-api.mjs', 'start-copy.mjs', 'cluster-geometry.mjs', 'clusters.mjs',
   'plan-view.mjs', 'session-work.mjs', 'plan-controller.mjs', 'queue.mjs',
   'add-api.mjs', 'add-view.mjs', 'add-controller.mjs',
-  'settings.mjs', 'qr.mjs', 'qr-render.mjs', 'phone.mjs', 'embed.mjs', 'embedded-apps.mjs', 'markup.mjs',
+  'settings.mjs', 'qr.mjs', 'qr-render.mjs', 'phone.mjs', 'embed.mjs', 'embedded-apps.mjs', 'markup.mjs', 'looks.mjs',
   'mark.svg', 'favicon.svg',
   'atkinson-400.woff2', 'atkinson-400-italic.woff2', 'atkinson-700.woff2', 'atkinson-700-italic.woff2',
 ]);
@@ -76,6 +81,8 @@ const ROUTES = [
   ['DELETE', '/units/:unitId', 'unit.create', 'D', 'removeUnit'],
   ['PATCH', '/units/:unitId/alias', 'unit.create', 'D', 'setUnitAlias'],
   ['POST', '/units', 'unit.create', 'D', 'createUnit'],
+  ['GET', '/role-templates', 'read', 'D', 'roleTemplates'],
+  ['POST', '/conversations', 'unit.create', 'D', 'createConversation'],
   ['PUT', '/units/:unitId/lead', 'unit.connect', 'D', 'connectLead'],
   ['POST', '/units/:unitId/session', 'session.start', 'D', 'enqueueStart'],
   ['POST', '/clusters/:clusterId/agents', 'unit.create', 'D', 'createClusterAgent'],
@@ -90,6 +97,21 @@ const ROUTES = [
   ['POST', '/sessions/:sessionId/context', 'session.start', 'D', 'renewContext'],
   ['GET', '/layout', 'read', 'DP', 'layout'],
   ['PATCH', '/layout', 'layout.write', 'D', 'patchLayout'],
+  ['GET', '/canvas', 'read', 'D', 'canvas', 'read'],
+  ['GET', '/canvas/connections', 'read', 'D', 'canvas', 'connections'],
+  ['GET', '/canvas/connections/:connectionId', 'read', 'D', 'canvas', 'connections'],
+  ['POST', '/canvas/connections', 'unit.connect', 'D', 'canvas', 'connections'],
+  ['DELETE', '/canvas/connections/:connectionId', 'unit.connect', 'D', 'canvas', 'connections'],
+  ['GET', '/canvas/cards', 'read', 'D', 'canvas', 'cards'],
+  ['GET', '/canvas/cards/:cardId', 'read', 'D', 'canvas', 'cards'],
+  ['POST', '/canvas/cards', 'layout.write', 'D', 'canvas', 'cards'],
+  ['PATCH', '/canvas/cards/:cardId', 'layout.write', 'D', 'canvas', 'cards'],
+  ['DELETE', '/canvas/cards/:cardId', 'layout.write', 'D', 'canvas', 'cards'],
+  ['GET', '/canvas/groups', 'read', 'D', 'canvas', 'groups'],
+  ['GET', '/canvas/groups/:canvasGroupId', 'read', 'D', 'canvas', 'groups'],
+  ['POST', '/canvas/groups', 'layout.write', 'D', 'canvas', 'groups'],
+  ['PATCH', '/canvas/groups/:canvasGroupId', 'layout.write', 'D', 'canvas', 'groups'],
+  ['DELETE', '/canvas/groups/:canvasGroupId', 'layout.write', 'D', 'canvas', 'groups'],
   ['GET', '/chats', 'read', 'DPA', 'collection', 'chats'],
   ['GET', '/groups', 'read', 'DPA', 'listGroups'],
   ['POST', '/groups', 'chat.manage', 'D', 'createGroup'],
@@ -135,6 +157,8 @@ const ROUTES = [
   ['POST', '/tasks/:taskId/undo', 'task.undo', 'DA', 'undoStatus'],
   ['GET', '/settings', 'read', 'DP', 'settings'],
   ['PATCH', '/settings', 'settings.write', 'D', 'patchSettings'],
+  ['POST', '/settings/looks', 'settings.write', 'D', 'importLook'],
+  ['DELETE', '/settings/looks/:lookId', 'settings.write', 'D', 'removeLook'],
   ['POST', '/settings/home-network', 'home.manage', 'D', 'home'],
   ['POST', '/relan', 'home.manage', 'D', 'relan'],
   ['POST', '/relay-plus', 'home.manage', 'D', 'relayPlus'],
@@ -250,6 +274,7 @@ function bodyLimitFor(route, pathname) {
   if (route?.method === 'POST' && route.template === '/editors/:resourceId/assets') return REPLACEMENT_LIMIT;
   if (route?.method === 'POST' && route.template === '/chats/:chatId/assets') return REPLACEMENT_LIMIT;
   if (route?.template === '/blueprint/boards/import') return REPLACEMENT_LIMIT;
+  if (route?.method === 'POST' && route.template === '/settings/looks') return 8 * 1024 * 1024;
   return JSON_LIMIT;
 }
 
@@ -957,6 +982,9 @@ function allowedQuery(route) {
     '/sessions': [...list, 'unitId', 'machine', 'state'],
     '/chats': [...list, 'unitId', 'listed', 'pinned', 'archived'],
     '/groups': list,
+    '/canvas/cards': list,
+    '/canvas/groups': list,
+    '/canvas/connections': list,
     '/clusters': [...list, 'machine'],
     '/clusters/:clusterId': ['machine'],
     '/clusters/:clusterId/git': ['machine'],
@@ -1242,6 +1270,7 @@ function allowedBody(route) {
     'POST /additions': ['machine', 'previewId', 'selections', 'expectedContentRevision', 'expectedProjectRevision', 'confirmed'],
     'DELETE /additions/:additionId': ['machine', 'confirmed', 'expectedRevision'],
     'POST /units': ['unit', 'role', 'roleName', 'roleDescription', 'scope', 'machine', 'leadId', 'job', 'model', 'position', 'clusterId'],
+    'POST /conversations': ['templateId', 'templateRevision', 'repositoryId', 'agentChoice', 'leadId', 'position', 'requestId', 'expectedLayoutRevision', 'expectedRepositoryRevision'],
     'PATCH /units/:unitId/alias': ['alias', 'expectedRevision'],
     'DELETE /units/:unitId': ['confirmed', 'expectedRevision'],
     'PUT /units/:unitId/lead': ['leadId', 'confirmed', 'expectedRevision'],
@@ -1253,7 +1282,15 @@ function allowedBody(route) {
     'POST /sessions/:sessionId/stop': ['confirmed'],
     'POST /sessions/:sessionId/stop-step': [],
     'POST /sessions/:sessionId/context': ['action', 'expectedRevision'],
-    'PATCH /layout': ['nodes', 'groups', 'expectedRevision'],
+    'PATCH /layout': ['nodes', 'groups', 'cards', 'frames', 'expectedRevision'],
+    'POST /canvas/cards': ['kind', 'resourceId', 'title', 'text', 'position', 'expectedLayoutRevision'],
+    'PATCH /canvas/cards/:cardId': ['title', 'text', 'expectedRevision'],
+    'DELETE /canvas/cards/:cardId': ['expectedRevision', 'expectedLayoutRevision'],
+    'POST /canvas/groups': ['title', 'members', 'position', 'expectedLayoutRevision'],
+    'PATCH /canvas/groups/:canvasGroupId': ['title', 'members', 'move', 'expectedRevision', 'expectedLayoutRevision'],
+    'DELETE /canvas/groups/:canvasGroupId': ['expectedRevision', 'expectedLayoutRevision'],
+    'POST /canvas/connections': ['from', 'to', 'kind', 'expectedRevision', 'expectedClusterRevision', 'confirmed'],
+    'DELETE /canvas/connections/:connectionId': ['expectedRevision', 'expectedClusterRevision', 'confirmed'],
     'POST /chats': ['members', 'title'],
     'POST /groups': ['title', 'members'],
     'POST /clusters': ['title', 'parentId', 'link', 'machine', 'confirmed'],
@@ -1278,6 +1315,8 @@ function allowedBody(route) {
     'POST /tasks/:taskId/status': ['status', 'expectedRevision', 'note'],
     'POST /tasks/:taskId/undo': ['expectedRevision'],
     'PATCH /settings': ['look', 'language', 'sendToAgent', 'expectedRevision'],
+    'POST /settings/looks': ['archiveBase64', 'replace', 'expectedRevision'],
+    'DELETE /settings/looks/:lookId': ['confirmed', 'expectedRevision'],
     'POST /settings/home-network': ['enabled', 'addresses'],
     'POST /relan': ['action', 'code', 'host', 'address'],
     'POST /relay-plus': ['action', 'deviceId', 'messageId', 'password', 'phrase', 'vaultPassword', 'ciphertext', 'after', 'limit'],
@@ -1345,6 +1384,7 @@ function domainContext(options, credential, bus) {
     projects: options.settingsOwner?.projects ?? options.projects ?? [],
     watch: options.watch ?? null,
     wake: options.wake ?? null,
+    chatAutoStart: options.chatAutoStart ?? true,
     ownedPids: options.ownedPids ?? new Set(),
     aliases: Array.isArray(options.aliases) ? options.aliases : null,
     adapters: options.adapters ?? null,
@@ -1534,6 +1574,25 @@ async function invoke(route, scope) {
   if (route.template === '/grant-revocations/:requestId') return { status: 200, body: await readRevocation(domain, params.requestId) };
   if (route.template === '/session-requests/:requestId') return { status: 200, body: projectSessionRequest(await readStartRequest(domain, params.requestId)) };
   if (route.handler === 'view') return { status: 200, body: await readProjection(domain, numbers(query)) };
+  if (route.handler === 'canvas') {
+    const collection = route.collection, id = params.cardId ?? params.canvasGroupId ?? params.connectionId;
+    if (route.method === 'GET') {
+      const canvas = await readCanvas(domain);
+      if (collection === 'read') return { status: 200, body: canvas };
+      if (!id) {
+        const items = canvas[collection].filter(record => !query.q || String(record.title ?? record.resourceId ?? `${record.kind} ${record.from} ${record.to}`).toLowerCase().includes(query.q.toLowerCase()));
+        return { status: 200, body: paginate(items, { ...numbers(query), filters: { q: query.q ?? '' }, snapshot: hashText(canonicalJson(items)) }) };
+      }
+      const record = canvas[collection].find(record => record.id === id);
+      if (!record) throw new CoreError(404, 'canvas_not_found', 'The canvas record does not exist.');
+      return { status: 200, body: record };
+    }
+    if (collection === 'connections') return { status: route.method === 'POST' ? 201 : 200,
+      body: await (route.method === 'POST' ? createCanvasConnection(domain, body) : removeCanvasConnection(domain, id, body)) };
+    if (route.method === 'POST') return { status: 201, body: await (collection === 'cards' ? createCanvasCard : createCanvasGroup)(domain, body) };
+    if (route.method === 'PATCH') return { status: 200, body: await (collection === 'cards' ? patchCanvasCard : patchCanvasGroup)(domain, id, body) };
+    return { status: 200, body: await removeCanvasRecord(domain, collection, id, body) };
+  }
   if (route.handler === 'listGroups') return { status: 200, body: await listGroups(domain, numbers(query)) };
   if (route.handler === 'createGroup') return { status: 201, body: await createGroup(domain, body) };
   if (route.handler === 'patchGroup') return { status: 200, body: await patchGroup(domain, params.groupId, body) };
@@ -1563,7 +1622,7 @@ async function invoke(route, scope) {
     const detail = await readMachineSettings(domain, query.machine ?? domain.paths.machine);
     if (credential?.audience === 'phone') {
       const shared = safeSettings(detail, credential);
-      return { status: 200, body: { ...shared, selectedMachine: detail.selectedMachine, readOnly: true, reportedAt: detail.reportedAt, service: detail.service, home: homeStatus(homeState) } };
+      return { status: 200, body: { ...shared, looks: detail.looks ?? [], selectedMachine: detail.selectedMachine, readOnly: true, reportedAt: detail.reportedAt, service: detail.service, home: homeStatus(homeState) } };
     }
     return { status: 200, body: { ...detail, home: homeStatus(homeState) } };
   }
@@ -1583,6 +1642,8 @@ async function invoke(route, scope) {
     const created = await createUnit(domain, body);
     return { status: 201, body: created.unit };
   }
+  if (route.handler === 'roleTemplates') return { status: 200, body: await listRoleTemplates(domain) };
+  if (route.handler === 'createConversation') return { status: 201, body: await createConversation(domain, body) };
   if (route.handler === 'connectLead') {
     const connected = await connectLead(domain, params.unitId, body);
     return { status: 200, body: connected.unit };
@@ -1678,6 +1739,15 @@ async function invoke(route, scope) {
     await patchSettings(domain, body);
     return { status: 200, body: await readDetail(domain, 'settings') };
   }
+  if (route.handler === 'importLook') {
+    const outcome = await importLook(domain, body);
+    return { status: outcome.replaced ? 200 : 201, body: await readMachineSettings(domain) };
+  }
+  if (route.handler === 'removeLook') {
+    const outcome = await removeImportedLook(domain, params.lookId, body ?? {});
+    const detail = await readMachineSettings(domain);
+    return { status: 200, body: { ...detail, fellBack: outcome.fellBack, removed: outcome.name } };
+  }
   if (route.handler === 'readViewer') return { status: 200, body: viewerRecord(viewers.get(credential.viewerId), credential.viewerId) };
   if (route.handler === 'readRecovery') {
     const bridge = options.recoveryHosts?.get(credential.viewerId);
@@ -1688,7 +1758,7 @@ async function invoke(route, scope) {
     if (!body || Object.keys(body).length === 0) throw new CoreError(422, 'invalid_body', 'The viewer patch needs a field.');
     const next = { ...current };
     if (Object.hasOwn(body, 'look')) {
-      if (body.look !== null && !['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk'].includes(body.look)) throw new CoreError(422, 'invalid_body', 'The look is not supported.');
+      if (body.look !== null && !(await lookKnown(domain, body.look))) throw new CoreError(422, 'invalid_body', 'The look is not supported.');
       next.look = body.look;
     }
     if (Object.hasOwn(body, 'language')) {
@@ -1771,7 +1841,7 @@ async function mutate(options, credential, req, relative, body, requestId, event
 
 async function runAuth(route, scope) {
   if (route.handler === 'authLocal') {
-    const presentation = localPresentation(scope.body);
+    const presentation = await localPresentation(scope.body, scope.options);
     const viewerId = randomUUID();
     const issued = scope.credentials.issue({
       audience: 'desktop',
@@ -1819,7 +1889,7 @@ function viewerRecord(current, viewerId) {
   };
 }
 
-function localPresentation(body) {
+async function localPresentation(body, options) {
   const value = body ?? {};
   for (const key of ['embedded', 'hostOrigin', 'look', 'language']) {
     if (!Object.hasOwn(value, key)) throw new CoreError(422, 'invalid_body', 'The local login body is incomplete.');
@@ -1831,7 +1901,7 @@ function localPresentation(body) {
   if (hostOrigin !== null && !validHostOrigin(hostOrigin)) throw new CoreError(422, 'invalid_host_origin', 'The embedded host origin is not valid.');
   if (embedded === true && !validHostOrigin(hostOrigin)) throw new CoreError(422, 'invalid_host_origin', 'The embedded host origin is not valid.');
   const look = value.look ?? null;
-  if (look !== null && !['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk'].includes(look)) throw new CoreError(422, 'invalid_body', 'The look is not supported.');
+  if (look !== null && !(await lookKnown(options, look))) throw new CoreError(422, 'invalid_body', 'The look is not supported.');
   const language = value.language ?? null;
   if (language !== null && language !== 'en' && language !== 'es') throw new CoreError(422, 'invalid_body', 'The language is not supported.');
   return { embedded, hostOrigin, look, language };

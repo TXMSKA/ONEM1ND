@@ -2,6 +2,41 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { acknowledgeVisible, applyMessageRead, authoredMessages, createThread, incomingMessage, loadMessages, postMessage } from '../gui/app/chats.mjs';
 import { createApi, dispose } from '../gui/app/api.mjs';
+import { retainThreadViewport } from '../gui/app/chats.mjs';
+import { conversationRows } from '../gui/app/conversation-list.mjs';
+
+test('B06 conversations include every existing service, pin the Overseer and reuse hidden direct chats', () => {
+  const units = ['executor', 'genesis', 'incubator', 'overseer', 'master'].map(role => ({ id: `root:${role}`, unit: role, role, status: 'idle' }));
+  const chats = [{ id: 'overseer-chat', kind: 'direct', members: ['root:master', 'root:overseer'], listed: false },
+    { id: 'group-chat', kind: 'group', title: 'Cart team', members: ['root:master', 'root:executor', 'root:genesis'], unread: 2 },
+    { id: 'archived', kind: 'group', title: 'Archived', archived: true }];
+  const rows = conversationRows({ units, chats });
+  assert.equal(rows[0].unit.role, 'overseer');
+  assert.equal(rows[0].chat.id, 'overseer-chat');
+  assert.equal(rows.length, 5);
+  assert.ok(rows.some(row => row.unit?.role === 'genesis'));
+  assert.ok(rows.some(row => row.unit?.role === 'incubator'));
+  assert.equal(rows.filter(row => row.chat?.id === 'overseer-chat').length, 1);
+  assert.equal(conversationRows({ units, chats, query: 'cart', language: 'es' })[0].chat.id, 'group-chat');
+  assert.deepEqual(conversationRows({ units, chats, archived: true }).map(row => row.chat.id), ['archived']);
+  assert.deepEqual(conversationRows(), []);
+  assert.equal(conversationRows({ units: [units[3]] }).length, 1);
+  assert.equal(conversationRows({ units: Array.from({ length: 1200 }, (_, index) => ({ id: `root:worker-${index}`, unit: `worker-${index}`, role: 'executor' })) }).length, 1200);
+});
+
+test('B06 switching conversations retains the transcript position, draft and selection independently', () => {
+  const first = createThread({ id: 'first' }), second = createThread({ id: 'second' });
+  const host = { getAttribute: () => 'first', scrollTop: 216, scrollHeight: 2000, clientHeight: 500 };
+  const composer = { getAttribute: () => 'first', value: 'Keep this draft', selectionStart: 2, selectionEnd: 6 };
+  retainThreadViewport(first, host, composer);
+  retainThreadViewport(second, host, composer);
+  assert.equal(first.scrollTop, 216);
+  assert.equal(first.nearBottom, false);
+  assert.equal(first.composer, 'Keep this draft');
+  assert.deepEqual(first.composerSelection, [2, 6]);
+  assert.equal(second.composer, '');
+  assert.equal(second.scrollTop, undefined);
+});
 
 test('Chat keeps authored Relay messages, deduplicates shared copies and ignores preload and tool records', () => {
   const authored = { id: 'one', channel: 'message', authorId: 'root:master', recipientIds: ['root:agent'], body: 'Please check.' };

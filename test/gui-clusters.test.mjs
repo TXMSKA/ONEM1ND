@@ -313,7 +313,7 @@ test('inspector uses safe Git facts and an unlinked scope; six looks share bound
   assert.match(css, /--side:\s*290px/); assert.match(css, /--inspector:\s*366px/);
   assert.match(css, /\.start-dialog button[^}]*min-height:\s*32px/s);
   assert.match(css, /max-width:\s*calc\(100vw - 32px\)/);
-  for (const look of ['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk']) assert.ok(css.includes(`[data-look="${look}"]`));
+  for (const look of ['modern', 'high-contrast', 'terminal', 'nocturne', 'nebula', 'txmska', 'coffee-cat', 'ntk']) assert.ok(css.includes(`[data-look="${look}"]`));
 });
 
 const supervised = (id, title) => ({ id, title, connected: true, scopeEnforced: false, boundary: 'supervised', models: [{ id: 'observed', title: 'Observed', efforts: ['high'], modes: [] }], quota: { known: false, remainingPercent: null } });
@@ -321,7 +321,7 @@ const NATIVE_COPY = {
   en: ['ONEM1ND cannot confine this agent on Windows. By default it asks you before every file change and command.',
     "Work automatically: it changes files and runs commands without asking, and can write outside its cluster's folder. You can turn this off in Settings, Permissions."],
   es: ['ONEM1ND no puede confinar a este agente en Windows. De forma predeterminada, consulta antes de cada cambio de archivos y de cada comando.',
-    'Trabajar de forma automática: modifica archivos y ejecuta comandos sin consultar, y puede escribir fuera de la carpeta de su clúster. Se puede desactivar en Configuración, Permisos.'],
+    'Trabajar de forma automática: modifica archivos y ejecuta comandos sin consultar, y puede escribir fuera de la carpeta de su clúster. Se puede desactivar en Ajustes, Permisos.'],
 };
 
 test('Claude Code and Cursor are selectable and a client with no boundary stays disabled', () => {

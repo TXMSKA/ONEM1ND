@@ -117,10 +117,15 @@ function definition(name, en, es, effect, properties, optional = []) {
 
 // C15 / T088 titles and the installed ToolProperty subset, not the MCP union schemas.
 export function lyraToolDefinitions() {
+  const position = { type: 'object', properties: { x: { type: 'integer', minimum: -100000, maximum: 100000 }, y: { type: 'integer', minimum: -100000, maximum: 100000 } }, required: ['x', 'y'], additionalProperties: false };
   return [
     definition('m1nd_read', 'Read the M1ND', 'Leer la M1ND', 'read', { resourceId: str(512), cursor: str(300), limit: { type: 'integer', minimum: 1, maximum: 100 } }, ['cursor', 'limit']),
     definition('message_send', 'Send a message', 'Enviar un mensaje', 'send', { recipientIds: list(str(256), 255), text: str(8000) }),
     definition('message_read', 'Read messages', 'Leer mensajes', 'change', { messageIds: list(uuid, 200) }),
+    definition('conversation_create', 'Create a conversation', 'Crear una conversación', 'change', { templateId: str(60), repositoryId: str(80), leadId: str(256),
+      agentChoice: { type: 'object', properties: { client: str(32), model: str(180), effort: str(32), mode: str(32), account: str(80) }, required: ['client', 'model'], additionalProperties: false },
+      position, ...request }, ['repositoryId', 'leadId', 'agentChoice', 'position']),
+    definition('canvas_group_create', 'Create a canvas group', 'Crear un grupo del lienzo', 'change', { title: str(240), members: list(str(300), 255), position, ...request }, ['position']),
     definition('plan_confirm_start', 'Confirm plan start', 'Confirmar el inicio del plan', 'change', { ...run, attemptId: uuid, ...request }),
     definition('plan_step', 'Report a step', 'Informar un paso', 'change', { ...run, attemptId: uuid, eventId: str(180), step: enumeration(['tests', 'build', 'edit', 'plan', 'review', 'work']), state: enumeration(['started', 'completed']), ...request }),
     definition('plan_report', 'Report a task', 'Informar una tarea', 'change', { ...run, attemptId: uuid, outcome: enumeration(['delivered', 'failed']), summary: str(8000), ...request }),
@@ -136,12 +141,12 @@ export function lyraToolDefinitions() {
   ];
 }
 
-function matches(schema, value) {
+function matches(schema, value, emptyArrays = false) {
   if (schema.type === 'object') return value !== null && typeof value === 'object' && !Array.isArray(value)
-    && Object.keys(value).every(key => Object.hasOwn(schema.properties, key) && matches(schema.properties[key], value[key]))
+    && Object.keys(value).every(key => Object.hasOwn(schema.properties, key) && matches(schema.properties[key], value[key], emptyArrays))
     && schema.required.every(key => Object.hasOwn(value, key));
-  if (schema.type === 'array') return Array.isArray(value) && value.length > 0 && value.length <= schema.maxItems
-    && new Set(value).size === value.length && value.every(item => matches(schema.items, item));
+  if (schema.type === 'array') return Array.isArray(value) && (emptyArrays || value.length > 0) && value.length <= schema.maxItems
+    && new Set(value).size === value.length && value.every(item => matches(schema.items, item, emptyArrays));
   if (schema.type === 'integer') return Number.isSafeInteger(value) && value >= (schema.minimum ?? 0) && value <= (schema.maximum ?? Number.MAX_SAFE_INTEGER);
   return typeof value === 'string' && Array.from(value).length >= (schema.minLength ?? 0)
     && Array.from(value).length <= (schema.maxLength ?? Infinity) && (!schema.enum || schema.enum.includes(value));
@@ -149,7 +154,7 @@ function matches(schema, value) {
 
 export function validateLyraInput(name, input) {
   const tool = lyraToolDefinitions().find(item => item.name === name);
-  if (!tool || !matches(tool.inputSchema, input) || Buffer.byteLength(JSON.stringify(input)) > 8192) fail('invalid_body', 422);
+  if (!tool || !matches(tool.inputSchema, input, name === 'canvas_group_create') || Buffer.byteLength(JSON.stringify(input)) > 8192) fail('invalid_body', 422);
   for (const key of ['runId', 'attemptId', 'extensionId', 'requestId']) if (Object.hasOwn(input, key) && !isUuid(input[key])) fail('invalid_body', 422);
   if (input.messageIds?.some(id => !isUuid(id))) fail('invalid_body', 422);
   if (Object.hasOwn(input, 'clusterId') && !isUuid(input.clusterId)) fail('invalid_body', 422);
@@ -157,7 +162,8 @@ export function validateLyraInput(name, input) {
   if (Object.hasOwn(input, 'expectedRevision') && !/^[a-f0-9]{64}$/.test(input.expectedRevision)) fail('invalid_body', 422);
   if (Object.hasOwn(input, 'taskId')) parseTaskId(input.taskId);
   if (name === 'file_read' && (input.end < input.start || input.end - input.start > 8000)) fail('invalid_body', 422);
-  return { ...input, ...(name === 'file_write' ? { expectedRevision: input.expectedRevision ?? null } : {}),
+  return { ...input, ...(name === 'conversation_create' && input.agentChoice ? { agentChoice: { ...input.agentChoice, effort: input.agentChoice.effort ?? null, mode: input.agentChoice.mode ?? null } } : {}),
+    ...(name === 'file_write' ? { expectedRevision: input.expectedRevision ?? null } : {}),
     ...(name === 'plan_dispatch' ? { taskId: input.taskId ?? null } : {}) };
 }
 

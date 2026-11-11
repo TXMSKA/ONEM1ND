@@ -1258,7 +1258,7 @@ async function emitObserved(runtime, changes) {
 }
 
 const BULK_EVENT_LIMIT = 200;
-const BULK_COLLECTIONS = ['approvals', 'chats', 'clusters', 'editors', 'groups', 'leads', 'machines', 'mailboxes', 'messages', 'plans', 'projects', 'runs', 'sessions', 'squads', 'tasks', 'units', 'waiting'];
+const BULK_COLLECTIONS = ['approvals', 'canvas', 'chats', 'clusters', 'editors', 'groups', 'leads', 'machines', 'mailboxes', 'messages', 'plans', 'projects', 'runs', 'sessions', 'squads', 'tasks', 'units', 'waiting'];
 
 async function emitChanges(runtime, result, local = false) {
   if (!runtime?.bus) return;
@@ -1386,12 +1386,12 @@ async function mindImport(runtime, context, change, file) {
   }
   const fallbackUnit = stateUnitId(file);
   if (!fallbackUnit) return { events: [], collections: [] };
-  if (change.operation === 'delete') return { events: [], collections: ['units', 'leads', 'squads'] };
+  if (change.operation === 'delete') return { events: [], collections: ['units', 'leads', 'squads', 'canvas'] };
   const bytes = await bytesAt(runtime.paths.mind, file);
   const unit = await detailOf(context, 'units', headerValue(bytes, 'unit-id') || fallbackUnit);
   return {
     events: [{ name: 'unit.changed', operationId: change.id, unitId: unit.id, source, data: { unit } }],
-    collections: ['units', 'leads', 'squads', 'waiting'],
+    collections: ['units', 'leads', 'squads', 'waiting', 'canvas'],
   };
 }
 

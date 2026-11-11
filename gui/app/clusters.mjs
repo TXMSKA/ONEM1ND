@@ -297,12 +297,13 @@ function customRoleFields(document, model, actions, t) {
 export function renderAgentForm(document, model, actions) {
   const t = (key, values) => startText(model.language, key, values);
   const overseer = model.kind === 'overseer';
-  // The Incubator and Genesis are set up from their rows in the Hierarchy: a root unit with the role already chosen, in no cluster.
+  // The Incubator and Genesis are set up from their rows in the conversation list: a root unit with the role already chosen, in no cluster.
   const service = model.service ?? null;
   const root = element(document, 'section', { class: overseer ? 'overseer-view' : 'new-agent-view' },
-    element(document, 'h2', { text: overseer ? t('createOverseer') : service ? t('setUpService', { name: roleLabel(model.language, service) }) : model.clusterChoices?.length > 1 ? t('newAgent') : t('newAgentIn', { name: shownName(model.cluster.title) }) }));
+    element(document, 'h2', { text: overseer ? t('createOverseer') : service ? t('setUpService', { name: roleLabel(model.language, service) }) : !model.cluster || model.clusterChoices?.length > 1 ? t('newAgent') : t('newAgentIn', { name: shownName(model.cluster.title) }) }));
   // Created from the Map with no cluster under it, the agent's cluster is chosen here; the lead it reports to is named.
-  if (!overseer && !service && model.clusterChoices?.length > 1) {
+  // With no cluster at all there is nothing to choose: the agent is a root unit.
+  if (!overseer && !service && model.cluster && model.clusterChoices?.length > 1) {
     const select = element(document, 'select', { name: 'clusterId', 'data-start-field': 'clusterId', onchange: () => actions.onCluster?.(select.value) });
     for (const group of model.clusterChoices) {
       const option = element(document, 'option', { value: group.id, text: shownName(group.title) });
@@ -333,7 +334,7 @@ export function renderAgentForm(document, model, actions) {
   if (none && actions.onConnect) root.append(button(document, t('connectAgent'), 'connect-agent', actions.onConnect));
   if (overseer) root.append(tick(document, t('fresh'), model.fresh, actions.onFresh, { 'data-start-fresh': 'true' }),
     element(document, 'p', { class: 'start-hint', text: t('freshHint') }));
-  else if (!service) root.append(element(document, 'p', { class: 'start-hint', text: t(model.cluster.link.kind === 'repository' ? 'agentScope' : model.cluster.link.kind === 'folder' ? 'folderScope' : 'unlinkedScope', { name: shownName(model.cluster.title) }) }));
+  else if (!service && model.cluster) root.append(element(document, 'p', { class: 'start-hint', text: t(model.cluster.link.kind === 'repository' ? 'agentScope' : model.cluster.link.kind === 'folder' ? 'folderScope' : 'unlinkedScope', { name: shownName(model.cluster.title) }) }));
   const create = button(document, t('create'), 'create-agent', actions.onCreate, true);
   create.disabled = !validRunsIn(model.choice, model.clients);
   root.append(element(document, 'footer', { class: 'dialog-actions' }, button(document, t(overseer ? 'later' : 'cancel'), 'cancel-agent', actions.onCancel), create));

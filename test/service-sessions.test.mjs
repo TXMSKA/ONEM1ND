@@ -156,6 +156,27 @@ async function start(context, file, extra = {}) {
   return enqueueStart(context, { unitId: UNIT, client: 'codex', model: 'strong', stateRevision: revision, prompt: 'Say ok.', ...extra });
 }
 
+test('repository reassignment waits for an owned stop acknowledgment and a later launch receives a new workspace snapshot', async t => {
+  const { context, file, fixture } = await world(t);
+  const old = await start(context, file, { runMode: 'chat' });
+  const cluster = await linkRepository(context, path.join(fixture.root, 'assigned-repository'));
+  const { assignUnitRepository } = await import('../engine/service/units.mjs');
+  const { verifiedSessionScope } = await import('../engine/service/file-access.mjs');
+  const { contextBootstrap } = await import('../engine/service/chats.mjs');
+  const agent = { ...context, principal: { audience: 'agent', unitId: UNIT, sessionId: old.result.sessionId } };
+  const result = await assignUnitRepository(context, UNIT, 'shop', { expectedRevision: hashBytes(await readFile(file)), expectedClusterRevision: cluster.revision, confirmed: true });
+  assert.equal((await readDetail(context, 'sessions', old.result.sessionId)).state, 'stopped');
+  assert.equal(context.ownedPids.size, 0);
+  await assert.rejects(verifiedSessionScope(agent), { code: 'scope_unavailable' });
+  const next = await start(context, file, { runMode: 'chat' });
+  const scope = JSON.parse(await readFile(path.join(context.paths.localDirectory, 'sessions', next.result.sessionId, 'scope.json')));
+  assert.equal(scope.clusterId, cluster.id);
+  assert.equal(scope.launchCwd, path.join(fixture.root, 'assigned-repository'));
+  assert.equal(scope.writeRoots[0].realPath, scope.launchCwd);
+  assert.equal(result.unitId, UNIT);
+  assert.equal(JSON.parse(await contextBootstrap(context, UNIT)).workspace.repositoryId, 'shop');
+});
+
 test('reviewed Git capability reaches only newly owned sessions and is rechecked after revocation', async t => {
   const transcript = [...CODEX];
   const { fixture, context, file } = await world(t, transcript);

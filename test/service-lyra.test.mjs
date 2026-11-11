@@ -3,7 +3,7 @@ import test from 'node:test';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { discoverLyra, lyraToolDefinitions, openLyraAdapter, registerLyraTools, resolveLyraChoice, streamLyraTurn } from '../engine/service/lyra.mjs';
+import { discoverLyra, lyraToolDefinitions, openLyraAdapter, registerLyraTools, resolveLyraChoice, streamLyraTurn, validateLyraInput } from '../engine/service/lyra.mjs';
 import { createAppTokenStore } from '../engine/service/security.mjs';
 import { connectedClients } from '../engine/service/settings.mjs';
 import { bindLocalTools } from '../engine/service/bridge.mjs';
@@ -48,6 +48,28 @@ function transport() {
   state.id = randomUUID(); state.bootstrap = randomBytes(32).toString('base64url');
   return state;
 }
+
+test('local creation tools use bounded bilingual schemas and keep stable request ids through provider callbacks', async () => {
+  const tools = lyraToolDefinitions(), requestId = randomUUID();
+  assert.equal(tools.length, 16);
+  for (const name of ['conversation_create', 'canvas_group_create']) {
+    const tool = tools.find(tool => tool.name === name);
+    assert.equal(tool.effect, 'change'); assert.equal(tool.private, true);
+    assert.ok(tool.title.es.startsWith('Crear ')); assert.ok(tool.inputSchema.required.includes('requestId'));
+    assert.ok(Buffer.byteLength(JSON.stringify(tool.inputSchema)) <= 2048);
+  }
+  const args = { templateId: 'helper', requestId, position: { x: -32, y: 64 } };
+  assert.deepEqual(validateLyraInput('conversation_create', args), args);
+  assert.deepEqual(validateLyraInput('canvas_group_create', { title: 'Empty', members: [], requestId }).members, []);
+  for (const extra of [{ unitId: 'root:overseer' }, { machine: 'REMOTE' }, { position: { x: 100001, y: 0 } }, { requestId: 'unstable' }]) assert.throws(() => validateLyraInput('conversation_create', { ...args, ...extra }));
+  const callbackId = randomUUID(), seen = [];
+  const connection = { call: async (_method, route, input) => route === '/v1/models' ? models() : seen.push(input),
+    chat: async () => stream([start(), { type: 'tool_call', id: callbackId, name: 'conversation_create', permission: 'ask', input: args }, { type: 'done' }]) };
+  await streamLyraTurn(connection, { choice: choice(), messages: [{ role: 'user', content: 'Create the requested team.' }], context: '', language: 'en' }, {
+    tools: ['conversation_create', 'canvas_group_create'], onToolCall: event => { assert.equal(event.input.requestId, requestId); return { output: JSON.stringify({ unitId: 'root:helper-fixture', status: 'ready' }), decision: 'once' }; },
+  });
+  assert.equal(seen.length, 1); assert.equal(JSON.parse(seen[0].output).status, 'ready');
+});
 
 test('application registration is exact and pending, revoked, missing scopes and offline never advertise a connection', async t => {
   const state = transport(), adapter = openLyraAdapter(state.options); t.after(() => adapter.close());

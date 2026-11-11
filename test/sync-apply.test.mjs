@@ -24,6 +24,199 @@ import { dispose, makeCoreFixture } from './core-fixture.mjs';
 const AT = '2026-10-10T12:00:00.000Z';
 const LATER = '2026-10-10T12:00:05.000Z';
 
+test('workspace sync rejects incomplete or foreign assignments and recovers the full state-membership-chat bundle', async t => {
+  const { desktop } = await world(t);
+  const { createCluster, rawClusters } = await import('../engine/service/clusters.mjs');
+  const { editChatMetadata } = await import('../engine/service/chats.mjs');
+  const { replaceHeader } = await import('../engine/service/identity.mjs');
+  const context = { ...desktop, principal: { audience: 'desktop', unitId: 'root:master' } };
+  const statePath = 'user/state/one.md', stateFile = path.join(context.paths.mind, statePath);
+  await mkdir(path.dirname(stateFile), { recursive: true });
+  await writeFile(stateFile, 'unit: one\nunit-id: root:one\nrole: executor\nstate: out\nmachine: LAPTOP\n\n');
+  const first = await createCluster(context, { title: 'First', members: ['root:one'], parentId: null, link: { kind: 'none' }, machine: 'DESKTOP', confirmed: true });
+  const second = await createCluster(context, { title: 'Second', members: [], parentId: null, link: { kind: 'none' }, machine: 'DESKTOP', confirmed: true });
+  const beforeState = replaceHeader(await readFile(stateFile), 'cluster-id', first.id); await writeFile(stateFile, beforeState);
+  const nextState = replaceHeader(replaceHeader(beforeState, 'cluster-id', second.id), 'workspace-revision', uuidV8(['new-workspace']));
+  const entries = [];
+  for (const item of await rawClusters(context)) {
+    const chatPath = `user/relay/chats/${item.cluster.id}/chat.md`, beforeChat = await readFile(path.join(context.paths.mind, chatPath));
+    const members = item.cluster.id === second.id ? ['root:one'] : [], afterChat = editChatMetadata(beforeChat, { members: ['root:master', ...members] });
+    const record = { ...item.record, members, chatRevision: hashBytes(afterChat) };
+    entries.push({ path: item.relative, before: item.bytes, raw: Buffer.from(JSON.stringify(record)) }, { path: chatPath, before: beforeChat, raw: afterChat });
+  }
+  entries.push({ path: statePath, before: beforeState, raw: nextState });
+  const packet = selected => {
+    const id = uuidV8(['workspace-transaction']), changes = selected.map(entry => put({ kind: 'mind', path: entry.path }, entry.raw, { baseHash: hashBytes(entry.before), transactionId: id }));
+    return pack(changes, selected.map(entry => ({ hash: hashBytes(entry.raw), raw: entry.raw })), { transactions: [{ id, changeIds: changes.map(change => change.id) }] });
+  };
+  await assert.rejects(applyPack(desktop, packet(entries.filter(entry => entry.path === statePath))), { code: 'invalid_workspace' });
+  await assert.rejects(applyPack(desktop, packet(entries.filter(entry => !entry.path.endsWith('/chat.md')))), { code: 'invalid_workspace' });
+  await assert.rejects(applyPack(desktop, packet(entries.map(entry => entry.path === statePath ? { ...entry, raw: replaceHeader(nextState, 'machine', 'OTHER') } : entry))), { code: 'invalid_record_owner' });
+  assert.deepEqual(await readFile(stateFile), beforeState);
+  const body = packet(entries); desktop.applyFault = { afterWrites: 1 };
+  await assert.rejects(applyPack(desktop, body), { code: 'injected_crash' });
+  await recoverIncomingGroups(desktop);
+  assert.equal((await applyPack(desktop, body)).status, 'applied');
+  for (const entry of entries) assert.deepEqual(await readFile(path.join(context.paths.mind, entry.path)), entry.raw);
+});
+
+test('D1-6 a membership the owner creates locally is accepted by a peer and the pack is not quarantined', async t => {
+  const { fixture, desktop, laptop } = await world(t);
+  const { createCluster, patchCluster } = await import('../engine/service/clusters.mjs');
+  const { replaceHeader } = await import('../engine/service/identity.mjs');
+  const source = { ...laptop, principal: { audience: 'desktop', unitId: 'root:master' } };
+  const stateBytes = 'unit: one\nunit-id: root:one\nrole: executor\nstate: out\nmachine: LAPTOP\n\n';
+  for (const side of [laptop, desktop]) {
+    await mkdir(path.join(side.paths.mind, 'user/state'), { recursive: true });
+    await writeFile(path.join(side.paths.mind, 'user/state/one.md'), stateBytes);
+  }
+  let sequence = 0;
+  async function transfer() {
+    const changes = (await listStaged(laptop)).reverse(), transactions = new Map();
+    for (const change of changes) { const ids = transactions.get(change.transactionId) ?? []; ids.push(change.id); transactions.set(change.transactionId, ids); }
+    const objects = await Promise.all([...new Set(changes.map(change => change.hash))].map(async hash => ({ hash, raw: await readObject(laptop, hash) })));
+    const body = encodePack({ machine: 'LAPTOP', sequence: ++sequence, changes, objects, transactions: [...transactions].map(([id, changeIds]) => ({ id, changeIds })) });
+    assert.equal((await applyPack(desktop, body)).status, 'applied');
+    await ackPublished(laptop, changes.map(change => change.id));
+  }
+  const cluster = await createCluster(source, { title: 'Team', members: ['root:one'], parentId: null, link: { kind: 'none' }, machine: 'LAPTOP', confirmed: true });
+  const assigned = replaceHeader(replaceHeader(Buffer.from(stateBytes), 'cluster-id', cluster.id), 'workspace-revision', uuidV8(['assigned-workspace']));
+  for (const side of [laptop, desktop]) await writeFile(path.join(side.paths.mind, 'user/state/one.md'), assigned);
+  await transfer();
+  // The removal is a later edit than the creation; with one fixed clock the peer would see two concurrent versions.
+  fixture.clock.now += 1000;
+  await patchCluster(source, cluster.id, { members: [], machine: 'LAPTOP', expectedRevision: cluster.revision });
+  await transfer();
+  const after = JSON.parse(await readFile(path.join(desktop.paths.mind, `user/gui/groups/${cluster.id}.json`), 'utf8'));
+  assert.deepEqual(after.members, []);
+});
+
+test('handoff and note connections replicate in dependency order, recover and disconnect with their note tombstones', async t => {
+  const { fixture, desktop, laptop } = await world(t);
+  const { createCanvasCard, readCanvas, removeCanvasRecord } = await import('../engine/service/canvas.mjs');
+  const { createCanvasConnection } = await import('../engine/service/canvas-connections.mjs');
+  const source = { ...laptop, principal: { audience: 'desktop' } }, destination = { ...desktop, principal: { audience: 'desktop' } };
+  await mkdir(path.join(source.paths.mind, 'user/state'), { recursive: true });
+  const unitEntries = [];
+  for (const name of ['one', 'two']) {
+    const relative = `user/state/${name}.md`, raw = Buffer.from(`unit: ${name}\nrole: executor\nstate: out\nmachine: LAPTOP\n\n`);
+    await writeFile(path.join(source.paths.mind, relative), raw);
+    unitEntries.push({ target: { kind: 'mind', path: relative }, bytes: raw });
+  }
+  await stageTransaction(laptop, unitEntries, { transactionId: uuidV8(['legacy-unit-baseline']) });
+  const note = await createCanvasCard(source, { kind: 'note', title: 'Shared', text: 'Shared context.' });
+  await createCanvasConnection(source, { from: 'agent:root:one', to: note.ref, kind: 'context' });
+  const handoff = await createCanvasConnection(source, { from: 'agent:root:one', to: 'agent:root:two', kind: 'handoff' });
+  let sequence = 0;
+  async function transfer(crash) {
+    const changes = (await listStaged(laptop)).reverse(), transactions = new Map();
+    for (const change of changes) { const ids = transactions.get(change.transactionId) ?? []; ids.push(change.id); transactions.set(change.transactionId, ids); }
+    const objects = await Promise.all([...new Set(changes.map(change => change.hash))].map(async hash => ({ hash, raw: await readObject(laptop, hash) })));
+    const body = encodePack({ machine: 'LAPTOP', sequence: ++sequence, changes, objects, transactions: [...transactions].map(([id, changeIds]) => ({ id, changeIds })) });
+    if (crash) { desktop.applyFault = { afterWrites: 1 }; await assert.rejects(applyPack(desktop, body), { code: 'injected_crash' }); await recoverIncomingGroups(desktop); }
+    assert.equal((await applyPack(desktop, body)).status, 'applied');
+    assert.deepEqual(await readCanvas(destination), await readCanvas(source));
+    assert.equal((await applyPack(desktop, body)).replayed, true);
+    await ackPublished(laptop, changes.map(change => change.id));
+  }
+  await transfer(true);
+  fixture.clock.now += 1000;
+  await removeCanvasRecord(source, 'cards', note.id, { expectedRevision: note.revision, expectedLayoutRevision: null });
+  await transfer(true);
+  const canvas = await readCanvas(destination);
+  assert.equal(canvas.cards.length, 0); assert.deepEqual(canvas.connections.map(connection => connection.id), [handoff.id]);
+});
+
+test('incoming connection packets reject dangling, foreign, rewritten and partial relationships without writing their targets', async t => {
+  const { desktop } = await world(t);
+  const { createCanvasCard } = await import('../engine/service/canvas.mjs');
+  const { createCanvasConnection } = await import('../engine/service/canvas-connections.mjs');
+  const context = { ...desktop, principal: { audience: 'desktop' } };
+  await mkdir(path.join(context.paths.mind, 'user/state'), { recursive: true });
+  await writeFile(path.join(context.paths.mind, 'user/state/one.md'), 'unit: one\nunit-id: root:one\nrole: executor\nstate: out\nmachine: DESKTOP\n\n');
+  const note = await createCanvasCard(context, { kind: 'note', title: 'Shared', text: 'Kept.' });
+  const edge = await createCanvasConnection(context, { from: 'agent:root:one', to: note.ref, kind: 'context' });
+  const target = { kind: 'mind', path: `user/gui/canvas/connections/${edge.id}.json` }, before = await readFile(path.join(context.paths.mind, target.path)), record = JSON.parse(before);
+  const noteTarget = { kind: 'mind', path: `user/gui/canvas/cards/${note.id}.json` }, noteBefore = await readFile(path.join(context.paths.mind, noteTarget.path));
+  for (const [destination, value] of [[target, record], [target, { ...record, machine: 'LAPTOP', to: 'note:../private' }],
+    [target, { ...record, machine: 'LAPTOP', secret: 'private' }], [noteTarget, { ...JSON.parse(noteBefore), machine: 'LAPTOP', deleted: true }]]) {
+    const raw = Buffer.from(JSON.stringify(value));
+    await assert.rejects(applyPack(desktop, pack([put(destination, raw)], [{ hash: hashBytes(raw), raw }])), { status: 422 });
+    assert.deepEqual(await readFile(path.join(context.paths.mind, target.path)), before);
+    assert.deepEqual(await readFile(path.join(context.paths.mind, noteTarget.path)), noteBefore);
+  }
+});
+
+test('typed canvas cards and mixed frames replicate and interrupted atomic moves recover as complete bundles', async t => {
+  const { fixture, desktop, laptop } = await world(t);
+  const { createCanvasCard, createCanvasGroup, patchCanvasGroup, readCanvas } = await import('../engine/service/canvas.mjs');
+  const source = { ...laptop, principal: { audience: 'desktop' } }, destination = { ...desktop, principal: { audience: 'desktop' } };
+  const state = 'unit: one\nunit-id: root:one\nrole: executor\nstate: out\nmachine: LAPTOP\n\n';
+  for (const context of [source, destination]) {
+    await mkdir(path.join(context.paths.mind, 'user/state'), { recursive: true });
+    await writeFile(path.join(context.paths.mind, 'user/state/one.md'), state);
+  }
+  let sequence = 0;
+  async function transfer(crash = false) {
+    const changes = await listStaged(laptop), transactions = new Map();
+    for (const change of changes) { const ids = transactions.get(change.transactionId) ?? []; ids.push(change.id); transactions.set(change.transactionId, ids); }
+    const objects = await Promise.all([...new Set(changes.map(change => change.hash))].map(async hash => ({ hash, raw: await readObject(laptop, hash) })));
+    assert.equal(objects.some(object => object.raw.toString().includes(source.paths.localDirectory)), false);
+    const body = encodePack({ machine: 'LAPTOP', sequence: ++sequence, changes, objects, transactions: [...transactions].map(([id, changeIds]) => ({ id, changeIds })) });
+    if (crash) { desktop.applyFault = { afterWrites: 1 }; await assert.rejects(applyPack(desktop, body), { code: 'injected_crash' }); await recoverIncomingGroups(desktop); }
+    assert.equal((await applyPack(desktop, body)).status, 'applied');
+    assert.deepEqual(await readCanvas(destination), await readCanvas(source));
+    await ackPublished(laptop, changes.map(change => change.id));
+  }
+  const note = await createCanvasCard(source, { kind: 'note', title: 'Shared', text: 'Shared note.', position: { x: 10, y: 20 }, expectedLayoutRevision: null });
+  const group = await createCanvasGroup(source, { title: 'Mixed', members: [note.ref, 'agent:root:one'] });
+  await createCanvasGroup(source, { title: 'Empty', members: [] });
+  await transfer();
+  fixture.clock.now += 1000;
+  const layout = await readFile(path.join(source.paths.mind, 'user/gui/layout.json'));
+  await patchCanvasGroup(source, group.id, { move: { x: 15, y: 25 }, expectedRevision: group.revision, expectedLayoutRevision: hashBytes(layout) });
+  await transfer(true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(destination.paths.mind, 'user/gui/layout.json'))).cards[note.ref], { x: 25, y: 45 });
+  assert.equal(await readFile(path.join(destination.paths.mind, 'user/state/one.md'), 'utf8'), state);
+});
+
+test('canvas packets reject foreign writers private fields malformed refs and incomplete relationship deletes before writes', async t => {
+  const { fixture, desktop, laptop } = await world(t);
+  const { createCanvasCard, createCanvasGroup } = await import('../engine/service/canvas.mjs');
+  const context = { ...desktop, principal: { audience: 'desktop' } };
+  const card = await createCanvasCard(context, { kind: 'note', title: 'Shared', text: 'Original.' });
+  await createCanvasGroup(context, { title: 'Frame', members: [card.ref] });
+  const target = { kind: 'mind', path: `user/gui/canvas/cards/${card.id}.json` }, before = await readFile(path.join(desktop.paths.mind, target.path)), record = JSON.parse(before);
+  const at = new Date(fixture.clock.now).toISOString();
+  const groupId = uuidV8(['malformed-canvas-group']);
+  for (const [destination, value] of [[target, { ...record, text: 'Foreign owner.' }], [target, { ...record, machine: 'LAPTOP', localPath: laptop.paths.mind }],
+    [target, { ...record, machine: 'LAPTOP', deleted: true }], [{ kind: 'mind', path: `user/gui/canvas/groups/${groupId}.json` }, { format: 'onem1nd-canvas-group-v1', id: groupId, title: 'Invalid', members: [`board:${card.id}`], createdAt: at, updatedAt: at, deleted: false, machine: 'LAPTOP' }]]) {
+    const raw = Buffer.from(JSON.stringify(value));
+    await assert.rejects(applyPack(desktop, pack([put(destination, raw)], [{ hash: hashBytes(raw), raw }])), { status: 422 });
+    assert.deepEqual(await readFile(path.join(desktop.paths.mind, target.path)), before);
+  }
+});
+
+test('concurrent note edits preserve the newer text and a conflicting copy of the incoming text', async t => {
+  const { fixture, desktop, laptop } = await world(t);
+  const { createCanvasCard, patchCanvasCard } = await import('../engine/service/canvas.mjs');
+  const context = { ...desktop, principal: { audience: 'desktop' } };
+  const card = await createCanvasCard(context, { kind: 'note', title: 'Shared', text: 'Initial.' });
+  const target = { kind: 'mind', path: `user/gui/canvas/cards/${card.id}.json` };
+  const initial = JSON.parse(await readFile(path.join(desktop.paths.mind, target.path)));
+  fixture.clock.now += 5000;
+  await patchCanvasCard(context, card.id, { text: 'Newer local text.', expectedRevision: card.revision });
+  const raw = Buffer.from(JSON.stringify({ ...initial, text: 'Concurrent remote text.', machine: 'LAPTOP', updatedAt: '2026-10-10T12:00:01.000Z' }));
+  const change = put(target, raw, { at: '2026-10-10T12:00:01.000Z', baseHash: card.revision });
+  assert.equal((await applyPack(desktop, pack([change], [{ hash: hashBytes(raw), raw }]))).status, 'applied');
+  assert.equal(JSON.parse(await readFile(path.join(desktop.paths.mind, target.path))).text, 'Newer local text.');
+  const names = await readdir(path.dirname(path.join(desktop.paths.mind, target.path)));
+  const copy = names.find(name => name.includes('.conflict-'));
+  assert.ok(copy);
+  assert.equal(JSON.parse(await readFile(path.join(desktop.paths.mind, 'user/gui/canvas/cards', copy))).text, 'Concurrent remote text.');
+  assert.ok(desktop.store.events.some(event => event.type === 'sync.conflict'));
+});
+
 test('machine Settings reports sync only from their owner, preserve offline reads and reject private or tampered records before writes', async t => {
   const { fixture, desktop, laptop } = await world(t);
   laptop.store.aclRunner = fixture.store.aclRunner;

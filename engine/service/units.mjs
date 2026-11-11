@@ -9,30 +9,27 @@ import { prepareUnitMembershipRemoval, projectGroup } from './groups.mjs';
 import { editChatMetadata, projectChatBytes } from './chats.mjs';
 import { stopSession } from './adapters.mjs';
 import { noteSync, openSync, stageTransaction } from '../sync/store.mjs';
-import { clusterChoices, clusterEntry, clusterEvents, rawClusters, readCluster, resolveClusterLink } from './clusters.mjs';
+import { clusterChoices, clusterEntry, clusterEvents, prepareWorkspaceMembership, rawClusters, readCluster, resolveClusterLink } from './clusters.mjs';
+import { readRepositoryIdentity } from './cluster-git.mjs';
 import { launchBoundary, validateRunsIn } from './runs-in.mjs';
+import { lookKnown } from './looks.mjs';
 import { connectedClients, prepareDefaultRunsIn } from './settings.mjs';
+import { adaptCanvasLayout, prepareUnitCanvasRemoval, validateCanvasBundle } from './canvas.mjs';
 
 export async function createUnit(context, input, options = {}) {
-  if (input?.runsIn) {
-    if (context.principal?.audience !== 'desktop') throw new CoreError(403, 'forbidden', 'Only the desktop may choose an agent runtime.');
-    if (input.machine !== context.paths.machine) throw new CoreError(409, 'machine_unavailable', 'Create the agent on its selected owner.');
-    if (input.fresh !== undefined && typeof input.fresh !== 'boolean') throw new CoreError(422, 'invalid_body', 'Fresh must be a boolean.');
-  }
-  if (input?.clusterId) input = await deriveClusterUnit(context, input);
   const run = () => options.receipt ? withReceipt(context.store, options.receipt, async (receipt) => {
-    const prepared = await prepareCreate(context, input);
+    const prepared = await prepareUnitCreation(context, input);
     return finish(context, prepared, { ...prepared.transaction, receipt });
   }) : createPrepared(context, input);
   return input.role === 'overseer' ? withLocks(context.store, ['overseer:create'], run) : run();
 }
 
 async function createPrepared(context, input) {
-  const prepared = await prepareCreate(context, input);
+  const prepared = await prepareUnitCreation(context, input);
   return finish(context, prepared, prepared.transaction);
 }
 
-export async function connectLead(context, unitId, input) {
+export async function connectLead(context, unitId, input, { canvas = false } = {}) {
   if (input?.confirmed !== true) throw new CoreError(422, 'invalid_body', 'Connecting a lead needs confirmation.');
   const parsed = parseUnitId(unitId);
   if (parsed.id === 'root:master' || parsed.role === 'master') {
@@ -54,20 +51,22 @@ export async function connectLead(context, unitId, input) {
   if (leadId) {
     const lead = parseUnitId(leadId);
     next = setHeader(next, 'lead', lead.unit);
-  }
+  } else next = setHeader(next, 'lead', null);
   const events = [
     { name: 'unit.changed', data: { unit: { id: parsed.id, leadId } } },
-    { name: 'view.changed', data: { revision: hashBytes(next), collections: ['units', 'leads', 'squads'] } },
+    { name: 'view.changed', data: { revision: hashBytes(next), collections: ['units', 'leads', 'squads', 'canvas'] } },
   ];
+  const response = { unitId: parsed.id, leadId, revision: hashBytes(next) };
+  const transaction = transactionOf(context, [{ resource: current.relative, recordPath: current.absolute,
+    beforeRevision: input.expectedRevision, afterBytes: next }], events);
+  if (canvas) {
+    await commitChange(context, { ...transaction, events: events.filter(event => event.name === 'view.changed'), response: { status: 200, body: response } });
+    return response;
+  }
   return finish(context, {
     events,
     stage: [{ target: { kind: 'mind', path: current.relative }, bytes: next }],
-  }, transactionOf(context, [{
-    resource: current.relative,
-    recordPath: current.absolute,
-    beforeRevision: input.expectedRevision,
-    afterBytes: next,
-  }], events));
+  }, transaction);
 }
 
 export async function setUnitAlias(context, unitId, input) {
@@ -157,7 +156,7 @@ export async function removeUnit(context, unitId, input) {
     membership = await prepareUnitMembershipRemoval(context, parsed.id);
     const unit = view.units.find((unit) => unit.id === parsed.id);
     const next = replaceHeader(current.bytes, 'removed', 'true');
-    const entries = [{ resource: current.relative, recordPath: current.absolute, beforeRevision: input.expectedRevision, beforeBytes: current.bytes, afterBytes: next }, ...membership.entries];
+    const entries = [{ resource: current.relative, recordPath: current.absolute, beforeRevision: input.expectedRevision, beforeBytes: current.bytes, afterBytes: next }, ...membership.entries, ...await prepareUnitCanvasRemoval(context, parsed.id)];
     const archivedUnit = { ...unit, removed: true, revision: revisionOf(next), sessionIds: [] };
     const events = [{ name: 'unit.changed', data: { unit: archivedUnit } }, ...membership.events];
     const undoEvents = [{ name: 'unit.changed', data: { unit: { ...unit, sessionIds: [] } } }, ...membership.undoEvents];
@@ -169,7 +168,7 @@ export async function removeUnit(context, unitId, input) {
       events.push({ name: 'chat.changed', chatId: chat.id, data: { chat: projectChatBytes(afterBytes, chat.id, chat) } });
       undoEvents.push({ name: 'chat.changed', chatId: chat.id, data: { chat } });
     }
-    const changed = { name: 'view.changed', data: { revision: revisionOf(next), collections: ['units', 'mailboxes', 'chats', 'groups', 'leads', 'squads'] } };
+    const changed = { name: 'view.changed', data: { revision: revisionOf(next), collections: ['units', 'mailboxes', 'chats', 'groups', 'leads', 'squads', 'canvas'] } };
     events.push(changed);
     undoEvents.push({ ...changed, data: { ...changed.data, revision: unit.revision } });
     const undo = await prepareChangeUndo(context, { id: journal.id, permission: 'unit.create', resourceIds: [parsed.id], entries, events: undoEvents });
@@ -181,11 +180,18 @@ export async function removeUnit(context, unitId, input) {
 }
 
 export async function patchLayout(context, input) {
+  return withLocalChanges(context.store, () => patchLayoutLocked(context, input));
+}
+
+async function patchLayoutLocked(context, input) {
   const nodes = input?.nodes ?? null;
   const groups = input?.groups ?? null;
-  if (!nodes && !groups) throw new CoreError(422, 'invalid_body', 'A layout patch needs a node or a group.');
+  const cards = input?.cards ?? null;
+  const frames = input?.frames ?? null;
+  if (!nodes && !groups && !cards && !frames) throw new CoreError(422, 'invalid_body', 'A layout patch needs a node, card, group or frame.');
+  for (const values of [nodes, groups, cards, frames]) if (values !== null && (typeof values !== 'object' || Array.isArray(values) || Object.keys(values).length > 1024)) throw new CoreError(422, 'invalid_body', 'A layout patch must contain bounded position maps.');
   const current = await readJson(context, 'user/gui/layout.json');
-  const layout = current.value ?? { format: 'hivem1nd-layout-v1', nodes: {}, groups: {} }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
+  const layout = adaptCanvasLayout(current.value);
   const nextNodes = { ...(layout.nodes ?? {}) };
   const nextGroups = { ...(layout.groups ?? {}) };
   for (const [id, position] of Object.entries(nodes ?? {})) {
@@ -202,21 +208,23 @@ export async function patchLayout(context, input) {
     if (id.startsWith('cluster:') && group?.x === undefined && group?.y === undefined && Object.prototype.hasOwnProperty.call(group, 'collapsed')) nextGroups[id] = { ...prior, collapsed };
     else nextGroups[id] = { ...prior, x: coordinate(group?.x), y: coordinate(group?.y), collapsed };
   }
-  const next = { ...layout, format: 'hivem1nd-layout-v1', nodes: nextNodes, groups: nextGroups }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
+  const nextCards = { ...layout.cards }, nextFrames = { ...layout.frames };
+  for (const [id, at] of Object.entries(cards ?? {})) nextCards[id] = { x: coordinate(at?.x), y: coordinate(at?.y) };
+  for (const [id, at] of Object.entries(frames ?? {})) nextFrames[id] = { x: coordinate(at?.x), y: coordinate(at?.y) };
+  const next = { ...layout, nodes: nextNodes, groups: nextGroups, cards: nextCards, frames: nextFrames };
   const bytes = Buffer.from(`${canonicalJson(next)}\n`);
+  await validateCanvasBundle(context, [{ target: { kind: 'mind', path: 'user/gui/layout.json' }, bytes }]);
   const events = [
     { name: 'layout.changed', data: { layout: next, revision: hashBytes(bytes) } },
-    { name: 'view.changed', data: { revision: hashBytes(bytes), collections: ['units'] } },
+    { name: 'view.changed', data: { revision: hashBytes(bytes), collections: ['units', 'canvas'] } },
   ];
-  return finish(context, {
-    events,
-    stage: [{ target: { kind: 'mind', path: 'user/gui/layout.json' }, bytes }],
-  }, transactionOf(context, [{
+  const result = await commitChange(context, { id: randomUUID(), entries: [{
     resource: 'user/gui/layout.json',
     recordPath: absolute(context, 'user/gui/layout.json'),
     beforeRevision: input.expectedRevision ?? null,
     afterBytes: bytes,
-  }], events));
+  }], events, response: { status: 200, body: { layout: next, revision: hashBytes(bytes) } } });
+  return { ...result, replayed: false };
 }
 
 export async function patchSettings(context, input) {
@@ -224,7 +232,7 @@ export async function patchSettings(context, input) {
   const hasLanguage = Object.prototype.hasOwnProperty.call(input ?? {}, 'language');
   const hasSendToAgent = Object.hasOwn(input ?? {}, 'sendToAgent');
   if (!hasLook && !hasLanguage && !hasSendToAgent) throw new CoreError(422, 'invalid_body', 'Settings need a look or a language.');
-  if (hasLook && !['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk'].includes(input.look)) throw new CoreError(422, 'invalid_body', 'The look is not supported.');
+  if (hasLook && !(await lookKnown(context, input.look))) throw new CoreError(422, 'invalid_body', 'The look is not supported.');
   if (hasLanguage && input.language !== 'en' && input.language !== 'es') throw new CoreError(422, 'invalid_body', 'The language is not supported.');
   if (hasSendToAgent && typeof input.sendToAgent !== 'boolean') throw new CoreError(422, 'invalid_body', 'Send to agent must be a boolean.');
   const current = await readJson(context, 'user/gui/settings.json');
@@ -248,7 +256,15 @@ export async function patchSettings(context, input) {
   }], events));
 }
 
-async function prepareCreate(context, input) {
+export async function prepareUnitCreation(context, input, { unitName = null, leadId: selectedLead } = {}) {
+  if (input?.runsIn) {
+    if (context.principal?.audience !== 'desktop') throw new CoreError(403, 'forbidden', 'Only the desktop may choose an agent runtime.');
+    if (input.machine !== context.paths.machine) throw new CoreError(409, 'machine_unavailable', 'Create the agent on its selected owner.');
+    if (input.fresh !== undefined && typeof input.fresh !== 'boolean') throw new CoreError(422, 'invalid_body', 'Fresh must be a boolean.');
+  }
+  if (input?.clusterId) input = await deriveClusterUnit(context, input);
+  if (unitName !== null) input = { ...input, unit: unitName };
+  if (selectedLead !== undefined) input = { ...input, leadId: selectedLead };
   const capabilities = input.runsIn ? await connectedClients(context) : [];
   const runsIn = input.runsIn ? validateRunsIn(input.runsIn, capabilities) : null;
   if (runsIn && !launchBoundary(capabilities.find(client => client.id === runsIn.client))) throw new CoreError(409, 'scope_unavailable', 'The selected runtime has no verified native boundary.');
@@ -392,13 +408,53 @@ export async function resolveUnitCluster(context, unitId) {
   return choice.clusterId;
 }
 
+export async function assignUnitRepository(context, unitId, projectId, input, { status = 200 } = {}) {
+  if (context.principal?.audience !== 'desktop' || context.principal.capabilities && !context.principal.capabilities.includes('unit.connect')) throw new CoreError(403, 'forbidden', 'Only the desktop may assign a repository.');
+  if (input.confirmed !== true) throw new CoreError(422, 'confirmation_required', 'Changing the work repository requires confirmation.');
+  const parsed = parseUnitId(unitId);
+  return withLocks(context.store, [`launch:${parsed.id}`], () => withLocalChanges(context.store, async () => {
+    const current = await readState(context, parsed);
+    if (!current || header(current.bytes, 'removed') === 'true') throw new CoreError(404, 'unit_not_found', 'The unit does not exist.');
+    if (['master', 'overseer'].includes(header(current.bytes, 'role'))) throw new CoreError(422, 'invalid_unit', 'This agent cannot be assigned on the canvas.');
+    if (header(current.bytes, 'machine') !== context.paths.machine) throw new CoreError(409, 'machine_unavailable', 'Change the repository on the owning machine.');
+    checkRevision(current.bytes, input.expectedRevision);
+    const choice = await clusterChoices(context, unitId), clusters = await rawClusters(context);
+    const target = projectId === null ? null : clusters.find(item => !item.cluster.deleted && item.cluster.link.kind === 'repository' && item.cluster.link.projectId === projectId);
+    if (projectId !== null && !target) throw new CoreError(409, 'scope_unavailable', 'The repository has no assigned cluster.');
+    const guarded = target ?? clusters.find(item => item.cluster.id === choice.clusterId);
+    if (guarded) checkRevision(guarded.bytes, input.expectedClusterRevision);
+    const verifyRepository = async () => {
+      if (!target) return;
+      const mapping = await resolveClusterLink(context, target.cluster.link, context.paths.machine);
+      const repository = await readRepositoryIdentity(mapping.localPath, context.settingsOwner ?? context);
+      if (!mapping.repositoryId || repository.id !== mapping.repositoryId) throw new CoreError(409, 'scope_unavailable', 'The repository identity is unavailable.');
+    };
+    await verifyRepository();
+    await prepareWorkspaceMembership(context, unitId, target?.cluster.id ?? null);
+    for (const session of (await readSessions(context)).filter(session => session.unitId === unitId && session.state !== 'stopped')) {
+      const stopped = await stopSession(context, session.id, { confirmed: true });
+      if (stopped.acknowledged !== true) throw new CoreError(409, 'stop_unavailable', 'The running session did not acknowledge the stop.');
+    }
+    checkRevision((await readState(context, parsed))?.bytes, input.expectedRevision);
+    if (guarded) checkRevision((await rawClusters(context)).find(item => item.cluster.id === guarded.cluster.id)?.bytes, input.expectedClusterRevision);
+    await verifyRepository();
+    const membership = await prepareWorkspaceMembership(context, unitId, target?.cluster.id ?? null);
+    const next = replaceHeader(setHeader(current.bytes, 'cluster-id', target?.cluster.id ?? null), 'workspace-revision', randomUUID());
+    const entries = [{ resource: current.relative, recordPath: current.absolute, beforeRevision: revisionOf(current.bytes), afterBytes: next }, ...membership.entries];
+    const result = { unitId, clusterId: target?.cluster.id ?? null, repositoryId: projectId, revision: revisionOf(next) };
+    await commitChange(context, { id: randomUUID(), entries, events: [...membership.events,
+      { name: 'view.changed', data: { revision: result.revision, collections: ['units', 'clusters', 'groups', 'chats', 'canvas'] } }], response: { status, body: result } });
+    return result;
+  }));
+}
+
 async function deriveClusterUnit(context, input) {
   const cluster = await readCluster(context, input.clusterId, { machine: input.machine ?? context.paths.machine });
   if (input.expectedRevision !== undefined && input.expectedRevision !== cluster.revision) throw new CoreError(409, 'cluster_changed', 'The selected cluster changed before agent creation.');
   if (!CLUSTER_ROLES.includes(input.role)) throw new CoreError(422, 'invalid_role', 'A cluster agent has a preset role or a custom one.');
   const custom = validateCustomRole(input.role, input.roleName, input.roleDescription);
-  const mapping = cluster.link.kind === 'none' ? null : await resolveClusterLink(context, cluster.link, context.paths.machine);
-  const scope = cluster.link.kind === 'repository' ? { kind: 'project', name: mapping.projectId } : { kind: 'root' };
+  if (cluster.link.kind !== 'none') await resolveClusterLink(context, cluster.link, context.paths.machine);
+  const scope = cluster.link.kind === 'repository' ? { kind: 'project', name: cluster.link.projectId } : { kind: 'root' };
   const records = (await readUnitStates(context)).sort((left, right) => left.id.localeCompare(right.id)), clusters = await rawClusters(context);
   const base = `${custom ? roleSlug(custom.name) : input.role}-${scope.name ?? cluster.id.slice(0, 8)}`.slice(0, 70);
   let unit = base, index = 2;

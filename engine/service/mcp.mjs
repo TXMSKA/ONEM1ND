@@ -23,6 +23,8 @@ import { additionsForUnit, readScopedAdditions } from './additions.mjs';
 import { assertNoLinks } from './paths.mjs';
 import { openInApp } from './app-bridge.mjs';
 import { assertPlanActor, callPlanTool, planToolSchemas, planBindingForSession, planFileTool, assertOrdinaryRunSend, readPlanInbox } from './runs.mjs';
+import { readCanvasContext, readCanvasNote } from './canvas-connections.mjs';
+import { assertOverseerCreation, createConversation, createConversationGroup } from './conversations.mjs';
 
 const PROTOCOL = '2025-03-26';
 const MUTATIONS = new Set(['blueprint_create', 'void_create', 'blueprint_add_node', 'blueprint_update_node', 'blueprint_remove_node', 'blueprint_reply_comment', 'void_replace_range', 'void_reply_comment']);
@@ -30,7 +32,8 @@ const MUTATIONS = new Set(['blueprint_create', 'void_create', 'blueprint_add_nod
 export function localToolNames(context) {
   return lyraToolDefinitions().filter(tool => context.localPlanBinding?.unitId !== null || tool.name.startsWith('plan_') || ['m1nd_read', 'file_read', 'file_write'].includes(tool.name)).filter(tool => !tool.name.startsWith('plan_') || tool.name === 'plan_propose'
     || context.localPlanBinding && (tool.name !== 'plan_dispatch' || context.localPlanBinding.lead === true)).filter(tool => tool.name !== 'plan_propose'
-    || !context.localPlanBinding && context.localLead === true).map(tool => tool.name);
+    || !context.localPlanBinding && context.localLead === true).filter(tool => !['conversation_create', 'canvas_group_create'].includes(tool.name)
+      || context.localCreation === true).map(tool => tool.name);
 }
 
 function localText(value) {
@@ -77,6 +80,18 @@ export async function callLocalTool(context, registration, event, signal) {
   if (!isUuid(event?.id) || !localToolNames(context).includes(event.name) || !['allowed', 'ask'].includes(event.permission)) throw new CoreError(403, 'forbidden', 'This tool is unavailable to the local actor.');
   const args = validateLyraInput(event.name, event.input);
   const tool = lyraToolDefinitions().find(item => item.name === event.name);
+  if (['conversation_create', 'canvas_group_create'].includes(event.name)) {
+    try {
+      signal?.throwIfAborted();
+      await assertOverseerCreation(context, args);
+      return await transactLegacy(context, `lyra/${event.name}`, args, registration, 'local', async () => {
+        if (!await approveLocalTool(context, tool, args, args.requestId, signal)) return { error: 'denied', ...(event.permission === 'ask' ? { decision: 'once' } : {}) };
+        await verify(); signal?.throwIfAborted();
+        const result = await executeLocalTool(context, registration, event.name, args, event.id, signal);
+        return { output: localOutput(result), ...(event.permission === 'ask' ? { decision: 'once' } : {}) };
+      });
+    } catch (error) { return { output: localOutput(safeError(error, args.requestId)), error: 'failed' }; }
+  }
   if (event.name.startsWith('plan_') && event.name !== 'plan_propose') {
     const binding = context.localPlanBinding;
     if (!binding || args.runId !== binding.runId || args.attemptId && args.attemptId !== binding.attemptId
@@ -136,6 +151,8 @@ async function waitLocalApproval(context, id, signal) {
 }
 
 async function executeLocalTool(context, registration, name, args, id, signal) {
+  if (name === 'conversation_create') return createConversation(context, args);
+  if (name === 'canvas_group_create') return createConversationGroup(context, args);
   if (name === 'message_send') await assertOrdinaryRunSend(context);
   if (context.localPlanBinding?.role && name === 'm1nd_read') {
     const binding = await assertPlanActor(context, context.localPlanBinding.runId);
@@ -173,6 +190,11 @@ async function executeLocalTool(context, registration, name, args, id, signal) {
 
 async function readLocalResource(context, registration, args) {
   const scope = await verifiedSessionScope(context);
+  if (['notes', 'connections'].includes(args.resourceId)) {
+    const canvas = await readCanvasContext(context);
+    return args.resourceId === 'notes' ? canvas.notes : canvas.handoffs;
+  }
+  if (args.resourceId.startsWith('note:')) return readCanvasNote(context, args.resourceId.slice(5));
   if (args.resourceId === `unit:${registration.unitId}`) {
     const unit = await readDetail(context, 'units', registration.unitId);
     return { id: unit.id, role: unit.role, leadId: unit.leadId, clusterId: unit.clusterId, status: unit.status, runsIn: unit.runsIn };
@@ -242,9 +264,25 @@ const revision = { type: 'string', format: 'hash', maxLength: 64 };
 const requestId = { type: 'string', format: 'uuid', maxLength: 36 };
 const text = { type: 'string', maxLength: 10000 };
 const documentTitle = { type: 'string', minLength: 1, maxLength: 120 };
+const canvasPosition = { type: 'object', properties: { x: { type: 'number', minimum: -100000, maximum: 100000 }, y: { type: 'number', minimum: -100000, maximum: 100000 } }, required: ['x', 'y'], additionalProperties: false };
+const agentChoice = { anyOf: [{ type: 'string', enum: ['same-as-overseer'] }, { type: 'object', properties: {
+  client: { type: 'string', maxLength: 32 }, model: { type: 'string', maxLength: 256 }, effort: { type: ['string', 'null'], maxLength: 64 },
+  mode: { type: ['string', 'null'], maxLength: 32 }, account: { type: 'string', maxLength: 80 },
+}, required: ['client', 'model', 'effort', 'mode'], additionalProperties: false }] };
 
 export function toolSchemas() {
   return [
+    tool('conversation_create', 'Create one Ready conversation as the registered Overseer on its owner. Inherit its agent by default. Reuse requestId after a lost response; completed calls remain created if a later team call fails. This does not launch work.', {
+      templateId: { type: 'string', minLength: 1, maxLength: 60 }, templateRevision: revision, repositoryId: { type: 'string', maxLength: 80 },
+      agentChoice, leadId: { type: ['string', 'null'], maxLength: 256 }, position: canvasPosition,
+      expectedLayoutRevision: revision, expectedRepositoryRevision: revision, requestId,
+    }, ['templateId', 'requestId']),
+    tool('canvas_group_create', 'Create one persisted visual frame as the registered Overseer. Members are canonical typed references; grouping changes no workspace or execution authority. Retry the same requestId after failure without recreating earlier conversations.', {
+      title: { type: 'string', minLength: 1, maxLength: 240 }, members: { type: 'array', maxItems: 255, items: { type: 'string', maxLength: 300 } },
+      position: canvasPosition, expectedLayoutRevision: revision, requestId,
+    }, ['title', 'members', 'requestId']),
+    tool('canvas_context', 'List the handoff recipients and note references attached to this owned agent. Connections grant no execution or file authority.', {}, []),
+    tool('canvas_note_read', 'Read one plain-text note attached to this owned agent.', { noteId: resourceId }, ['noteId']),
     ...planToolSchemas(),
     tool('plan_propose', 'Propose a plan to the person as a draft card in the chat of the cluster this agent leads. Nothing is built or sent; new tasks go to the lead until the person changes them.', { clusterId: resourceId, title: { type: 'string', maxLength: 240 }, branch: { type: 'string', maxLength: 240 },
       tasks: { type: 'array', maxItems: 50, items: { type: 'object' } }, requestId }, ['clusterId', 'title', 'tasks']),
@@ -309,11 +347,15 @@ function checkArgs(name, args) {
 }
 
 function valueMatches(rule, value) {
+  if (rule.anyOf) return rule.anyOf.some(choice => valueMatches(choice, value));
   if (Array.isArray(rule.type)) return value === null && rule.type.includes('null') || typeof value === 'string' && rule.type.includes('string') && value.length <= (rule.maxLength ?? Infinity);
-  if (rule.type === 'integer') return Number.isInteger(value) && value >= (rule.minimum ?? 0) && value <= Number.MAX_SAFE_INTEGER;
-  if (rule.type === 'object') return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  if (rule.type === 'number') return typeof value === 'number' && Number.isFinite(value) && value >= (rule.minimum ?? -Infinity) && value <= (rule.maximum ?? Infinity);
+  if (rule.type === 'integer') return Number.isInteger(value) && value >= (rule.minimum ?? 0) && value <= (rule.maximum ?? Number.MAX_SAFE_INTEGER);
+  if (rule.type === 'object') return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && (!rule.properties
+    || (rule.required ?? []).every(key => Object.hasOwn(value, key)) && Object.entries(value).every(([key, child]) => rule.properties[key] ? valueMatches(rule.properties[key], child) : rule.additionalProperties !== false));
   if (rule.type === 'array') return Array.isArray(value) && value.length <= rule.maxItems && value.every(item => valueMatches(rule.items, item));
   if (rule.type !== 'string' || typeof value !== 'string') return false;
+  if (value.length < (rule.minLength ?? 0)) return false;
   if (rule.maxLength && value.length > rule.maxLength) return false;
   if (rule.enum && !rule.enum.includes(value)) return false;
   if (rule.format === 'uuid') return isUuid(value);
@@ -340,6 +382,13 @@ async function runTool(context, name, args) {
   }
   if (name.startsWith('plan_')) return callPlanTool(context, name, args);
   const planBinding = await planBindingForSession(context, context.principal?.sessionId ?? context.credential?.sessionId);
+  if (['conversation_create', 'canvas_group_create'].includes(name)) {
+    if (planBinding) throw new CoreError(403, 'forbidden', 'Plan actors cannot create conversations or canvas groups.');
+    const registration = await canonicalRegistration(context);
+    if (!await proveBinding(context, registration)) throw new CoreError(403, 'forbidden', 'The Overseer process is no longer owned.');
+    await assertOverseerCreation(context);
+    return name === 'conversation_create' ? createConversation(context, args) : createConversationGroup(context, args);
+  }
   if (planBinding && ['list_inbox', 'read_inbox', 'history'].includes(name)) {
     if (args.unit !== undefined && args.unit !== planBinding.unitId || args.nativeSessionId !== undefined && args.nativeSessionId !== planBinding.nativeSessionId
       || args.client !== undefined && args.client !== planBinding.client) throw new CoreError(403, 'forbidden', 'The plan inbox belongs to another actor.');
@@ -350,6 +399,8 @@ async function runTool(context, name, args) {
   }
   if (planBinding && ['file_read', 'file_write'].includes(name)) return planFileTool(context, name, { ...args, expectedRevision: args.expectedRevision ?? null });
   if (planBinding?.unitId === null) throw new CoreError(403, 'forbidden', 'A direct plan actor may use only its bound plan tools.');
+  if (name === 'canvas_context') return readCanvasContext(context);
+  if (name === 'canvas_note_read') return readCanvasNote(context, args.noteId);
   if (name === 'native_permission') {
     const registration = await canonicalRegistration(context);
     await verifiedSessionScope(context);

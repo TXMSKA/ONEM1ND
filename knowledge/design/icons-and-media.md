@@ -14,6 +14,9 @@ Where an icon comes from and how it is embedded, and how images, video and fonts
 - **Brand marks are drawings, not icons.** A logo, a wordmark or a product mark is the only hand-drawn path. When the artwork exists, the mark is traced from it rather than typeset, and when a brand sheet and the artwork disagree on a value, the artwork wins. A package shared by several brands carries no mark at all.
 - **An icon that is the only content of a control has an accessible name.** An icon beside a text label is decorative and hidden from assistive technology.
 - **Emoji never stand in for an icon set**, and neither do Unicode glyphs such as a heavy check, an arrow, a chevron or a cross used as a close button.
+- **Centred by eye, not by box.** An asymmetric glyph inside a round or square control, such as a play triangle, is nudged toward its light side until it looks centred; the bounding box centre is judged in the zoomed render, not trusted.
+
+Source for the last item: Tom's note on the reel "20 Ways to Unslop AI Designs" (https://www.instagram.com/reel/DfcnAJFhAa1/), 2026-11-10.
 
 ## Choosing whether to add icons
 

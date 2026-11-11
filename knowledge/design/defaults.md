@@ -24,6 +24,10 @@ These carry no information and appear whatever the subject.
 - A decorative terminal window or code block on a page that sells nothing technical.
 - A badge, pill or capsule around ordinary metadata. A status that changes what the person does next, such as paid or overdue, is state rather than metadata: it is shown as its word in the status colour, with a second cue from [data-display](categories/data-display.md#live-and-changing-values).
 - Version or build labels, scroll cues, rotated vertical text and decorative crosshair lines on a page that is not about any of them.
+- A word of a heading set in italic for decoration, where the sentence asks for no emphasis.
+- An announcement pill or a "New" badge above a hero that announces nothing the visitor can act on.
+
+Source for the last two items: Tom's note on the reel "20 Ways to Unslop AI Designs" (https://www.instagram.com/reel/DfcnAJFhAa1/), 2026-11-10.
 
 ## Page scaffolds
 

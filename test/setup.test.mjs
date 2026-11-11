@@ -16,9 +16,204 @@ import { text } from '../engine/texts.mjs';
 import { stubAclRunner } from '../engine/service/security.mjs';
 import { legacyTreeInventory } from '../engine/legacy-copy.mjs';
 import { legacySessions } from '../engine/relay/local-wake.mjs';
+import { createWizardServer } from '../gui/server.mjs';
 
 const KIT_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const createSetupSession = options => rawCreateSetupSession({ aclRunner: stubAclRunner(), ...options });
+
+async function oneScreenFixture(context, extra = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'onem1nd-one-screen-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const kitPath = path.join(root, 'kit'), homeDir = path.join(root, 'home'), mindPath = path.join(root, 'mind');
+  await mkdir(kitPath); await mkdir(homeDir);
+  await writeFile(path.join(kitPath, 'package.json'), JSON.stringify({ name: 'onem1nd', version: '1.0.0-beta.1', files: ['rules.md', 'files.md'] }));
+  await writeFile(path.join(kitPath, 'rules.md'), 'Rules.\n');
+  await writeFile(path.join(kitPath, 'files.md'), 'Formats.\n');
+  const options = { kitPath, mindPath, homeDir, cosmicPath: path.join(root, 'Cosmic'), hostname: 'TESTBOX', env: { PATH: '' }, language: 'en', oneScreenInstall: true, ...extra };
+  const session = await createSetupSession(options);
+  await session.useOneScreenInstall();
+  return { root, kitPath, homeDir, mindPath, options, session };
+}
+
+test('one-screen install starts at the folder, describes missing and existing folders, and persists the shortcut choice', async context => {
+  const { session, mindPath, options } = await oneScreenFixture(context, { shortcuts: true, folderIconPlatform: 'win32' });
+  const missing = await session.getStep();
+  assert.deepEqual([missing.id, missing.number, missing.total, missing.back, missing.action], ['location', 1, 2, false, 'Install']);
+  assert.equal(missing.folderState.kind, 'missing');
+  assert.equal(missing.folderState.title, text('en', 'folderWillCreate'));
+  assert.equal(missing.values.desktopShortcut, true);
+  assert.equal(missing.legacy, undefined); assert.equal(missing.relayPlus, undefined);
+  await mkdir(mindPath);
+  const empty = await session.answer({ mindPath, changeFolder: true, desktopShortcut: false });
+  assert.equal(empty.folderState.kind, 'empty');
+  const resumed = await createSetupSession(options); await resumed.useOneScreenInstall();
+  assert.equal((await resumed.getStep()).values.desktopShortcut, false);
+  await assert.rejects(resumed.back(), error => error.code === 'back_unavailable');
+});
+
+test('one-screen install joins only the installed line and version without replacing existing records', async context => {
+  const fixture = await oneScreenFixture(context);
+  await makeInstalledMind(fixture, 'onem1nd 1.0.0-beta.1');
+  const before = await legacyTreeInventory(fixture.mindPath);
+  const step = await fixture.session.getStep();
+  assert.equal(step.folderState.kind, 'join');
+  assert.equal(step.folderState.title, text('en', 'folderWillJoin'));
+  assert.equal(step.fields.some(field => field.id === 'attach'), false);
+  const progress = await fixture.session.answer({ mindPath: fixture.mindPath });
+  assert.deepEqual([progress.id, progress.number, progress.total], ['service', 2, 2]);
+  await fixture.session.answer({ confirm: true });
+  assert.equal((await fixture.session.install()).mode, 'join');
+  const after = await legacyTreeInventory(fixture.mindPath);
+  for (const entry of before) assert.deepEqual(after.find(item => item.path === entry.path), entry);
+});
+
+test('one-screen install refuses earlier minds and names the Overseer intake in both languages', async context => {
+  for (const version of ['2.0.0', '3.0.0', 'onem1nd 1.0.0-alpha.1', 'onem1nd 2.0.0']) {
+    const fixture = await oneScreenFixture(context);
+    await makeInstalledMind(fixture, version);
+    const before = await legacyTreeInventory(fixture.mindPath);
+    for (const language of ['en', 'es']) {
+      await fixture.session.setLanguage(language);
+      const step = await fixture.session.getStep();
+      assert.equal(step.blocked, true); assert.equal(step.folderState.kind, 'older');
+      assert.match(step.folderState.body, /Overseer/);
+      await assert.rejects(fixture.session.answer({ mindPath: fixture.mindPath }), error => error instanceof SetupValidationError && error.message.includes('Overseer'));
+    }
+    assert.equal(fixture.session.checkpoint, null);
+    assert.deepEqual(await legacyTreeInventory(fixture.mindPath), before);
+  }
+});
+
+test('one-screen install discards an unstarted migration draft and creates an empty mind without reading the old data', async context => {
+  const fixture = await oneScreenFixture(context);
+  const sourcePath = path.join(fixture.root, 'earlier');
+  await makeInstalledMind({ mindPath: sourcePath }, '2.0.0');
+  await writeFile(path.join(sourcePath, 'user', 'private.txt'), 'Earlier data.\n');
+  const before = await legacyTreeInventory(sourcePath);
+  const old = await createSetupSession({ ...fixture.options, oneScreenInstall: false, legacySourcePath: sourcePath });
+  await old.answer({}); await old.answer({ mindPath: fixture.mindPath });
+  const resumed = await createSetupSession(fixture.options); await resumed.useOneScreenInstall();
+  assert.equal((await resumed.getStep()).id, 'location');
+  await resumed.answer({ mindPath: fixture.mindPath, migrateLegacy: true });
+  await resumed.answer({ confirm: true });
+  const result = await resumed.install();
+  assert.equal(result.mode, 'create'); assert.equal(result.legacySourcePath, null);
+  assert.equal(await pathExists(path.join(fixture.mindPath, 'user', 'private.txt')), false);
+  assert.equal(await pathExists(path.join(fixture.mindPath, '.migration')), false);
+  assert.deepEqual(await legacyTreeInventory(sourcePath), before);
+});
+
+test('one-screen install revalidates a folder changed to an earlier mind before installation', async context => {
+  const fixture = await oneScreenFixture(context);
+  await fixture.session.answer({ mindPath: fixture.mindPath });
+  await fixture.session.answer({ confirm: true });
+  await makeInstalledMind(fixture, '3.0.0');
+  const before = await legacyTreeInventory(fixture.mindPath);
+  await assert.rejects(fixture.session.install(), /Overseer/);
+  assert.equal(fixture.session.checkpoint, null);
+  assert.equal((await fixture.session.getStep()).id, 'location');
+  assert.deepEqual(await legacyTreeInventory(fixture.mindPath), before);
+});
+
+test('one-screen ready step carries the completion-title and not Installing in English and Spanish', async context => {
+  for (const [language, installing, running] of [['en', 'Installing', 'ONEM1ND is running'], ['es', 'Instalando', 'ONEM1ND está en ejecución']]) {
+    const fixture = await oneScreenFixture(context, { language });
+    await fixture.session.answer({ mindPath: fixture.mindPath });
+    await fixture.session.answer({ confirm: true });
+    assert.equal((await fixture.session.install()).completed, true);
+    const ready = await fixture.session.getStep();
+    assert.equal(ready.id, 'ready'); assert.equal(ready.total, 2);
+    assert.equal(ready.title, running); assert.notEqual(ready.title, installing);
+    assert.ok(ready.progress.length > 0);
+    assert.notEqual(ready.description, undefined);
+  }
+});
+
+test('one-screen wizard rejects migration fields, installs at stage two, and opens only verified completion once', async context => {
+  const fixture = await oneScreenFixture(context, { serviceSetup: true, serviceDryRun: false, serviceProtect: false,
+    serviceRunner: async () => assert.fail('No login registration'), serviceQuery: async () => assert.fail('No login query'),
+    serviceStart: async () => ({ viewerUrl: 'http://127.0.0.1:9/gui/viewer' }) });
+  const opened = [];
+  const server = await createWizardServer({ session: fixture.session, openCompletedViewer: async url => opened.push(url), browseFolder: async () => null });
+  context.after(() => server.close());
+  const headers = { Authorization: 'Bearer ' + server.token, Origin: server.origin, 'Content-Type': 'application/json' };
+  const post = (route, body) => fetch(server.origin + '/api/v1/' + route, { method: 'POST', headers, body: JSON.stringify(body) });
+  assert.equal((await post('open', {})).status, 409);
+  assert.equal((await post('browse', {})).status, 200);
+  for (const key of ['migrateLegacy', 'closeLegacy', 'attach']) assert.equal((await post('answer', { values: { [key]: true } })).status, 400);
+  const response = await post('answer', { values: { mindPath: fixture.mindPath } });
+  assert.equal((await response.json()).data.number, 2);
+  const installed = await post('install', { confirm: true });
+  assert.equal(installed.status, 200); assert.equal((await installed.json()).data.completed, true);
+  assert.equal((await post('open', {})).status, 200); assert.equal((await post('open', {})).status, 200);
+  assert.deepEqual(opened, ['http://127.0.0.1:9/gui/viewer']);
+});
+
+test('one-screen setup never starts the service of an earlier completed mind', async context => {
+  const fixture = await oneScreenFixture(context);
+  await makeInstalledMind(fixture, '3.0.0');
+  await writeMachineRecord(fixture.mindPath, 'TESTBOX', { machine: 'TESTBOX', mind: fixture.mindPath, setup: 'done', agents: [], paths: [], excluded: [] });
+  const session = await createSetupSession({ ...fixture.options, serviceSetup: true, serviceDryRun: false,
+    serviceStart: async () => assert.fail('An earlier M1ND must not start') });
+  assert.equal((await session.getStep()).folderState.kind, 'older');
+  assert.equal(session.serviceState, undefined);
+});
+
+test('one-screen folder review refuses links and non-directories without touching their targets', async context => {
+  const fixture = await oneScreenFixture(context);
+  const file = path.join(fixture.root, 'file'); await writeFile(file, 'Personal file.');
+  const rejected = await fixture.session.answer({ mindPath: file, changeFolder: true });
+  assert.equal(rejected.folderState.kind, 'invalid'); assert.equal(rejected.blocked, true);
+  assert.equal(await readFile(file, 'utf8'), 'Personal file.');
+  const target = path.join(fixture.root, 'target'), link = path.join(fixture.root, 'link'); await mkdir(target);
+  await writeFile(path.join(target, 'personal.txt'), 'Personal data.');
+  try { await symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir'); }
+  catch (error) { if (['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) { context.skip('The host does not permit a directory link.'); return; } throw error; }
+  const before = await legacyTreeInventory(target);
+  for (const candidate of [link, path.join(link, 'child')]) {
+    assert.equal((await fixture.session.answer({ mindPath: candidate, changeFolder: true })).folderState.kind, 'invalid');
+    await assert.rejects(fixture.session.answer({ mindPath: candidate }), /accessible folder/);
+  }
+  assert.deepEqual(await legacyTreeInventory(target), before);
+});
+
+test('one-screen folder review reports denied paths in the selected language', async context => {
+  const fixture = await oneScreenFixture(context);
+  const denied = path.join(fixture.root, 'denied');
+  const original = fs.lstat;
+  fs.lstat = async (...args) => { if (args[0] === denied) throw Object.assign(new Error('private failure detail'), { code: 'EACCES' }); return original(...args); };
+  syncBuiltinESMExports();
+  try {
+    await fixture.session.setLanguage('es');
+    const step = await fixture.session.answer({ mindPath: denied, changeFolder: true });
+    assert.equal(step.folderState.kind, 'invalid');
+    assert.equal(step.folderState.body, text('es', 'folderUnavailableHint'));
+    assert.doesNotMatch(JSON.stringify(step.folderState), /private failure detail/);
+    await assert.rejects(fixture.session.answer({ mindPath: denied }), /carpeta accesible/);
+  } finally { fs.lstat = original; syncBuiltinESMExports(); }
+});
+
+for (const interrupted of ['prepare', 'close-legacy', 'copy', 'migrate', 'configure', 'start', 'open', 'ready']) {
+  test(`one-screen checkpoint resumes after ${interrupted} without copying previous data`, async context => {
+    const fixture = await oneScreenFixture(context);
+    const session = fixture.session;
+    await session.answer({ mindPath: fixture.mindPath }); await session.answer({ confirm: true });
+    const phase = session.phase.bind(session);
+    session.phase = (name, operation) => phase(name, async () => {
+      await operation();
+      if (name === interrupted) throw new Error('Injected phase interruption.');
+    });
+    await session.install().catch(error => assert.match(error.message, /Injected phase interruption/));
+    assert.equal(session.checkpoint.phase, interrupted);
+    const resumed = await createSetupSession(fixture.options);
+    assert.deepEqual([(await resumed.getStep()).id, (await resumed.getStep()).number], ['service', 2]);
+    const result = await resumed.install();
+    assert.equal(result.completed, true); assert.equal(result.mode, 'create');
+    assert.equal(result.legacySourcePath, null);
+    assert.equal(resumed.checkpoint.completed.length, 8);
+    assert.equal(await pathExists(path.join(fixture.mindPath, '.migration')), false);
+  });
+}
 
 test('setup exposes four descriptors and preserves unreviewed client files', async context => {
  const fixture=await makeFixture(context); const session=await createSetupSession({kitPath:KIT_PATH,...fixture,hostname:'TESTBOX',env:{PATH:''},language:'en'});
@@ -41,7 +236,7 @@ test('Back is available only from location',async context=>{
 });
 
 test('language changes preserve folder and four-step position',async context=>{
- const fixture=await makeFixture(context);const session=await createSetupSession({kitPath:KIT_PATH,...fixture,hostname:'TESTBOX',env:{PATH:''},language:'en'});await session.answer({});const step=await session.setLanguage('es');assert.equal(step.title,'Dónde se guarda la M1ND');assert.equal(step.values.mindPath,fixture.mindPath);assert.equal(step.action,'Continuar');await session.answer({mindPath:fixture.mindPath});assert.equal((await session.getStep()).title,'Iniciando el servicio Relay');
+ const fixture=await makeFixture(context);const session=await createSetupSession({kitPath:KIT_PATH,...fixture,hostname:'TESTBOX',env:{PATH:''},language:'en'});await session.answer({});const step=await session.setLanguage('es');assert.equal(step.title,'Ubicación de la M1ND');assert.equal(step.values.mindPath,fixture.mindPath);assert.equal(step.action,'Continuar');await session.answer({mindPath:fixture.mindPath});assert.equal((await session.getStep()).title,'Iniciando el servicio Relay');
 });
 
 test('a resumed location retains the selected folder',async context=>{

@@ -1,6 +1,7 @@
 import './relay-local-state.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -112,6 +113,23 @@ test('unbound MCP server does not register itself from its correlation ID', asyn
     { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'reminder', arguments: { nativeSessionId: 'instance-a', client: 'codex' } } },
   ]);
   assert.equal(lines[0].result.structuredContent.registered, false);
+});
+
+test('stdio creation tools reach the bound service even with legacy operations and retain request ids on retry', async context => {
+  const mindPath = await fixture(context), calls = [], requestId = randomUUID(), stdout = new PassThrough(), chunks = [];
+  const invoke = (id, name, args) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+  const args = { templateId: 'helper', agentChoice: 'same-as-overseer', requestId };
+  stdout.on('data', chunk => chunks.push(chunk));
+  let closed = 0;
+  await serveRelayMcp({ mindPath, client: 'codex', env: {}, operations: {}, stdout, stderr: new PassThrough(),
+    stdin: Readable.from([{ jsonrpc: '2.0', id: 0, method: 'tools/list' }, invoke(1, 'conversation_create', args), invoke(2, 'conversation_create', args),
+      invoke(3, 'canvas_group_create', { title: 'Team', members: [], requestId: randomUUID() }), invoke(4, 'conversation_create', { templateId: 'helper' })].map(value => JSON.stringify(value) + '\n')),
+    serviceConnector: async () => ({ callTool: async (name, input) => { calls.push({ name, input }); return { content: [{ type: 'text', text: JSON.stringify({ data: { requestId: input.requestId, status: 'ready' } }) }], isError: false }; }, close: () => { closed++; } }),
+  });
+  const lines = Buffer.concat(chunks).toString('utf8').trim().split('\n').map(JSON.parse);
+  for (const name of ['conversation_create', 'canvas_group_create']) assert.ok(lines[0].result.tools.find(tool => tool.name === name).inputSchema.required.includes('requestId'));
+  assert.equal(calls.length, 3); assert.deepEqual(calls[0], calls[1]); assert.equal(calls[0].input.requestId, requestId);
+  assert.equal(calls[2].name, 'canvas_group_create'); assert.equal(lines[4].result.isError, true); assert.equal(closed, 1);
 });
 
 test('stdio UTF-8 decoder preserves a code point split across stream chunks', async (context) => {

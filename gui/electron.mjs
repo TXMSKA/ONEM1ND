@@ -68,7 +68,7 @@ export function createWindowOptions(icon, preload, hidden = false) {
     resizable: true,
     maximizable: true,
     fullscreenable: false,
-    backgroundColor: "#07040a",
+    backgroundColor: "#191c19",
     show: false,
     ...(hidden ? { focusable: false } : {}),
     title: "ONEM1ND setup",

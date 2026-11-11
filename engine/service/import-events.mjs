@@ -70,14 +70,15 @@ export async function importedSidecarEvents(context, change) {
   if (file === 'user/gui/layout.json' || file === 'user/gui/settings.json') {
     const name = file.includes('layout') ? 'layout' : 'settings';
     const value = await detailOf(context, name);
-    return changed([event(`${name}.changed`, value)], name === 'layout' ? ['units'] : []);
+    return changed([event(`${name}.changed`, value)], name === 'layout' ? ['units', 'canvas'] : []);
   }
-  if (file === 'user/gui/resources.json') return changed([], ['editors']);
+  if (/^user\/gui\/canvas\/(cards|groups|connections)\/[a-f0-9-]{36}\.json$/.test(file)) return changed([], ['canvas']);
+  if (file === 'user/gui/resources.json') return changed([], ['editors', 'canvas']);
   const group = /^user\/gui\/groups\/([^/]+)\.json$/.exec(file);
   if (group) {
-    if (change.operation === 'delete') return changed([], ['clusters', 'groups', 'chats']);
+    if (change.operation === 'delete') return changed([], ['clusters', 'groups', 'chats', 'canvas']);
     const value = projectGroup(await bytesAt(context.paths.mind, file), group[1]);
-    return changed([event('cluster.changed', { cluster: value }, { chatId: value.chatId }), event('group.changed', { group: value }, { chatId: value.chatId })], ['groups', 'chats']);
+    return changed([event('cluster.changed', { cluster: value }, { chatId: value.chatId }), event('group.changed', { group: value }, { chatId: value.chatId })], ['groups', 'chats', 'canvas']);
   }
   const metadata = /^user\/relay\/chats\/([^/]+)\/chat\.md$/.exec(file);
   if (metadata) {
@@ -89,10 +90,10 @@ export async function importedSidecarEvents(context, change) {
   if (binding) {
     if (change.operation === 'delete') {
       if (context.watch) clearResource(context.watch, binding[1]);
-      return changed([{ name: 'editor.removed', resourceId: binding[1], data: { resourceId: binding[1], changeId: change.transactionId, undoUntil: null } }], ['editors']);
+      return changed([{ name: 'editor.removed', resourceId: binding[1], data: { resourceId: binding[1], changeId: change.transactionId, undoUntil: null } }], ['editors', 'canvas']);
     }
     const value = await readAttachments(context, binding[1]);
-    return changed([event('editor.attachments.changed', { resourceId: binding[1], ...value }, { resourceId: binding[1] })], ['editors']);
+    return changed([event('editor.attachments.changed', { resourceId: binding[1], ...value }, { resourceId: binding[1] })], ['editors', 'canvas']);
   }
   const receipt = /^user\/relay\/chats\/([^/]+)\/read\/.+\.json$/.exec(file);
   if (receipt && change.operation !== 'delete') {

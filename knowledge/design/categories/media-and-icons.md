@@ -84,4 +84,12 @@ Options:
 - **Precise vector geometry** for diagrams and linework.
 - **None**, which beats fake grain, sketch-style scenes or a gradient pretending to be a material.
 
+Criteria when a texture is earned, to weigh in context:
+
+- **Taken from the subject**: grass for a seed shop, sky for gliders, a blueprint grid for engineering, halftone for an event poster. Other material families to consider: felt, paper, fluted glass, water ripples, speckled graphite, single-hue landscapes, contour lines, dithered or pixel images, stippled or thermal gradients, square-dot grids, blurred photos, lens distortion, iridescent shapes, impressionist paintings, ASCII art.
+- **One texture per screen**, behind content that keeps its contrast floor through a solid surface or an overlay.
+- **A smooth gradient the direction chose** may carry a faint raster dither to remove banding; grain added as decoration stays a default.
+
+Source: Tom's notes on the reels "22 Backgrounds to Make Designs Less Flat" (https://www.instagram.com/reel/DffEWqKhKWo/) and "8 design techniques for an AI chat" (https://www.instagram.com/reel/DffBKUZhy6B/), 2026-11-10.
+
 Open: [direction.md, Restyle by theme](../direction.md#restyle-by-theme); [defaults.md, Surface habits](../defaults.md#surface-habits).

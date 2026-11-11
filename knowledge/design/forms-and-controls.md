@@ -28,7 +28,9 @@ A form is a task with a cost in taps and seconds, and a menu is a decision made 
 | A date that is known, such as a birthday | A typed field that parses the local format, with a picker as a helper |
 | A date near today, such as a booking | A calendar picker, with typing still accepted |
 | A number with a small range | A stepper; a slider only when the exact value matters less than the position |
-| A one-time code | A dedicated code input that accepts a pasted code whole |
+| A one-time code | One real input drawn as digit tiles, with `autocomplete="one-time-code"` and a numeric input mode so the code can be filled from the message; it accepts a pasted code whole and submits itself on the last digit, with no separate button |
+
+Source for the one-time code row: Tom's note on the reel "Day 2 of Removing AI Slop" (https://www.instagram.com/reel/DfUe1XXx6Jw/), 2026-11-10. Its states, checking, wrong code and verified, follow [states.md](states.md); its subtitle names where the code was sent.
 
 ## Menus and selects
 

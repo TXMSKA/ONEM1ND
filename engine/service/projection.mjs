@@ -10,6 +10,7 @@ import { holdsLocalChanges, readBytes, withLocalChanges } from './store.mjs';
 import { MESSAGE_BYTES_MAX, MESSAGE_MAX, MESSAGE_WINDOW_MS, SYNC_BYTES_MAX, SYNC_WINDOW_MS } from '../sync/limits.mjs';
 import { classifyApprovalAction } from './adapters.mjs';
 import { authoredMessages, unreadByAgent } from './conversation-data.mjs';
+import { adaptCanvasLayout, readCanvas } from './canvas.mjs';
 
 const VIEW_LIMIT = 16000000;
 const OBSERVATION_MS = 15 * 60 * 1000;
@@ -598,7 +599,8 @@ async function loadMindFiles(context) {
         taskId: plans.find(plan => plan.id === run.planId)?.tasks[run.taskIndex]?.id ?? null }); }
     }
   }
-  return { units, sessions, messages, tasks, chats, groups, machines, layout, settings, projects, catalog, approvals, plans, runs, extensions, audience: context.principal?.audience, issues: collectIssues(issues) };
+  const canvas = await readCanvas(context, { units, projects, clusters: groups, catalog: catalog?.value?.resources ?? [], layout: layout?.value ?? null }, issues);
+  return { units, sessions, messages, tasks, chats, groups, canvas, machines, layout, settings, projects, catalog, approvals, plans, runs, extensions, audience: context.principal?.audience, issues: collectIssues(issues) };
 }
 
 function assemble(loaded, query, aliases = [], machine = null, editors = []) {
@@ -660,13 +662,14 @@ function assemble(loaded, query, aliases = [], machine = null, editors = []) {
     chats: listedChats,
     groups: loaded.groups.filter((group) => !group.deleted),
     clusters: loaded.groups.filter((group) => !group.deleted),
+    canvas: loaded.canvas,
     plans: loaded.audience === 'phone' ? [] : loaded.plans,
     runs: loaded.audience === 'phone' ? [] : loaded.runs.filter(run => ['open', 'stopping'].includes(run.state)),
     tasks: loaded.tasks,
     waiting,
     counts: countsOf(visibleUnits, leads, squads, loaded, listedChats, waiting, issues),
     issues: collectIssues(issues),
-    layout: loaded.layout?.value ?? { format: 'hivem1nd-layout-v1', nodes: {}, groups: {} }, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
+    layout: adaptCanvasLayout(loaded.layout?.value),
     layoutRevision: loaded.layout?.revision ?? null,
     settings: loaded.settings?.value ?? { format: 'hivem1nd-settings-v1', look: 'modern', language: 'en' }, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     settingsRevision: loaded.settings?.revision ?? null,

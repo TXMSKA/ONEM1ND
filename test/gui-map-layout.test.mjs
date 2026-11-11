@@ -7,6 +7,9 @@ import {
 } from '../gui/app/map.mjs';
 import { buildHierarchy, flattenVisibleHierarchy, openContextMenu } from '../gui/app/hierarchy.mjs';
 import { toScreen } from '../gui/app/map-geometry.mjs';
+import { canvasCardBox, canvasDetail, canvasFrameBounds, initialCanvasPositions } from '../gui/app/map-geometry.mjs';
+import { buildCanvasModel } from '../gui/app/canvas-model.mjs';
+import { setCanvasSnapshot, settlePositions } from '../gui/app/map.mjs';
 
 const unit = (id, name, role = 'executor', clusterId = null, leadId = null) => ({ id, unit: name, role, scope: { kind: 'root' }, clusterId, leadId, status: 'idle' });
 const cluster = (id, title, parentId = null, members = [], kind = 'repository') => ({ id, title, parentId, members, link: kind === 'folder' ? { kind, folderId: id } : { kind, projectId: id } });
@@ -657,4 +660,63 @@ test('a frame the person placed on top of another is drawn clear of it, with wha
   const apartFrames = layoutClusters([a, b, inner], { nodes: {}, groups: { ...stored.groups, 'cluster:b': { x: 5000, y: 150 }, 'cluster:bb': { x: 5030, y: 260 } } }, null, units).frames;
   assert.deepEqual(frameOf(apartFrames, 'b').anchor, { x: 5000, y: 150 });
   assert.deepEqual(frameOf(apartFrames, 'bb').anchor, { x: 5030, y: 260 });
+});
+
+test('free positions survive zero, overlaps, cluster membership and repeated settling without mutation', () => {
+  const units = [unit('a', 'alpha', 'executor', 'repository'), unit('b', 'beta', 'executor', 'repository')];
+  const snapshot = { units, layout: { nodes: { a: { x: 0, y: 0 }, b: { x: 0, y: 0 } }, cards: { 'note:memo': { x: -700, y: 20 } } },
+    canvas: { cards: [{ id: 'memo', kind: 'note', title: 'Memo', text: 'A bounded note.' }], groups: [{ id: 'frame', members: ['agent:a', 'note:memo'] }] } };
+  const before = structuredClone(snapshot), map = createMap({ snapshot, groups: [cluster('repository', 'Repository', null, ['a', 'b'])] });
+  for (let index = 0; index < 4; index += 1) settlePositions(map);
+  assert.deepEqual(map.positions.a, { x: 0, y: 0 });
+  assert.deepEqual(map.positions.b, { x: 0, y: 0 });
+  assert.deepEqual(map.positions['note:memo'], { x: -700, y: 20 });
+  map.positions.a = { x: -2000.25, y: 5000.75 };
+  settlePositions(map);
+  assert.deepEqual(map.positions.a, { x: -2000.25, y: 5000.75 });
+  assert.deepEqual(snapshot, before);
+});
+
+test('initial free placement fills only missing cards once, avoids saved boxes and stays stable when a card arrives', () => {
+  const cards = Array.from({ length: 120 }, (_, index) => ({ id: `root:agent-${index}`, ref: `agent:root:agent-${index}`, kind: 'agent', width: 196, height: 88 }));
+  const layout = { nodes: { 'root:agent-0': { x: 28, y: 64 }, 'root:agent-1': { x: 28, y: 64 } } };
+  const first = initialCanvasPositions(cards, layout);
+  assert.deepEqual(first['root:agent-0'], layout.nodes['root:agent-0']);
+  assert.deepEqual(first['root:agent-1'], layout.nodes['root:agent-1']);
+  const boxes = cards.map(card => ({ ...card, ...first[card.id], w: card.width, h: card.height }));
+  for (const [index, card] of boxes.entries()) for (const other of boxes.slice(index + 1))
+    if (!(index === 0 && other.id === 'root:agent-1')) assert.equal(overlaps(card, other), false);
+  assert.deepEqual(initialCanvasPositions([...cards].reverse(), layout), first);
+  const newcomer = { id: 'root:new', ref: 'agent:root:new', kind: 'agent', width: 196, height: 88 };
+  const next = initialCanvasPositions([...cards, newcomer], layout, first);
+  for (const card of cards) assert.deepEqual(next[card.id], first[card.id]);
+  assert.ok(next[newcomer.id]);
+});
+
+test('mixed and empty frames use actual card extents, long notes stay bounded, and frame identity never changes the work context', () => {
+  const snapshot = { units: [unit('a', 'alpha', 'executor', 'repository')],
+    layout: { nodes: { a: { x: 10, y: 20 } }, cards: { 'note:memo': { x: -200, y: 100 } }, frames: { empty: { x: 900, y: 800 } } },
+    canvas: { cards: [{ id: 'memo', kind: 'note', title: 'Long note', text: 'A'.repeat(64000) }],
+      groups: [{ id: 'mixed', members: ['agent:a', 'note:memo'] }, { id: 'empty', members: [] }] } };
+  const model = buildCanvasModel(snapshot);
+  assert.equal(model.byRef.get('note:memo').height, 308);
+  assert.deepEqual(model.frames[0].bounds, { x: -224, y: -28, w: 454, h: 460 });
+  assert.deepEqual(model.frames[1].bounds, { x: 900, y: 800, w: 244, h: 160 });
+  assert.equal(model.byRef.get('agent:a').unit.clusterId, 'repository');
+  assert.deepEqual(canvasFrameBounds([], { x: 0, y: -20 }), { x: 0, y: -20, w: 244, h: 160 });
+});
+
+test('detail hysteresis and transformed boxes share the same geometry without reassigning saved positions', () => {
+  assert.equal(canvasDetail(0.7, false), false);
+  assert.equal(canvasDetail(0.699, false), true);
+  assert.equal(canvasDetail(0.78, true), true);
+  assert.equal(canvasDetail(0.781, true), false);
+  const card = { kind: 'agent', x: 28, y: 150, width: 196, height: 88 };
+  assert.deepEqual(canvasCardBox(card, 1), { x: 94, y: 162, w: 64, h: 64, round: true });
+  assert.deepEqual(canvasCardBox(card, 0), { x: 28, y: 150, w: 196, h: 88, round: false });
+  const map = createMap({ snapshot: { units: [unit('a', 'alpha')], layout: { nodes: { a: { x: 0, y: 0 } } } } });
+  map.gesture = { kind: 'move', ids: ['a'] }; map.positions.a = { x: 300, y: 200 };
+  setCanvasSnapshot(map, { units: [unit('a', 'alpha')], layout: { nodes: { a: { x: 800, y: 900 } } }, layoutRevision: 'new' });
+  assert.deepEqual(map.positions.a, { x: 300, y: 200 }, 'a remote snapshot does not erase an active movement');
+  assert.deepEqual(map.saved.nodes.a, { x: 800, y: 900 }, 'the incoming saved position remains available for conflict handling');
 });

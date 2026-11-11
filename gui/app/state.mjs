@@ -4,7 +4,7 @@ const CURSOR = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):
 
 export function createStore() {
   return {
-    indexes: { units: new Map(), groups: new Map(), chats: new Map(), tasks: new Map(), editors: new Map(), plans: new Map(), runs: new Map() },
+    indexes: { units: new Map(), groups: new Map(), canvasCards: new Map(), canvasGroups: new Map(), canvasConnections: new Map(), chats: new Map(), tasks: new Map(), editors: new Map(), plans: new Map(), runs: new Map() },
     sessionViews: new Map(),
     selected: { unitId: null, groupId: null, chatId: null, taskId: null, resourceId: null },
     viewport: { x: 0, y: 0, scale: 1 },
@@ -173,7 +173,10 @@ export async function applyEvent(store, api, event) {
     for (const name of resource.invalidate) invalidateCollection(store, name);
   }
   // Paged, the whole view is never asked for again: the invalidated collections reload instead.
-  if (resource.key === "view" && store.mode === "paged") return { applied: true };
+  if (resource.key === "view" && store.mode === "paged") {
+    if (resource.invalidate?.includes('canvas')) await loadResource(store, api, '/canvas', 'canvas');
+    return { applied: true };
+  }
   if (resource.apply) resource.apply(store);
   else if (resource.path) return loadResource(store, api, resource.path, resource.key);
   return { applied: true };
@@ -290,7 +293,21 @@ function noteConsumed(store, event) {
   if (!current || current[1] !== next[1] || Number(next[2]) > Number(current[2])) store.cursor = String(event.id);
 }
 
+function indexCanvas(store, data) {
+  for (const card of data?.cards ?? []) {
+    const prior = store.indexes.canvasCards.get(card.id);
+    if (prior && prior.revision !== card.revision && store.drafts.has(card.ref)) store.conflicts.set(card.ref, { revision: card.revision });
+  }
+  for (const card of store.indexes.canvasCards.values()) {
+    if (!(data?.cards ?? []).some(next => next.id === card.id) && store.drafts.has(card.ref)) store.conflicts.set(card.ref, { revision: null, deleted: true });
+  }
+  store.indexes.canvasCards = new Map((data?.cards ?? []).map(card => [card.id, card]));
+  store.indexes.canvasGroups = new Map((data?.groups ?? []).map(group => [group.id, group]));
+  store.indexes.canvasConnections = new Map((data?.connections ?? []).map(connection => [connection.id, connection]));
+}
+
 function indexView(store, data) {
+  indexCanvas(store, data?.canvas);
   store.indexes.units.clear();
   store.indexes.chats.clear();
   store.indexes.tasks.clear();
@@ -305,6 +322,11 @@ function indexView(store, data) {
 }
 
 function commit(store, key, data) {
+  if (key === 'canvas') {
+    indexCanvas(store, data);
+    if (store.view) store.view.canvas = data;
+    return;
+  }
   if (key === "view") {
     store.view = data;
     indexView(store, data);

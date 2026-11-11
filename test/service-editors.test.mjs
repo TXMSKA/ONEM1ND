@@ -33,6 +33,57 @@ function replaceMatch(editor, k, lang, start, end, replacement) {
   return { resourceId: editor.id, k, lang, start, end, expectedText: editor.document.pages.find((page) => page.k === k)[lang].slice(start, end), replacement, expectedRevision: editor.revision };
 }
 
+test('canvas board context uses the attachment revision and disconnect revokes the existing editor read', async t => {
+  const { context } = await shop(t);
+  context.principal = { audience: 'desktop', unitId: 'root:master' };
+  await seedAttachedUnits(context, ['root:worker']);
+  const { createCanvasCard, readCanvas } = await import('../engine/service/canvas.mjs');
+  const { createCanvasConnection, removeCanvasConnection } = await import('../engine/service/canvas-connections.mjs');
+  const document = newSketch('canvas-context', 'Context board'); addScreen(document, { title: 'Review', x: 0, y: 0 });
+  const board = await createBoard(context, { project: 'shop', document });
+  const card = await createCanvasCard(context, { kind: 'board', resourceId: board.id });
+  const input = { from: 'agent:root:worker', to: card.ref, kind: 'context', expectedRevision: null };
+  const attached = await createCanvasConnection(context, input);
+  assert.deepEqual(attached.attached, ['root:worker']);
+  const edge = (await readCanvas(context)).connections.find(connection => connection.to === card.ref);
+  assert.equal(edge.derived, true); assert.equal(edge.revision, attached.revision);
+  const agent = { ...context, principal: { audience: 'agent', unitId: 'root:worker' } };
+  assert.equal((await readEditor(agent, board.id)).id, board.id);
+  await assert.rejects(removeCanvasConnection(context, edge.id, { expectedRevision: null }), { code: 'revision_conflict' });
+  await removeCanvasConnection(context, edge.id, { expectedRevision: edge.revision });
+  await assert.rejects(readEditor(agent, board.id), { code: 'forbidden' });
+  assert.equal((await readCanvas(context)).connections.some(connection => connection.to === card.ref), false);
+});
+
+test('D1-1 deleting a board also deletes its canvas card, position, group membership and connections so later canvas writes succeed', async t => {
+  const { context } = await shop(t);
+  context.principal = { audience: 'desktop', unitId: 'root:master' };
+  await seedAttachedUnits(context, ['root:worker']);
+  const { createCanvasCard, createCanvasGroup, readCanvas } = await import('../engine/service/canvas.mjs');
+  const { createCanvasConnection } = await import('../engine/service/canvas-connections.mjs');
+  const { patchLayout } = await import('../engine/service/units.mjs');
+  const { readProjection } = await import('../engine/service/projection.mjs');
+  const document = newSketch('doomed', 'Doomed board'); addScreen(document, { title: 'Review', x: 0, y: 0 });
+  const board = await createBoard(context, { project: 'shop', document });
+  const layoutFile = path.join(context.paths.mind, 'user/gui/layout.json');
+  const card = await createCanvasCard(context, { kind: 'board', resourceId: board.id, position: { x: 5, y: 6 }, expectedLayoutRevision: null });
+  const keep = await createCanvasCard(context, { kind: 'note', title: 'Keep', text: 'Stays.' });
+  await createCanvasGroup(context, { title: 'Frame', members: [card.ref, keep.ref] });
+  await createCanvasConnection(context, { from: 'agent:root:worker', to: card.ref, kind: 'context', expectedRevision: null });
+  assert.equal((await readCanvas(context)).connections.some(connection => connection.to === card.ref), true);
+  await removeEditor(context, board.id, { confirmed: true, ...managementRevisions(await readEditor(context, board.id)) });
+  const canvas = await readCanvas(context);
+  assert.equal(canvas.cards.some(item => item.id === card.id), false);
+  assert.equal(canvas.connections.some(connection => connection.to === card.ref), false);
+  assert.deepEqual(canvas.groups[0].members, [keep.ref]);
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(layoutFile, 'utf8')).cards, card.ref), false);
+  await patchLayout(context, { nodes: { 'root:worker': { x: 10, y: 20 } }, expectedRevision: revisionOf(await readFile(layoutFile)) });
+  const note = await createCanvasCard(context, { kind: 'note', title: 'After', text: 'Written after the delete.' });
+  await createCanvasGroup(context, { title: 'After', members: [note.ref, 'agent:root:worker'] });
+  assert.equal((await readProjection(context)).canvas.cards.some(item => item.id === card.id), false);
+  assert.equal((await readProjection(context)).canvas.cards.length, 2);
+});
+
 test('replace validates every text and comments revision before one batch and one non-expiring Undo retains History', async (t) => {
   const { context, fixture, localPath } = await shop(t);
   const document = { title: 'Batch', future: { kept: true }, rev: 0, pages: [{ k: 'One', en: '**cat** cat 😀', es: 'gato gato', future: { kept: true } }, { k: 'Two', en: 'cat' }] };
@@ -112,6 +163,7 @@ test('replace and Undo recover the entire multi-text journal and replay one rece
     fixture.store.fault = fault;
     await assert.rejects(() => withReceipt(fixture.store, request, run), { code: 'injected_crash' });
     const store = createStore({ root: fixture.root, confineRoot: fixture.root, mindPath: fixture.paths.mind, localDirectory: fixture.paths.localDirectory, projects: context.projects, now: context.now });
+    store.aclRunner = fixture.store.aclRunner;
     await recoverTransactions(store);
     const restarted = { ...context, store }, replay = await withReceipt(store, request, () => assert.fail('Replace was executed twice.'));
     const changeId = replay.body.changeId;
@@ -702,6 +754,7 @@ test('deletion interruption at every journal phase recovers a true tombstone and
       await assert.rejects(() => removeEditor(context, text.id, { confirmed: true, ...managementRevisions(text) }), { code: 'injected_crash' });
       const restarted = createStore({ root: fixture.root, confineRoot: fixture.root, mindPath: fixture.paths.mind,
         localDirectory: fixture.paths.localDirectory, projects: context.projects, now: context.now });
+      restarted.aclRunner = fixture.store.aclRunner;
       await recoverTransactions(restarted);
       await assert.rejects(() => readFile(path.join(localPath, text.path)), { code: 'ENOENT' });
       const undoNames = await readdir(path.join(fixture.paths.localDirectory, 'change-undo'));
@@ -730,6 +783,7 @@ test('board moves recover each journal phase and preserve index history comments
         confirmedRepositoryChange: true, ...managementRevisions(current) }), { code: 'injected_crash' });
       const restarted = createStore({ root: fixture.root, confineRoot: fixture.root, mindPath: fixture.paths.mind,
         localDirectory: fixture.paths.localDirectory, projects: context.projects, now: context.now });
+      restarted.aclRunner = fixture.store.aclRunner;
       await recoverTransactions(restarted);
       await assert.rejects(() => readFile(path.join(localPath, board.path)), { code: 'ENOENT' });
       assert.deepEqual(await readFile(path.join(api, 'docs/flows/boards/move-crash.json')), original);
@@ -1752,8 +1806,10 @@ test('editor lists and detail project live sidecars and pages', async (t) => {
 function call(port, method, target, { token = null, body = undefined, headers = {} } = {}) {
   const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
+    const fail = error => reject(new Error(`${method} ${target}: ${error.message}`, { cause: error }));
     const req = request({
       host: '127.0.0.1',
+      agent: false,
       port,
       method,
       path: target,
@@ -1766,6 +1822,8 @@ function call(port, method, target, { token = null, body = undefined, headers = 
       },
     }, (res) => {
       const chunks = [];
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('The fixture response was aborted.')));
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8');
@@ -1773,7 +1831,7 @@ function call(port, method, target, { token = null, body = undefined, headers = 
         resolve({ status: res.statusCode, raw, json, headers: res.headers });
       });
     });
-    req.on('error', reject);
+    req.on('error', fail);
     if (payload) req.end(payload);
     else req.end();
   });

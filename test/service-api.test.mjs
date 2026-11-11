@@ -14,14 +14,14 @@ import { composeCore } from '../engine/service/service.mjs';
 import { writeBeat } from '../engine/service/service.mjs';
 import { createEventBus } from '../engine/service/events.mjs';
 import { readContent, readMachineSettings } from '../engine/service/settings.mjs';
-import { routeTable, serveEvents } from '../engine/service/http.mjs';
+import { BROWSER_STATIC_FILES, routeTable, serveEvents } from '../engine/service/http.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 import { hashBytes } from '../engine/service/identity.mjs';
 import { withLocalChanges } from '../engine/service/store.mjs';
 import { drainRunLaunches, callPlanTool } from '../engine/service/runs.mjs';
 
 describe('service api', { concurrency: false }, () => {
-async function boot(t, { assetDir = null, missingAssets = false } = {}) {
+async function boot(t, { assetDir = null, missingAssets = false, adapters = null } = {}) {
   const fixture = await makeCoreFixture();
   const origin = path.join(fixture.root, 'origin');
   await mkdir(origin, { recursive: true });
@@ -32,6 +32,7 @@ async function boot(t, { assetDir = null, missingAssets = false } = {}) {
     now: () => fixture.clock.now,
     assetDir: missingAssets ? path.join(fixture.root, 'absent-browser-shell') : assetDir,
     projects: [],
+    ...(adapters ? { adapters } : {}),
   });
   const cores = [core];
   t.after(async () => {
@@ -51,8 +52,10 @@ async function boot(t, { assetDir = null, missingAssets = false } = {}) {
 function call(port, method, target, { token = null, body = undefined, headers = {} } = {}) {
   const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
+    const fail = error => reject(new Error(`${method} ${target}: ${error.message}`, { cause: error }));
     const req = request({
       host: '127.0.0.1',
+      agent: false,
       port,
       method,
       path: target,
@@ -65,6 +68,8 @@ function call(port, method, target, { token = null, body = undefined, headers = 
       },
     }, (res) => {
       const chunks = [];
+      res.on('error', fail);
+      res.on('aborted', () => fail(new Error('The fixture response was aborted.')));
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8');
@@ -73,7 +78,7 @@ function call(port, method, target, { token = null, body = undefined, headers = 
         resolve({ status: res.statusCode, headers: res.headers, raw, json });
       });
     });
-    req.on('error', reject);
+    req.on('error', fail);
     if (payload) req.end(payload);
     else req.end();
   });
@@ -281,6 +286,7 @@ test('phone writes are rejected and static absence leaves the API usable', async
   assert.equal(icon.status, 200);
   assert.match(icon.headers['content-type'], /image\/svg\+xml/);
   assert.match(icon.raw, /<svg/);
+  assert.match(icon.raw, /#7b956e/);
   const appIcon = await call(core.http.port, 'GET', '/app/mark.svg');
   assert.equal(appIcon.status, 200);
   assert.match(appIcon.raw, /<svg/);
@@ -288,6 +294,7 @@ test('phone writes are rejected and static absence leaves the API usable', async
   assert.equal(favicon.status, 200);
   assert.match(favicon.headers['content-type'], /image\/svg\+xml/);
   assert.match(favicon.raw, /<svg/);
+  assert.match(favicon.raw, /#7b956e/);
   const still = await call(core.http.port, 'GET', '/api/v1/tasks', { token });
   assert.equal(still.status, 200);
   const traversal = await call(core.http.port, 'GET', '/app/../package.json');
@@ -932,6 +939,8 @@ test('every contract route has a success result and an authority or boundary fai
     paths,
     now: () => fixture.clock.now,
     openTerminal: () => {},
+    bodyTimeoutMs: 120000,
+    chatAutoStart: false,
     projects: [{ name: 'shop', localPath }],
     gitRunner: async (_exe, args, settings) => {
       assert.equal(settings.shell, false); assert.equal(settings.windowsHide, true);
@@ -965,6 +974,10 @@ test('every contract route has a success result and an authority or boundary fai
       restart: async () => ({ machine: fixture.machine, state: 'restarting' }),
     },
   });
+  clearInterval(core.runtime.beatTimer);
+  core.runtime.beatTimer = null;
+  await core.runtime.pulse.close().done;
+  await core.runtime.reconciling;
   t.after(async () => {
     await core.http.close();
     await dispose(fixture);
@@ -1301,6 +1314,8 @@ test('every contract route has a success result and an authority or boundary fai
   assert.equal(contextReplacements.size, 1);
   // Stopping the step ends only the running turn; the session stays open. Only the desktop may ask.
   const stepTarget = `/api/v1/sessions/${sessionId}/stop-step`, stepKey = randomUUID();
+  await core.runtime.pulse.flush();
+  expectStatus(await call(port, 'GET', '/api/v1/sessions', { token }), 200, 'settled sessions');
   // Wait for prior local observation and hold it while proving these rejected requests write nothing.
   await withLocalChanges(fixture.store, async () => {
     const stepWrites = fixture.store.writes.length;
@@ -1309,7 +1324,7 @@ test('every contract route has a success result and an authority or boundary fai
     }
     expectStatus(await call(port, 'POST', stepTarget, { token, body: { unknown: true }, headers: { 'idempotency-key': randomUUID() } }), 400, 'stop step unknown body');
     expectStatus(await call(port, 'POST', `/api/v1/sessions/${randomUUID()}/stop-step`, { token, body: {}, headers: { 'idempotency-key': randomUUID() } }), 404, 'stop step unknown session');
-    assert.equal(fixture.store.writes.length, stepWrites, 'a refused stop changes nothing');
+    assert.equal(fixture.store.writes.length, stepWrites, `A refused stop changes nothing: ${JSON.stringify(fixture.store.writes.slice(stepWrites))}`);
   });
   assert.equal(routeTable().find(route => route.method === 'POST' && route.template === '/sessions/:sessionId/stop-step').operation, 'session.stop');
   const stepStopped = await call(port, 'POST', stepTarget, { token, body: {}, headers: { 'idempotency-key': stepKey } });
@@ -1531,6 +1546,18 @@ test('every contract route has a success result and an authority or boundary fai
   });
   expectStatus(settings, 200, 'settings');
   hit('PATCH', '/settings');
+  expectStatus(await call(port, 'POST', '/api/v1/settings/looks', {
+    token,
+    body: {},
+    headers: { 'idempotency-key': randomUUID() },
+  }), 422, 'look import requires an archive');
+  hit('POST', '/settings/looks');
+  expectStatus(await call(port, 'DELETE', '/api/v1/settings/looks/missing-look', {
+    token,
+    body: { confirmed: true },
+    headers: { 'idempotency-key': randomUUID() },
+  }), 404, 'missing imported look');
+  hit('DELETE', '/settings/looks/:lookId');
   const home = await call(port, 'POST', '/api/v1/settings/home-network', {
     token,
     body: { enabled: false },
@@ -1826,6 +1853,7 @@ test('every contract route has a success result and an authority or boundary fai
     const timer = setTimeout(() => reject(new Error('event stream timed out')), 2000);
     const req = request({
       host: '127.0.0.1',
+      agent: false,
       port,
       method: 'GET',
       path: '/api/v1/events',
@@ -2122,11 +2150,13 @@ test('every contract route has a success result and an authority or boundary fai
   const extensionAsk = await call(port, 'GET', `/api/v1/approvals/${extension.approvalId}`, { token });
   expectStatus(extensionAsk, 200, 'bound extension approval');
   const extensionTarget = `/api/v1/approvals/${extension.approvalId}/answer`, extensionBody = { decision: 'approve', expectedRevision: extensionAsk.json.data.revision };
+  await core.runtime.pulse.flush();
+  expectStatus(await call(port, 'GET', '/api/v1/sessions', { token }), 200, 'settled plan sessions');
   // Hold prior local observation while proving the refused phone answer writes nothing, as the stop-step check does.
   await withLocalChanges(fixture.store, async () => {
     const beforePhone = fixture.store.writes.length;
     expectStatus(await call(port, 'POST', extensionTarget, { token: phone.token, body: extensionBody, headers: { 'idempotency-key': randomUUID() } }), 403, 'phone cannot extend a plan');
-    assert.equal(fixture.store.writes.length, beforePhone);
+    assert.equal(fixture.store.writes.length, beforePhone, JSON.stringify(fixture.store.writes.slice(beforePhone)));
   });
   hit('POST', '/approvals/:approvalId/answer');
   expectStatus(await call(port, 'POST', extensionTarget, { token, body: extensionBody, headers: { 'idempotency-key': randomUUID() } }), 200, 'person extends one bound plan'); hit('POST', '/approvals/:approvalId/answer');
@@ -2139,6 +2169,36 @@ test('every contract route has a success result and an authority or boundary fai
   expectStatus(await call(port, 'POST', `/api/v1/mailboxes/${planUnit.id}/messages`, { token: boundToken, body: { body: 'Bypass' }, headers: { 'idempotency-key': randomUUID() } }), 403, 'run-bound mailbox budget boundary'); hit('POST', '/mailboxes/:unitId/messages');
   const finalRun = await call(port, 'GET', `/api/v1/runs/${runId}`, { token });
   expectStatus(await call(port, 'POST', `/api/v1/runs/${runId}/control`, { token, body: { action: 'stop_run', expectedRevision: finalRun.json.data.revision }, headers: { 'idempotency-key': randomUUID() } }), 202, 'stop owned run'); hit('POST', '/runs/:runId/control');
+  const canvasCall = async (method, route, body) => call(port, method, `/api/v1${route}`, { token, ...(body ? { body, headers: { 'idempotency-key': randomUUID() } } : {}) });
+  const canvasCard = await canvasCall('POST', '/canvas/cards', { kind: 'note', title: 'Plan', text: 'Review shipping.' });
+  expectStatus(canvasCard, 201, 'canvas note'); hit('POST', '/canvas/cards');
+  const canvasGroup = await canvasCall('POST', '/canvas/groups', { title: 'Frame', members: [canvasCard.json.data.ref] });
+  expectStatus(canvasGroup, 201, 'canvas group'); hit('POST', '/canvas/groups');
+  const canvasConnection = await canvasCall('POST', '/canvas/connections', { kind: 'context', from: `agent:${planUnit.id}`, to: canvasCard.json.data.ref });
+  expectStatus(canvasConnection, 201, 'canvas connection'); hit('POST', '/canvas/connections');
+  expectStatus(await canvasCall('GET', '/canvas/connections?limit=1'), 200, 'canvas connections'); hit('GET', '/canvas/connections');
+  const connectionRoute = `/canvas/connections/${canvasConnection.json.data.id}`;
+  expectStatus(await canvasCall('GET', connectionRoute), 200, 'canvas connection detail'); hit('GET', '/canvas/connections/:connectionId');
+  expectStatus(await canvasCall('DELETE', connectionRoute, { expectedRevision: canvasConnection.json.data.revision }), 200, 'canvas connection disconnect'); hit('DELETE', '/canvas/connections/:connectionId');
+  expectStatus(await canvasCall('GET', '/canvas'), 200, 'canvas'); hit('GET', '/canvas');
+  for (const [collection, record, param] of [['groups', canvasGroup.json.data, ':canvasGroupId'], ['cards', canvasCard.json.data, ':cardId']]) {
+    const base = `/canvas/${collection}`, target = `${base}/${record.id}`;
+    expectStatus(await canvasCall('GET', base), 200, 'canvas list'); hit('GET', base);
+    expectStatus(await canvasCall('GET', target), 200, 'canvas read'); hit('GET', `${base}/${param}`);
+    const changed = await canvasCall('PATCH', target, { title: 'Updated', expectedRevision: record.revision });
+    expectStatus(changed, 200, 'canvas patch'); hit('PATCH', `${base}/${param}`);
+    const layout = await call(port, 'GET', '/api/v1/layout', { token });
+    expectStatus(await canvasCall('DELETE', target, { expectedRevision: changed.json.data.revision, expectedLayoutRevision: layout.json.data.revision }), 200, 'canvas delete'); hit('DELETE', `${base}/${param}`);
+  }
+  const templates = await call(port, 'GET', '/api/v1/role-templates', { token });
+  expectStatus(templates, 200, 'role templates'); hit('GET', '/role-templates');
+  const conversationBody = { templateId: 'helper', agentChoice: runsIn };
+  for (const denied of [phoneCredential.token, settingsAgent.token]) {
+    expectStatus(await call(port, 'GET', '/api/v1/role-templates', { token: denied }), 403, 'role catalog authority');
+    expectStatus(await call(port, 'POST', '/api/v1/conversations', { token: denied, body: conversationBody, headers: { 'idempotency-key': randomUUID() } }), 403, 'conversation authority');
+  }
+  expectStatus(await call(port, 'POST', '/api/v1/conversations', { token, body: conversationBody, headers: { 'idempotency-key': randomUUID() } }), 201, 'create conversation');
+  hit('POST', '/conversations');
   const loggedOut = await call(port, 'POST', '/api/v1/auth/logout', { token });
   expectStatus(loggedOut, 204, 'logout');
   hit('POST', '/auth/logout');
@@ -2147,6 +2207,90 @@ test('every contract route has a success result and an authority or boundary fai
   const required = routeTable().map((route) => `${route.method} ${route.template}`);
   const absent = required.filter((route) => !seen.has(route));
   assert.deepEqual(absent, []);
+});
+
+test('conversation HTTP creation binds role revisions, runtime defaults, authority and recovered receipts without launching', async t => {
+  let launches = 0;
+  const runsIn = { client: 'codex', model: 'fixture-model', effort: 'high', mode: null };
+  const adapters = { codex: { describe: async () => ({ id: 'codex', connected: true, scopeEnforced: true,
+    models: [{ id: 'fixture-model', title: 'Fixture model', efforts: ['high'], modes: [] }] }),
+    start: async () => { launches++; throw new Error('Metadata must not launch.'); } } };
+  const { fixture, core, paths, token } = await boot(t, { adapters }), port = core.http.port;
+  await writeBeat({ store: fixture.store, paths, now: () => fixture.clock.now }, 'running');
+  const catalog = await call(port, 'GET', '/api/v1/role-templates', { token });
+  assert.equal(catalog.status, 200);
+  const helper = catalog.json.data.items.find(item => item.id === 'helper');
+  assert.ok(helper.revision);
+  const post = (body, key = randomUUID(), selected = token) => call(port, 'POST', '/api/v1/conversations', { token: selected, body, headers: { 'idempotency-key': key } });
+  assert.equal((await post({ templateId: 'executive', agentChoice: runsIn })).status, 404);
+  assert.equal((await post({ templateId: 'helper', agentChoice: runsIn, templateRevision: '0'.repeat(64) })).status, 409);
+  assert.equal((await post({ templateId: 'helper', agentChoice: { ...runsIn, model: 'absent' } })).status, 422);
+  assert.equal((await post({ templateId: 'helper', agentChoice: runsIn, unknown: true })).status, 400);
+  assert.equal((await post({ templateId: 'helper' })).json.error.code, 'agent_choice_required');
+  const overseer = await post({ templateId: 'overseer', agentChoice: runsIn });
+  assert.equal(overseer.status, 201);
+  assert.equal((await post({ templateId: 'overseer', agentChoice: runsIn })).json.error.code, 'overseer_exists');
+  const body = { templateId: 'helper', templateRevision: helper.revision, position: { x: 92, y: -13 } }, key = randomUUID();
+  fixture.store.fault = { afterRenames: 2 };
+  assert.equal((await post(body, key)).status, 500);
+  const recovered = await post(body, key);
+  assert.equal(recovered.status, 201);
+  assert.equal(recovered.json.meta.replayed, true);
+  assert.deepEqual(recovered.json.data.runsIn, runsIn);
+  const replay = await post(body, key);
+  assert.deepEqual(replay.json.data, recovered.json.data);
+  assert.equal((await post({ ...body, templateId: 'qa' }, key)).status, 409);
+  for (const audience of ['phone', 'agent']) {
+    const denied = core.credentials.issue({ audience, unitId: 'root:overseer', capabilities: ['read', 'unit.create'] });
+    assert.equal((await post(body, randomUUID(), denied.token)).status, 403);
+    assert.equal((await call(port, 'GET', '/api/v1/role-templates', { token: denied.token })).status, 403);
+  }
+  const view = (await call(port, 'GET', '/api/v1/view', { token })).json.data;
+  assert.equal(view.units.filter(unit => unit.role !== 'master').length, 2);
+  assert.equal(view.chats.length, 2);
+  assert.equal(view.sessions.length, 0);
+  assert.equal(launches, 0);
+  assert.ok(BROWSER_STATIC_FILES.includes('router.mjs'));
+  assert.ok(BROWSER_STATIC_FILES.includes('canvas-model.mjs'));
+});
+
+test('canvas HTTP writes replay after interruption and reject stale revisions, unknown fields and private audiences', async t => {
+  const { core, fixture, token } = await boot(t), port = core.http.port;
+  await core.runtime.unwatchProject();
+  const target = '/api/v1/canvas/cards', key = randomUUID();
+  const body = { kind: 'note', title: 'Plan', text: 'Current note.', position: { x: 12, y: 34 }, expectedLayoutRevision: null };
+  fixture.store.fault = { afterRenames: 1 };
+  assert.equal((await call(port, 'POST', target, { token, body, headers: { 'idempotency-key': key } })).status, 500);
+  const recovered = await call(port, 'POST', target, { token, body, headers: { 'idempotency-key': key } });
+  assert.equal(recovered.status, 201); assert.equal(recovered.json.meta.replayed, true);
+  const card = recovered.json.data, route = `${target}/${card.id}`;
+  assert.deepEqual((await call(port, 'POST', target, { token, body, headers: { 'idempotency-key': key } })).json.data, card);
+  assert.equal((await call(port, 'GET', target, { token })).json.data.total, 1);
+  const updated = await call(port, 'PATCH', route, { token, body: { text: 'Updated.', expectedRevision: card.revision }, headers: { 'idempotency-key': randomUUID() } });
+  assert.equal(updated.status, 200);
+  assert.equal((await call(port, 'PATCH', route, { token, body: { text: 'Stale.', expectedRevision: card.revision }, headers: { 'idempotency-key': randomUUID() } })).status, 409);
+  assert.equal((await call(port, 'POST', target, { token, body: { ...body, localPath: 'private' }, headers: { 'idempotency-key': randomUUID() } })).status, 400);
+  assert.equal((await call(port, 'GET', `${target}?limit=0`, { token })).status, 422);
+  for (const audience of ['phone', 'agent']) {
+    const credential = core.credentials.issue({ audience, unitId: 'root:executor', capabilities: ['read', 'layout.write'], expiresAt: '2027-01-01T00:00:00.000Z' });
+    for (const [method, route, input] of [['GET', target, null], ['POST', target, body], ['PATCH', `${target}/${card.id}`, { text: 'No access', expectedRevision: updated.json.data.revision }]]) assert.equal((await call(port, method, route, { token: credential.token, ...(input ? { body: input, headers: { 'idempotency-key': randomUUID() } } : {}) })).status, 403);
+  }
+  assert.equal((await call(port, 'GET', route, { token })).json.data.text, 'Updated.');
+  await mkdir(path.join(fixture.paths.mind, 'user/state'), { recursive: true });
+  await writeFile(path.join(fixture.paths.mind, 'user/state/canvas-worker.md'), 'unit: canvas-worker\nunit-id: root:canvas-worker\nrole: executor\nstate: out\nmachine: DESKTOP\n\n');
+  const connectionTarget = '/api/v1/canvas/connections', connectionKey = randomUUID();
+  const connectionInput = { kind: 'context', from: 'agent:root:canvas-worker', to: card.ref };
+  const connection = await call(port, 'POST', connectionTarget, { token, body: connectionInput, headers: { 'idempotency-key': connectionKey } });
+  assert.equal(connection.status, 201);
+  const filtered = await call(port, 'GET', `${connectionTarget}?q=context&limit=1`, { token });
+  assert.deepEqual(filtered.json.data.items.map(item => item.id), [connection.json.data.id]);
+  const replay = await call(port, 'POST', connectionTarget, { token, body: connectionInput, headers: { 'idempotency-key': connectionKey } });
+  assert.equal(replay.json.meta.replayed, true); assert.deepEqual(replay.json.data, connection.json.data);
+  for (const audience of ['phone', 'agent']) {
+    const credential = core.credentials.issue({ audience, unitId: 'root:canvas-worker', capabilities: ['read', 'unit.connect'] });
+    for (const method of ['GET', 'POST']) assert.equal((await call(port, method, connectionTarget, { token: credential.token,
+      ...(method === 'POST' ? { body: connectionInput, headers: { 'idempotency-key': randomUUID() } } : {}) })).status, 403);
+  }
 });
 
 test('caller listener options cannot relabel the loopback socket', async (t) => {

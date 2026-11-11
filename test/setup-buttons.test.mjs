@@ -22,3 +22,12 @@ test('Back and Cancel are quieter but keep a border', () => {
   assert.match(quiet, /border-color: var\(--line2\)/);
   assert.match(rule('.button.secondary:hover:not(:disabled), .button.ghost:hover:not(:disabled)'), /border-color: var\(--accent\)/);
 });
+
+test('the approved install reserves its filled action for the primary button', () => {
+  assert.match(rule('.button:not(.primary)'), /background: transparent; border-color: var\(--line2\)/);
+  assert.match(rule('.button.primary'), /background: var\(--primary-fill\)/);
+  assert.match(rule('.button.primary'), /color: var\(--primary-ink\)/);
+  assert.match(rule('.button.primary:hover:not(:disabled)'), /var\(--primary-hover\)/);
+  assert.match(rule('.button.primary:active:not(:disabled)'), /var\(--primary-press\)/);
+  assert.match(css, /--primary-fill: #4f6b45; --primary-ink: #e6ebe6/);
+});

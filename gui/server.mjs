@@ -14,7 +14,7 @@ const UI_KEYS = [
   "firstCommand", "actionCreate", "actionUpdate", "actionUnchanged", "actionAppend", "actionConflict",
   "documentTitle", "environmentPlaceholder", "reportSaved",
   "step1Title", "step2Title", "step3Title", "step4Title",
-  "stepOfFour", "startSetup", "folder", "cancel", "retry", "openMap",
+  "stepOfFour", "stepOfTwo", "startSetup", "folder", "cancel", "retry", "openMap",
   "progressDone", "progressBusy", "progressTodo", "progressFail", "onMachine",
   "sessionMissing", "requestFailed", "browseUnavailable",
 ];
@@ -156,7 +156,7 @@ function safeTokenEqual(actual, expected) {
 
 async function defaultSessionFactory(options) {
   const { createSetupSession } = await import("../engine/setup.mjs");
-  return createSetupSession(options);
+  return createSetupSession({ ...options, oneScreenInstall: true });
 }
 
 export async function createWizardServer({
@@ -174,6 +174,7 @@ export async function createWizardServer({
   if (typeof token !== "string" || token.length < 32) throw new Error("The wizard session token is too short.");
 
   const activeSession = session ?? await createSession(sessionOptions);
+  await activeSession.useOneScreenInstall?.();
   let viewerOpened = false;
   let browsing = false;
   const assetRoot = fileURLToPath(new URL("./", import.meta.url));
@@ -288,7 +289,7 @@ export async function createWizardServer({
         if (!isPlainObject(body.conflicts ?? {})) throw new HttpError(400, "invalid_conflicts", "conflicts must be an object.");
         const result = await enqueue(async () => {
           const step = await activeSession.getStep();
-          if (step.id !== "service" || step.number !== 3 || step.busy) throw new HttpError(409, "invalid_step", "Installation is only available from the service step.");
+          if (step.id !== "service" || step.busy) throw new HttpError(409, "invalid_step", "Installation is only available from the service step.");
           const preview = await activeSession.preview();
           const allowedConflicts = new Map((preview.conflicts ?? []).map((conflict) => [conflict.path, new Set(conflict.choices ?? ["keep", "replace"])]));
           requireExactKeys(body.conflicts ?? {}, new Set(allowedConflicts.keys()));
@@ -324,7 +325,7 @@ export async function createWizardServer({
         requireExactKeys(await readJson(request), new Set());
         const result = await enqueue(async () => {
           const step = await activeSession.getStep();
-          if (step.id !== "ready" || !step.done || !step.result?.viewerUrl) throw new HttpError(409, "viewer_unavailable", "The Map is not ready.");
+          if (step.id !== "ready" || !step.done || step.result?.completed === false || !step.result?.viewerUrl) throw new HttpError(409, "viewer_unavailable", "The Map is not ready.");
           if (typeof openCompletedViewer === "function") {
             if (!viewerOpened) { await openCompletedViewer(step.result.viewerUrl); viewerOpened = true; }
             return { opened: true, viewerUrl: null };

@@ -121,3 +121,58 @@ test('app_open by path gives an agent only the files its session scope reads wit
   assert.equal((await callTool(desktop, 'app_open', { app: 'void', project: 'other', path: 'secret.md' })).opened, true);
   assert.equal((await position('other')).path, 'secret.md');
 });
+
+test('D1-4 a root-scope session without a cluster keeps its authority when it is added to a group and loses it only when a workspace is assigned', async t => {
+  const { actor, context, root, cluster } = await world(t, false);
+  const { patchCluster, readCluster } = await import('../engine/service/clusters.mjs');
+  const { replaceHeader } = await import('../engine/service/identity.mjs');
+  const empty = await patchCluster(context, cluster.id, { members: [], machine: 'DESKTOP', expectedRevision: cluster.revision });
+  const prepared = await prepareLaunchScope(context, { id: randomUUID(), unitId: 'root:worker' });
+  await bindLaunchScope(context, prepared.scope, { sessionId: actor.principal.sessionId, client: 'codex', nativeSessionId: 'owned' }, 4242);
+  assert.equal((await verifiedSessionScope(actor)).clusterId, null);
+  await patchCluster(context, empty.id, { members: ['root:worker'], machine: 'DESKTOP', expectedRevision: (await readCluster(context, empty.id, { machine: 'DESKTOP' })).revision });
+  assert.equal((await verifiedSessionScope(actor)).clusterId, null);
+  const stateFile = path.join(context.paths.mind, 'user', 'state', 'worker.md');
+  await writeFile(stateFile, replaceHeader(replaceHeader(await readFile(stateFile), 'cluster-id', empty.id), 'workspace-revision', randomUUID()));
+  await assert.rejects(verifiedSessionScope(actor), { code: 'scope_unavailable' });
+  await assert.rejects(writeScopedFile(actor, { path: path.join(root, 'revoked.txt'), text: 'Refused', expectedRevision: null }), { code: 'scope_unavailable' });
+});
+
+async function launchedIn(t) {
+  const state = await world(t);
+  const { replaceHeader } = await import('../engine/service/identity.mjs');
+  const stateFile = path.join(state.context.paths.mind, 'user', 'state', 'worker.md');
+  await writeFile(stateFile, replaceHeader(await readFile(stateFile), 'cluster-id', state.cluster.id));
+  const prepared = await prepareLaunchScope(state.context, { id: randomUUID(), unitId: 'root:worker' });
+  await bindLaunchScope(state.context, prepared.scope, { sessionId: state.actor.principal.sessionId, client: 'codex', nativeSessionId: 'owned' }, 4242);
+  assert.equal((await verifiedSessionScope(state.actor)).clusterId, state.cluster.id);
+  return { ...state, stateFile };
+}
+
+test('D1-5 removing an agent from a cluster clears its cluster-id header, so it relaunches at once and the running session is asked to relaunch', async t => {
+  const { context, actor, cluster, stateFile } = await launchedIn(t);
+  const { patchCluster } = await import('../engine/service/clusters.mjs');
+  await patchCluster(context, cluster.id, { members: [], machine: 'DESKTOP', expectedRevision: cluster.revision });
+  assert.doesNotMatch(await readFile(stateFile, 'utf8'), /^cluster-id:/m);
+  await assert.rejects(verifiedSessionScope(actor), { code: 'scope_unavailable' });
+  assert.equal((await prepareLaunchScope(context, { id: randomUUID(), unitId: 'root:worker' })).scope.clusterId, null);
+});
+
+test('D1-5 removing the cluster clears the header of its members', async t => {
+  const { context, actor, cluster, stateFile } = await launchedIn(t);
+  const { removeCluster } = await import('../engine/service/clusters.mjs');
+  await removeCluster(context, cluster.id, { machine: 'DESKTOP', confirmed: true, expectedRevision: cluster.revision });
+  assert.doesNotMatch(await readFile(stateFile, 'utf8'), /^cluster-id:/m);
+  assert.equal((await prepareLaunchScope(context, { id: randomUUID(), unitId: 'root:worker' })).scope.clusterId, null);
+});
+
+test('D1-5 a cluster-id header naming a cluster the agent is not in reads as absent', async t => {
+  const { context, cluster } = await world(t, false);
+  const { clusterChoices } = await import('../engine/service/clusters.mjs');
+  const { replaceHeader } = await import('../engine/service/identity.mjs');
+  const stateFile = path.join(context.paths.mind, 'user', 'state', 'worker.md');
+  await writeFile(stateFile, replaceHeader(await readFile(stateFile), 'cluster-id', randomUUID()));
+  const choice = await clusterChoices(context, 'root:worker');
+  assert.equal(choice.ambiguous, false);
+  assert.equal(choice.clusterId, cluster.id);
+});

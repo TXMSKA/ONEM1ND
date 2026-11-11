@@ -8,6 +8,8 @@ import { admitMessage } from '../sync/limits.mjs';
 import { commitTransaction, readBytes, revisionOf, withLocalChanges, withoutLocalChanges } from './store.mjs';
 import { noteSync, openSync, stageTransaction } from '../sync/store.mjs';
 import { ASSET_MAX_BYTES, ASSET_NAME, ASSET_TYPES, MESSAGE_ASSETS, messagePart } from './message-parts.mjs';
+import { canvasContext, workContext } from './canvas-connections.mjs';
+import { readRoleSource } from './role-templates.mjs';
 
 const RECORD_MAX = 1000000;
 const MEMBER_MAX = 256;
@@ -21,7 +23,7 @@ export async function createChat(context, input) {
     if (!(await unitExists(context, id))) throw new CoreError(422, 'invalid_members', 'A chat member does not exist.');
   }
   const direct = selected.length === 1;
-  const id = direct ? uuidV8(['direct-chat', members]) : randomUUID();
+  const id = direct ? directChatId(selected[0]) : randomUUID();
   const existing = await readBytes(context.store, chatPath(context, id));
   if (existing) {
     const current = parseChat(existing, id);
@@ -37,7 +39,8 @@ export async function createChat(context, input) {
     return { status: 200, chat: await storedChat(context, id), created: false };
   }
   const title = input.title ?? (direct ? parseUnitId(selected[0]).unit : members.filter((item) => item !== 'root:master').join(', ').slice(0, 240));
-  const bytes = Buffer.from(`id: ${id}\ntitle: ${title}\nmembers: ${canonicalJson(members)}\npinned: false\nlisted: true\ncreated: ${stamp(context)}\ncreated-by: ${author(context)}\nkind: ${direct ? 'direct' : 'group'}\n\n`);
+  const bytes = direct ? directChatBytes(context, selected[0], title)
+    : Buffer.from(`id: ${id}\ntitle: ${title}\nmembers: ${canonicalJson(members)}\npinned: false\nlisted: true\ncreated: ${stamp(context)}\ncreated-by: ${author(context)}\nkind: group\n\n`);
   let chat;
   await commitOne(context, `user/relay/chats/${id}/chat.md`, null, bytes, async () => {
     chat = await storedChat(context, id);
@@ -47,6 +50,33 @@ export async function createChat(context, input) {
     ];
   });
   return { status: 201, chat, created: true };
+}
+
+function directChatId(unitId) {
+  return uuidV8(['direct-chat', [...new Set(['root:master', parseUnitId(unitId).id])].sort()]);
+}
+
+function directChatBytes(context, unitId, title) {
+  const members = [...new Set(['root:master', unitId])].sort();
+  return Buffer.from(`id: ${directChatId(unitId)}\ntitle: ${title}\nmembers: ${canonicalJson(members)}\npinned: false\nlisted: true\ncreated: ${stamp(context)}\ncreated-by: ${author(context)}\nkind: direct\n\n`);
+}
+
+export async function prepareDirectChat(context, unitId, title) {
+  const id = directChatId(unitId), relative = `user/relay/chats/${id}/chat.md`;
+  if (unitId === 'root:master' || typeof title !== 'string' || !title.trim() || title.length > 240 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) {
+    throw new CoreError(422, 'invalid_body', 'A direct conversation needs an agent and a single-line title.');
+  }
+  const recordPath = absolute(context, relative), current = await readBytes(context.store, recordPath);
+  if (current) {
+    const chat = projectChatBytes(current, id);
+    if (chat.kind !== 'direct' || canonicalJson(chat.members) !== canonicalJson(['root:master', unitId].sort()) || chat.archived) {
+      throw new CoreError(409, 'chat_changed', 'The direct conversation metadata does not match the agent.');
+    }
+    const next = chat.listed === false ? editChatMetadata(current, { listed: true }) : current;
+    return { chat: projectChatBytes(next, id), entries: next.equals(current) ? [] : [{ resource: relative, recordPath, beforeRevision: revisionOf(current), afterBytes: next }] };
+  }
+  const bytes = directChatBytes(context, unitId, title);
+  return { chat: projectChatBytes(bytes, id), entries: [{ resource: relative, recordPath, beforeRevision: null, afterBytes: bytes }] };
 }
 
 export async function patchChat(context, chatId, input) {
@@ -877,15 +907,21 @@ export async function contextBootstrap(context, unitId, { client = null } = {}) 
   if (custom) {
     const text = customRoleText(custom);
     records.push({ resource: 'role', revision: revisionOf(Buffer.from(text)), text });
-  } else records.push(ROLES.includes(role) ? await read(`roles/${role}.md`) : { resource: `roles/${role}.md`, revision: revisionOf(null), text: '' });
+  } else {
+    const source = ROLES.includes(role) ? await readRoleSource(context, role) : null;
+    records.push(source ? { resource: source.resource, revision: source.revision, text: source.text }
+      : { resource: `roles/${role}.md`, revision: revisionOf(null), text: '' });
+  }
   records.push(await read(state.relative));
   const scope = parseUnitId(unitId).scope;
+  const workspace = await workContext(context, unitId), canvas = await canvasContext(context, unitId);
+  const resources = ['inbox', 'tasks', 'content', 'connections', 'notes'];
   // A custom role brings no instructions of its own, so the brief of its project comes with it while it fits the budget.
-  if (custom && scope.kind === 'project') {
-    const brief = await read(`user/projects/${scope.name}/brief.md`);
-    if (brief.text && canonicalJson({ unitId, role, resources: ['inbox', 'tasks', 'content'], records: [...records, brief] }).length <= BOOTSTRAP_MAX) records.push(brief);
+  if (custom && (workspace.repositoryId || scope.kind === 'project')) {
+    const brief = await read(`user/projects/${workspace.repositoryId ?? scope.name}/brief.md`);
+    if (brief.text && canonicalJson({ unitId, role, resources, workspace, canvas, records: [...records, brief] }).length <= BOOTSTRAP_MAX) records.push(brief);
   }
-  const result = canonicalJson({ unitId, role, resources: ['inbox', 'tasks', 'content'], records });
+  const result = canonicalJson({ unitId, role, resources, workspace, canvas, records });
   // The kit's longest role, Genesis, needs about 16,400 characters with the rules and a state file; Lyra keeps its own smaller bound.
   if (result.length > BOOTSTRAP_MAX) throw new CoreError(409, 'context_unavailable', 'The current M1ND bootstrap exceeds the supported input budget.');
   return result;

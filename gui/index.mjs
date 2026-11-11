@@ -3,6 +3,7 @@ import { createServer, request } from 'node:http';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { closeAttachedServices, connectService, subscribe } from '../engine/service/client.mjs';
+import { lookKnown } from '../engine/service/looks.mjs';
 import { CoreError } from '../engine/service/identity.mjs';
 import { createSetupSession } from '../engine/setup.mjs';
 import { createWizardServer } from './server.mjs';
@@ -154,7 +155,7 @@ export async function startGui(input = {}) {
   const hostOrigin = input.hostOrigin ?? null;
   if (embedded && !originOf(hostOrigin)) fail(422, 'invalid_body', 'An embedded host needs one http or https origin.');
   if (hostOrigin != null && !originOf(hostOrigin)) fail(422, 'invalid_body', 'The host origin must be one http or https origin.');
-  if (input.look != null && !['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk'].includes(input.look)) fail(422, 'invalid_body', 'The look is not supported.');
+  if (input.look != null && !(await lookKnown({ paths: { mind: mindPath } }, input.look))) fail(422, 'invalid_body', 'The look is not supported.');
   if (input.language != null && !['en', 'es'].includes(input.language)) fail(422, 'invalid_body', 'The language is not supported.');
   // Only a caller that asks for confinement gets it: a real M1ND may live anywhere, OneDrive included.
   const confineRoot = input.confineRoot ?? null;
@@ -224,7 +225,7 @@ export async function startGui(input = {}) {
         return recovering;
       },
       async setTheme(look) {
-        if (!['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk'].includes(look)) fail(422, 'invalid_body', 'The look is not supported.');
+        if (!(await lookKnown({ paths: { mind: mindPath } }, look))) fail(422, 'invalid_body', 'The look is not supported.');
         await patchViewer(service.origin.port, token, { look });
         handle.look = look;
       },

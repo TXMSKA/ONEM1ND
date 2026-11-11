@@ -114,7 +114,7 @@ async function installedMind(context, extra = {}) {
     shortcuts: true, shortcutFolders: { desktop, startMenu }, nodePath: 'C:/node/node.exe',
     shortcutRunner: async item => { runs.push(item); await writeFile(item.file, `link to ${item.args.join(' ')}`); }, ...extra };
   const session = await createSetupSession(options);
-  await session.answer({});
+  if ((await session.getStep()).id === 'install') await session.answer({});
   await session.answer({ mindPath: fixture.mindPath });
   await session.answer({ confirm: true });
   const result = await session.install();
@@ -184,6 +184,17 @@ test('with the desktop shortcut off setup makes and records only the Start menu 
   assert.equal(Object.hasOwn(record.managedFiles, startMenuShortcutOf(off.startMenu)), true);
   const on = await installedMind(context, { desktopShortcut: true });
   assert.deepEqual(on.runs.map(item => item.file), [shortcutOf(on.desktop), startMenuShortcutOf(on.startMenu)]);
+});
+
+test('one-screen installation applies only the selected desktop shortcut policy', async context => {
+  for (const desktopShortcut of [false, true]) {
+    const fixture = await installedMind(context, { oneScreenInstall: true, desktopShortcut });
+    assert.deepEqual(fixture.runs.map(item => item.file), [
+      ...(desktopShortcut ? [shortcutOf(fixture.desktop)] : []), startMenuShortcutOf(fixture.startMenu),
+    ]);
+    const { record } = await readMachineRecord(fixture.mindPath, 'TESTBOX');
+    assert.equal(Object.hasOwn(record.managedFiles, shortcutOf(fixture.desktop)), desktopShortcut);
+  }
 });
 
 test('unticking the desktop shortcut on a later run removes the one setup made, keeps one the person changed, and ticking brings it back', async context => {

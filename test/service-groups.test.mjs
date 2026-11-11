@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createGroup, listGroups, patchGroup, removeGroup } from '../engine/service/groups.mjs';
 import { createChat, patchChat, postChat, readChat } from '../engine/service/chats.mjs';
+import { createConversation } from '../engine/service/conversations.mjs';
 import { createEventBus } from '../engine/service/events.mjs';
 import { projectChat, readCollection, readProjection } from '../engine/service/projection.mjs';
 import { createStore, readBytes, recoverTransactions, revisionOf, undoChange, withReceipt } from '../engine/service/store.mjs';
@@ -73,6 +74,28 @@ test('one-member groups stay distinct from reusable direct chats and cross-scope
   assert.equal((await readProjection(context)).counts.groups, 2);
   assert.equal((await listGroups(context, { q: 'Checkout' })).total, 1);
   assert.equal((await listGroups(context, { limit: 1 })).nextCursor != null, true);
+});
+
+test('new conversations retain their direct chats and runtime choices through group creation and retries', async t => {
+  const { fixture, context } = await world(t);
+  const origin = path.join(fixture.root, 'conversation-origin');
+  await mkdir(path.join(origin, 'machines', fixture.machine), { recursive: true });
+  await writeFile(path.join(origin, 'machines', fixture.machine, 'service.json'), JSON.stringify({ state: 'running', heartbeatAt: new Date(fixture.clock.now).toISOString() }));
+  const runsIn = { client: 'codex', model: 'fixture-model', effort: 'high', mode: null };
+  const creator = { ...context, paths: { ...context.paths, origin }, principal: { ...context.principal, capabilities: [...context.principal.capabilities, 'unit.create'] },
+    adapters: { codex: { describe: async () => ({ id: 'codex', connected: true, scopeEnforced: true,
+      models: [{ id: 'fixture-model', title: 'Fixture model', efforts: ['high'], modes: [] }] }) } } };
+  const input = { templateId: 'helper', agentChoice: runsIn, requestId: randomUUID() };
+  const first = await createConversation(creator, input);
+  const second = await createConversation(creator, { ...input, requestId: randomUUID() });
+  const group = await createGroup(creator, { title: 'Team', members: [first.unitId, second.unitId] });
+  assert.notEqual(group.chatId, first.chatId);
+  assert.notEqual(group.chatId, second.chatId);
+  assert.deepEqual(await createConversation(creator, input), first);
+  assert.equal((await createChat(creator, { members: [first.unitId] })).chat.id, first.chatId);
+  const view = await readProjection(creator);
+  assert.equal(view.chats.length, 3);
+  assert.deepEqual(view.units.find(unit => unit.id === first.unitId).runsIn, runsIn);
 });
 
 test('title and member changes commit together, retain unknown fields and enforce current membership', async (t) => {

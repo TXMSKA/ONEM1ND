@@ -30,6 +30,7 @@ import {
   openGroupChat,
   postMessage,
   retryMessage,
+  retainThreadViewport,
   sentLineState,
   postVisibleReads,
   updateNearBottom,
@@ -37,17 +38,20 @@ import {
 } from "./chats.mjs";
 import { IMAGE_MAX_BYTES, IMAGE_TYPES, galleryState, messageParts, renderActions, renderAttachDialog, renderGallery, renderPendingParts } from "./chat-media.mjs";
 import { ApiError, clearCredentials, createApi, createOperation, dispose as disposeApi, fetchAsset, forgetSession, operationId, request } from "./api.mjs";
+import { applyLookTokens } from "./looks.mjs";
 import { clusterGlyph, element, icon, labelDialog, labeledField, pathIcon, progressMark, restoreRunning, runAction, showDialog, showError, skeletonMark } from "./components.mjs";
 import { activateUnit, buildHierarchy, collapseNewClusters, displayName, flattenVisibleHierarchy, hierarchyDisclosure, hierarchyIcon, listedWorktrees, openContextMenu, pathFolder, readableIdentity, revealGroup, toggleGroup, unitDisplayName, unitRoleName, unitsForTree, upperFirst } from "./hierarchy.mjs";
 import { checkoutFacts, openTaskDetail, renderApproval, renderGrants, renderMachine, renderSession, renderTask, renderUnit, renderWaiting, requestBrief, waitingSections } from "./inspector.mjs";
-import { cardinal, formatClock, formatNumber, formatRecent, formatShortDate, formatShortTime, text } from "./i18n.mjs";
+import { cardinal, formatClock, formatNumber, formatRecent, formatShortDate, formatShortTime, lookError, text } from "./i18n.mjs";
 import { collectPages, createPagedList, loadAll, loadNext, reloadList, renderWindow, setQuery } from "./lists.mjs";
-import { adoptInitialLayout, applyRemoteLayout, centerUnit, createMap, keepLocalPosition, renderMap, retrySavedLayout, settlePositions, useIncomingPosition } from "./map.mjs";
+import { adoptInitialLayout, applyCanvasEvent, applyRemoteLayout, centerUnit, createMap, keepLocalPosition, renderMap, retrySavedLayout, settlePositions, useIncomingPosition } from "./map.mjs";
+import { conversationRows, renderConversationList } from './conversation-list.mjs';
+import { renderConversationHeader, renderWorkspace as renderConversationWorkspace } from './workspace.mjs';
 import { dispose as disposeEmbed, publishDirty, publishReady, startEmbedChannel } from "./embed.mjs";
 import { disposeEmbeddedApps, embeddedName, embeddedOpenMode, forwardEmbeddedEvent, openBrowserApp, renderEmbeddedApp, startEmbeddedApps, syncEmbeddedApp } from "./embedded-apps.mjs";
 import { PHONE_NAV, exchangeCode, exchangeHomeFragment, logout, renderCodeEntry, renderPhone } from "./phone.mjs";
 import { applyAgent, applyIssueChange, applyServiceBeat, applySettingsRead, applySyncSnapshot, armExpiry, clearGrant, closeHome, LOOK_IDS, noteHomeChange, openHome, previewAgent, renderClientReview, renderReviewAll, renderSettings, saveSettings, takeGrant } from "./settings.mjs";
-import { acceptStreamEvent, createStore, loadSnapshot } from "./state.mjs";
+import { acceptStreamEvent, createStore, isAfterCursor, loadSnapshot } from "./state.mjs";
 import { close as closeStream, resetCredentials, synchronize } from "./stream.mjs";
 import * as startApi from './start-api.mjs';
 import { roleLabel, startText } from './start-copy.mjs';
@@ -65,6 +69,8 @@ import { renderQr } from './qr-render.mjs';
 import { updateExpiry } from './settings.mjs';
 
 const DESKTOP_MODES = ["map", "blueprint", "document"];
+// Pixels from the top of a conversation at which its earlier messages start loading.
+const OLDER_EDGE = 120;
 const BAR_MODES = ["map", "blueprint", "document"];
 const PHONE_MODES = PHONE_NAV;
 const RECOVERY_COPY = {
@@ -213,9 +219,21 @@ function browserLanguages(env, document) {
   return Array.isArray(languages) ? languages : [];
 }
 
+function knownLook(app, look) {
+  return LOOK_IDS.includes(look) || (app.importedLooks ?? []).some((item) => item.id === look);
+}
+
+function paintLookTokens(app) {
+  const root = app.root?.ownerDocument?.documentElement;
+  if (!root) return;
+  const imported = (app.importedLooks ?? []).find((item) => item.id === app.look);
+  applyLookTokens(root, imported?.tokens ?? null);
+}
+
 function applyChoice(app, choice) {
-  app.look = LOOK_IDS.includes(choice.look) ? choice.look : "modern";
+  app.look = knownLook(app, choice.look) ? choice.look : "modern";
   app.language = choice.language === "es" ? "es" : "en";
+  paintLookTokens(app);
   try { app.startStorage?.setItem("hivem1nd:language", app.language); } catch { /* Storage can be unavailable in a private viewer. */ } // Compatibility: retain persisted viewer preferences and the preload bridge identity.
 }
 
@@ -518,6 +536,7 @@ function paintShell(app) {
   document.documentElement.lang = app.language;
   document.documentElement.dataset.look = app.look;
   document.documentElement.dataset.mode = app.mode;
+  paintLookTokens(app);
   const t = (key, variables) => text(app.language, key, variables);
   const view = app.store.view;
   const counts = view?.counts ?? {};
@@ -562,6 +581,10 @@ function paintShell(app) {
   restoreInputFocus(app);
   finishList(app);
   finishMap(app);
+  if (app.aliasEdit?.focus && app.layout !== 'phone' && app.mode === 'map') {
+    const input = app.root.querySelector?.(`[data-alias-input="${app.aliasEdit.id}"]`);
+    if (input) { input.focus?.(); input.setSelectionRange?.(input.value.length, input.value.length); app.aliasEdit.focus = false; }
+  }
   syncChatReads(app);
   armHomeExpiry(app);
   const phoneDialog = app.root.querySelector("[data-phone-dialog]");
@@ -577,7 +600,7 @@ function paintShell(app) {
 
 // Every drawing replaces the whole shell. The panels that scroll keep where they were, so reading a long panel is not
 // interrupted by a retry, a refresh or a message arriving.
-const SCROLLING = ['.panel.side', '.panel.stage', '.panel.inspector', '.inspector-body', '.agent-controls', '.agent-details', '.chat-panel', '.settings-panel', '.transcript', '.session-work'];
+const SCROLLING = ['.panel.side', '.panel.stage', '.panel.inspector', '.inspector-body', '.agent-controls', '.agent-details', '.chat-panel', '.settings-panel', '.workspace-settings', '.transcript', '.session-work'];
 
 function captureScrolls(root) {
   const saved = [];
@@ -768,6 +791,7 @@ async function onStream(app, event) {
   }
   const result = await acceptStreamEvent(app.store, app.api, event);
   if (app.disposed || result?.dropped) return;
+  if (app.layout !== 'phone' && ['message.created', 'notification.changed'].includes(event?.name)) applyCanvasEvent(ensureMap(app), event);
   if (app.layout !== 'phone' && ['plan.changed', 'run.changed', 'run.log', 'session.work', 'session.context', 'stream.reset'].includes(event?.name)) {
     const controller = plansForApp(app);
     for (const plan of app.store.indexes.plans.values()) controller.plans.set(plan.id, plan);
@@ -796,7 +820,7 @@ async function onStream(app, event) {
   }
   if (event?.name === "home.changed") {
     const data = dataOf(event);
-    noteHome(app, data);
+    noteHome(app, data, event.id);
     if (app.store.audience === "phone" && data.home?.enabled === false) {
       result?.consume?.();
       endPhoneAccess(app);
@@ -901,6 +925,7 @@ async function loadPresentation(app, options = {}) {
   const settings = await request(app.api, "GET", "/settings");
   if (app.disposed || ticket !== app.presentationTicket) return;
   app.store.settings = settings.data;
+  if (Array.isArray(settings.data.looks)) app.importedLooks = settings.data.looks;
   app.selectedFolder = settings.data.locations?.mind ?? app.selectedFolder;
   app.readAt = settings.meta.readAt;
   app.sync = settings.meta.sync;
@@ -944,6 +969,7 @@ function publish(app) {
   document.documentElement.lang = app.language;
   document.documentElement.dataset.look = app.look;
   document.documentElement.dataset.mode = app.mode;
+  paintLookTokens(app);
   renderShell(app);
 }
 
@@ -993,7 +1019,7 @@ export function renderBar(app, t, counts) {
   // Below 1180 px Activity, the phone and Settings leave the bar for this menu, and below 987 px so does Details.
   const more = element(document, "button", {
     type: "button", class: "icon-button bar-more", "data-action": "bar-more", "aria-haspopup": "menu",
-    "aria-label": t("finalMore"), title: t("finalMore"), onclick: (event) => openBarMenu(app, event.currentTarget ?? event.target?.closest?.("button")),
+    "aria-label": t("finalMore"), title: t("finalMore"), onclick: (event) => openBarMenu(app, event.currentTarget ?? event.target?.closest?.("button"), counts),
   }, icon(document, "more"));
   // The bell lists the background work: what waits, what runs, what failed and what finished.
   const openJobs = app.queue?.open.length ?? 0;
@@ -1005,12 +1031,14 @@ export function renderBar(app, t, counts) {
   if (openJobs) notifications.append(element(document, "span", { class: "queue-badge", "aria-hidden": "true", text: String(openJobs) }));
   const bar = element(document, "header", { class: "bar" }, app.layout === 'phone' ? brand(document).querySelector('.mark') : brand(document), modes);
   if (app.layout === 'phone') bar.append(element(document, 'h2', { 'data-phone-title': 'true', text: viewTitle(app, t) }));
-  if (app.layout !== 'phone' && !app.bootReading && !app.bootFailed && app.store.capabilities.includes('settings.write')) {
+  // On the desktop Map the bar holds the modes, the phone and the menu; Waiting, Activity and Settings are reached from the menu.
+  const quietBar = app.layout !== 'phone' && app.mode === 'map';
+  if (app.layout !== 'phone' && !quietBar && !app.bootReading && !app.bootFailed && app.store.capabilities.includes('settings.write')) {
     bar.append(addButton(document, app.language, () => openSharedAdd(app)));
   }
-  if (counts.waiting) bar.append(waiting);
+  if (counts.waiting && !quietBar) bar.append(waiting);
   if (app.layout !== "phone") {
-    bar.append(phone, notifications, inspector, settings, more);
+    bar.append(...(quietBar ? [phone, more] : [phone, notifications, ...(app.mode === 'map' ? [] : [inspector]), settings, more]));
   }
   return bar;
 }
@@ -1030,11 +1058,12 @@ function catalogToggle(app, t, name) {
   }, icon(document, { hierarchy: "hierarchy", boards: "blueprint", texts: "pen" }[name]), t(name));
 }
 
-function openBarMenu(app, anchor) {
+function openBarMenu(app, anchor, counts = {}) {
   const t = (key) => text(app.language, key);
   const box = anchor?.getBoundingClientRect?.() ?? { right: 0, bottom: 0 };
   const items = [
     { id: "details", glyph: "inspector", label: t("details"), show: windowAtMost(app, SIDE_DRAWER_WIDTH), run: () => toggleInspector(app, true) },
+    { id: "waiting", glyph: "waiting", label: cardinal(app.language, "waitingOnYou", counts.waiting ?? 0), show: app.mode === "map" && Boolean(counts.waiting), run: () => openWaiting(app) },
     { id: "activity", glyph: "bell", label: t("queueTitle"), run: () => { app.phonePanelOpen = false; app.queuePanelOpen = true; renderShell(app); } },
     { id: "phone", glyph: "phone", label: t("settingsOpenPhone"), run: () => openPhonePanel(app, true) },
     { id: "settings", glyph: "settings", label: t("settings"), run: () => navigate(app, "settings") },
@@ -1043,6 +1072,14 @@ function openBarMenu(app, anchor) {
 }
 
 function toggleInspector(app, open = !app.inspectorOpen) {
+  if (app.layout !== 'phone' && app.mode === 'map') {
+    const agent = inspectorAgent(app);
+    if (agent) {
+      const view = sessionViewFor(app, sessionForUnit(app, agent.id)) ?? unitConversation(app, agent.id);
+      selectSessionTab(app, view, open ? 'details' : 'chat');
+    }
+    return;
+  }
   app.inspectorOpen = open;
   renderShell(app);
   refitBesideDrawer(app);
@@ -1058,11 +1095,77 @@ function refitBesideDrawer(app) {
   if (rect.width - covered > 96 && rect.height > 96) fitMap(map, { left: rect.left, top: rect.top, width: rect.width - covered, height: rect.height });
 }
 
+function retainConversationViewport(app) {
+  retainThreadViewport(app.thread, app.root.querySelector('.transcript'), app.root.querySelector('[data-composer]'));
+}
+
+function selectOpeningConversation(app) {
+  if (app.openingConversationSelected || app.store.selected.unitId || app.store.selected.chatId || app.store.selected.groupId) return;
+  const overseer = [...app.store.indexes.units.values()].find(unit => unit.role === 'overseer' && !unit.removed);
+  if (!overseer) return;
+  app.openingConversationSelected = true;
+  app.store.selected.unitId = overseer.id;
+  app.pendingChat = { unitId: overseer.id, create: app.store.capabilities.includes('chat.manage') };
+}
+
+function selectConversation(app, row) {
+  // A service nobody set up yet is a row that opens its set-up form; it selects nothing.
+  if (row.kind === 'service') {
+    if (serviceSetupAllowed(app)) openStartAgent(app, null, false, { service: row.role, anchor: null });
+    return;
+  }
+  captureInputs(app);
+  retainConversationViewport(app);
+  app.openingConversationSelected = true;
+  app.waitingOpen = false;
+  app.store.selected.groupId = null;
+  app.pendingChat = null;
+  // A cluster's chat opens as the cluster, with its facts and plans; a cluster row from the old list shape does the same.
+  const groupId = row.groupId ?? (row.chat ? [...app.store.indexes.groups.values()].find(group => !group.deleted && (group.id === row.chat.id || group.chatId === row.chat.id))?.id : null);
+  if (groupId && app.store.indexes.groups.get(groupId)) return selectGroup(app, groupId);
+  if (row.chat) return showChat(app, row.chat);
+  if (!row.unit) return;
+  app.thread = null;
+  app.store.selected.chatId = null;
+  app.store.selected.unitId = row.unit.id;
+  if (app.mapState) app.mapState.selection = new Set(row.unit.role === 'overseer' ? [] : [row.unit.id]);
+  app.pendingChat = { unitId: row.unit.id, create: app.store.capabilities.includes('chat.manage') };
+  loadInspector(app, row.unit.id);
+  renderShell(app);
+}
+
+function desktopConversations(app) {
+  const state = app.conversationList ??= { query: '', scrollTop: 0, focusId: null, height: 0 };
+  const units = [...new Map([...(app.unitList?.catalog ?? []), ...app.store.indexes.units.values()].map(unit => [unit.id, unit])).values()];
+  const chats = [...new Map([...(app.chatList?.catalog ?? []), ...app.store.indexes.chats.values()].map(chat => [chat.id, chat])).values()];
+  // Until the units are known a missing service does not mean it is not set up.
+  const loaded = Boolean(app.unitList?.catalog?.length) || app.unitList?.status === 'ready' || app.unitList?.status === 'empty';
+  const rows = conversationRows({ units, chats, query: state.query, language: app.language, archived: Boolean(app.archivedChats), offerServices: loaded });
+  app.activeRows = rows;
+  // A row given by id only is looked up; a cluster row from the old list shape carries a groupId and goes straight on.
+  app.activeHandlers = { onActivate: row => selectConversation(app, row.chat || row.unit || row.groupId || row.id === undefined ? row : rows.find(item => item.chat?.id === row.id) ?? row) };
+  return renderConversationList(app.root.ownerDocument, { state, rows, language: app.language,
+    selectedUnitId: app.store.selected.unitId, selectedChatId: app.store.selected.chatId, canSetUp: serviceSetupAllowed(app),
+    canCreate: app.store.capabilities.includes('unit.create'), onCreate: () => openStartAgent(app),
+    onSelect: row => selectConversation(app, row), onSearch: () => renderShell(app),
+    archived: Boolean(app.archivedChats), onArchive: () => {
+      app.archivedChats = !app.archivedChats;
+      state.query = ''; state.scrollTop = 0;
+      app.chatList.filters = app.archivedChats ? { archived: 'true' } : { listed: 'true' };
+      renderShell(app);
+      return reloadList(app.chatList);
+    },
+    status: [app.unitList, app.chatList].some(list => list?.status === 'error') ? 'error' : app.unitList?.status ?? 'ready',
+    onRetry: () => Promise.all([app.unitList, app.chatList].filter(Boolean).map(list => reloadList(list))) });
+}
+
 function renderWorkspace(app, t, view, counts) {
   if (app.layout !== "phone" && (app.bootReading || app.bootFailed)) return openingWorkspace(app, t);
   const document = app.root.ownerDocument;
   const embedded = embeddedName(app.mode);
   if (app.layout !== "phone" && app.mode === "settings") return element(document, "div", { class: "workspace workspace-settings" }, settingsSurface(app, document, t));
+  const desktopMap = app.layout !== 'phone' && app.mode === 'map';
+  if (desktopMap) selectOpeningConversation(app);
   const tabs = element(document, "div", { class: "tabs" });
   for (const tab of ["hierarchy", "chats"]) {
     tabs.append(element(document, "button", {
@@ -1074,7 +1177,7 @@ function renderWorkspace(app, t, view, counts) {
     }, icon(document, tab), t(tab)));
   }
   const issueItems = view?.issues ?? app.unitList?.issues ?? [];
-  const collection = renderCollection(app, t);
+  const collection = desktopMap ? null : renderCollection(app, t);
   const phoneTitle = app.mode === "waiting"
     ? t("waiting")
     : app.tab === "chats"
@@ -1113,7 +1216,7 @@ function renderWorkspace(app, t, view, counts) {
     stage.append(settingsSurface(app, document, t));
   } else if (app.mode === "map") {
     ensureMap(app);
-    stage.append(element(document, "div", { class: "map" }), catalogToggle(app, t, "hierarchy"));
+    stage.append(element(document, "div", { class: "map" }));
   } else if (embeddedName(app.mode)) {
     stage.append(renderEmbeddedApp(app, t));
   } else if (app.layout === "phone" && app.mode === "waiting") {
@@ -1163,18 +1266,23 @@ function renderWorkspace(app, t, view, counts) {
   const pick = app.layout !== "phone" ? pickedTargets(app) : null;
   if (app.layout !== "phone" && app.waitingOpen) {
     inspectorBody.append(renderWaitingPanel(app, t));
-  } else if (pick && pick.units.length + pick.clusters.length > 1) {
+  } else if (!desktopMap && pick && pick.units.length + pick.clusters.length > 1) {
     inspectorBody.append(pickInspector(app, t, pick));
   } else if (app.layout !== "phone" && group && !group.deleted) {
     inspectorBody.className += ' agent-inspector';
     inspectorBody.append(clusterInspector(app, group), clusterPanel(app, t, group));
   } else if (app.layout !== "phone" && selection.length > 1) {
+    // Several cards picked on the canvas: the middle column offers Message all until the canvas has its own selection bar.
     inspectorBody.append(selectionInspector(app, t, selection));
   } else {
     const agent = inspectorAgent(app);
     if (agent) {
       inspectorBody.className += ' agent-inspector';
-      inspectorBody.append(renderAgentHeader(document, agent, sessionForUnit(app, agent.id), app.language, () => openAgentMore(app, agent)));
+      inspectorBody.append(desktopMap ? renderConversationHeader(document, { unit: agent, session: sessionForUnit(app, agent.id), language: app.language,
+        waiting: (view?.waiting ?? []).some(item => item.unitId === agent.id && item.state === 'pending' && (item.kind === 'approval' || item.approvalId)),
+        onMore: () => openAgentMore(app, agent) }) : renderAgentHeader(document, agent, sessionForUnit(app, agent.id), app.language, () => openAgentMore(app, agent)));
+      // Without the Hierarchy row, Rename edits the alias under the conversation header.
+      if (desktopMap && app.aliasEdit?.id === agent.id) inspectorBody.append(aliasField(app, agent));
       const review = renderInspector(app, t, agent);
       const progress = review.querySelector('[data-session-progress]');
       if (progress) {
@@ -1210,6 +1318,7 @@ function renderWorkspace(app, t, view, counts) {
     element(document, 'p', { text: startErrorText(app) }),
     mapButton(app, 'retry-start-reports', startText(app.language, 'retry'), async () => { await loadStartReports(app); maybeStartDiscovery(app); })));
   dropRepeatedNotices(inspectorBody);
+  if (desktopMap) return renderConversationWorkspace(document, { list: desktopConversations(app), conversation: inspectorBody, language: app.language });
   // As a drawer the inspector has a header of its own with the way to close it; beside the Map the stylesheet hides that header.
   const inspector = element(document, "aside", {
     class: `panel inspector${app.inspectorOpen ? " is-open" : ""}`,
@@ -2192,10 +2301,17 @@ async function openStartAgent(app, cluster, overseer = false, options = {}) {
     loadStartReports(app);
   }
   if (app.disposed || app.startDialog) return;
+  // New conversation names no cluster: every cluster is offered with the first chosen, and with none the agent is a root unit.
+  let choices = options.clusterChoices ?? null;
+  if (!cluster && !overseer && !options.service && !choices) {
+    choices = [...app.store.indexes.groups.values()].filter(group => !group.deleted);
+    cluster = choices[0] ?? null;
+    if (!choices.length) choices = null;
+  }
   const clients = app.startAgents?.connectedClients ?? [], preferred = app.startAgents?.defaultRunsIn;
   const model = { language: app.language, kind: overseer ? 'overseer' : 'agent', agentKind: preferred?.client === 'lyra' ? 'local' : 'external',
     cluster, service: options.service ?? null, role: options.service ?? options.role ?? 'executor', roleName: '', roleDescription: '', roleProblems: {}, clients,
-    clusterChoices: options.clusterChoices ?? null, leadId: options.leadId ?? null, leadName: options.leadId ? unitDisplayName(unitById(app, options.leadId) ?? { unit: options.leadId }) : '', choice: initialRunsIn(clients, preferred, overseer ? preferred?.client === 'lyra' ? 'local' : 'external' : null), fresh: true, useAsDefault: false,
+    clusterChoices: choices, leadId: options.leadId ?? null, leadName: options.leadId ? unitDisplayName(unitById(app, options.leadId) ?? { unit: options.leadId }) : '', choice: initialRunsIn(clients, preferred, overseer ? preferred?.client === 'lyra' ? 'local' : 'external' : null), fresh: true, useAsDefault: false,
     automatic: false };
   const anchor = options.anchor === undefined ? app.root.querySelector('[data-action="new-agent"]') : options.anchor;
   let flow, retained = null, created = null, defaultOperation = null, granted = false, grantOperation = null;
@@ -2229,10 +2345,11 @@ async function openStartAgent(app, cluster, overseer = false, options = {}) {
         try {
           result = created ?? (overseer ? await startApi.createOverseer(app.api, { machine: startMachine(app), runsIn: model.choice, fresh: model.fresh, expectedRevision: null }, retained)
             : model.service ? await startApi.createService(app.api, { machine: startMachine(app), role: model.service }, retained)
+            : !model.cluster ? await createRootAgent(app, model, retained)
             : await startApi.createClusterAgent(app.api, model.cluster.id, { machine: startMachine(app), role: model.role, roleName: model.roleName.trim(), roleDescription: model.roleDescription.trim(), runsIn: model.choice, useAsDefault: model.useAsDefault, leadId: model.leadId, expectedRevision: model.cluster.revision }, retained));
           created = result;
-          // The service is created first and told where it runs right after, as the unit write takes no choice of runtime.
-          if (model.service) {
+          // The service, or an agent in no cluster, is created first and told where it runs right after, as the unit write takes no choice of runtime.
+          if (model.service || !overseer && !model.cluster) {
             try { result = await startApi.setRunsIn(app.api, result.data.id, { machine: startMachine(app), runsIn: model.choice, useAsDefault: model.useAsDefault, expectedRevision: result.data.revision }, defaultOperation); }
             catch (error) { defaultOperation = unconfirmedStartOperation(error); throw error; }
           }
@@ -2255,6 +2372,17 @@ async function openStartAgent(app, cluster, overseer = false, options = {}) {
       }),
     }) });
   flow.model = model; app.startDialog = flow;
+}
+
+// An agent made with no cluster to put it in is a unit of the root scope, named after its role and numbered when that name is taken.
+function createRootAgent(app, model, retained) {
+  const base = model.role === 'custom' ? model.roleName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'custom' : model.role;
+  const taken = new Set([...(app.unitList?.catalog ?? []), ...app.store.indexes.units.values()].map(unit => unit.id));
+  let unit = base;
+  for (let number = 2; taken.has(`root:${unit}`); number += 1) unit = `${base}-${number}`;
+  const custom = model.role === 'custom' ? { roleName: model.roleName.trim(), roleDescription: model.roleDescription.trim() } : {};
+  const operation = retained ?? createOperation({ method: 'POST', path: '/units', body: { unit, role: model.role, scope: { kind: 'root' }, machine: startMachine(app), ...(model.leadId ? { leadId: model.leadId } : {}), ...custom } });
+  return request(app.api, operation.method, operation.path, { operation }).then(result => ({ ...result, operation }), error => { if (error && typeof error === 'object' && error.operation == null) error.operation = operation; throw error; });
 }
 
 function automaticGrant(report, unit) {
@@ -2782,8 +2910,10 @@ function openAgentMore(app, unit) {
   if (caps.includes('unit.create')) items.push({ id: 'agent-rename', label: text(app.language, 'rename'), run: () => beginAlias(app, unit.id) });
   if (chat && caps.includes('chat.manage')) {
     if (chat.pinned !== true) items.push({ id: 'pin', label: text(app.language, 'pin'), run: () => changeChat(app, { pinned: true }) });
-    if (chat.listed !== false) items.push({ id: 'unlist', label: text(app.language, 'removeFromList'), run: () => changeChat(app, { listed: false }) });
-    else items.push({ id: 'reopen', label: text(app.language, 'reopenChat'), run: () => changeChat(app, { listed: true }) });
+    if (app.mode !== 'map') {
+      if (chat.listed !== false) items.push({ id: 'unlist', label: text(app.language, 'removeFromList'), run: () => changeChat(app, { listed: false }) });
+      else items.push({ id: 'reopen', label: text(app.language, 'reopenChat'), run: () => changeChat(app, { listed: true }) });
+    }
   }
   // Removing an agent starts here, in the inspector, without first opening Details.
   if (caps.includes('unit.create') && typeof unit.id === 'string' && unit.id !== 'root:master' && unit.role !== 'master') {
@@ -2968,7 +3098,9 @@ function openItemMenu(app, target) {
       items.push({ id: 'new-agent', label: place ? t('menuNewAgentMap') : t('menuNeedsCluster'), disabled: !place, primary: overseerExists(app),
         run: () => place && openStartAgent(app, place.cluster, false, { clusterChoices: place.choices, anchor: null }) });
     }
-    if (caps.includes('chat.manage')) items.push({ id: 'new-cluster', label: t('menuNewCluster'), run: () => openStartCluster(app) });
+    // The menu item disappears when it runs; the canvas becomes the control a dialog returns focus to.
+    const fromCanvas = run => () => { app.root.querySelector?.("[data-action='canvas']")?.focus?.(); return run(); };
+    if (caps.includes('chat.manage')) items.push({ id: 'new-cluster', label: t('menuNewCluster'), run: fromCanvas(() => openStartCluster(app)) });
     items.push({ id: 'fit', label: t('menuFit'), run: () => fitMapView(app) });
     openContextMenu(app.root.ownerDocument, { x: target.x, y: target.y, items, label: t('mapMenuLabel') });
     return;
@@ -3254,12 +3386,13 @@ function ensureMap(app) {
   const units = app.unitList?.catalog?.length ? app.unitList.catalog : [...(app.store.indexes.units?.values?.() ?? [])];
   const saved = app.store.layout ?? { layout: { nodes: {}, groups: {} }, revision: null };
   const groups = [...app.store.indexes.groups.values()];
-  if (!app.mapState) app.mapState = createMap({ units, groups, saved, api: app.api });
+  if (!app.mapState) app.mapState = createMap({ units, groups, saved, api: app.api, store: app.store });
   else {
     app.mapState.units = units;
     adoptInitialLayout(app.mapState, saved);
   }
   app.mapState.api = app.api;
+  app.mapState.store = app.store;
   app.mapState.groups = groups;
   const clusterKey = groups.filter(group => !group.deleted).map(group => group.id).sort().join('\0');
   if (app.mapState.clusterKey !== clusterKey) {
@@ -3275,23 +3408,15 @@ function ensureMap(app) {
   app.mapState.onSelect = (id) => {
     app.hierarchySelection?.clear();
     app.waitingOpen = false;
-    app.store.selected.groupId = null;
-    app.store.selected.unitId = app.mapState.selection.size === 1 ? id : null;
-    if (app.store.selected.unitId) {
-      loadInspector(app, id);
-      app.pendingChat = { unitId: id, create: true };
-    }
+    const unit = unitById(app, id);
+    if (unit && app.mapState.selection.size === 1) return selectConversation(app, { unit });
     if (!app.disposed) renderShell(app);
   };
   app.mapState.onSelection = (ids) => {
     app.hierarchySelection?.clear();
     app.waitingOpen = false;
-    app.store.selected.groupId = null;
-    app.store.selected.unitId = ids.length === 1 ? ids[0] : null;
-    if (ids.length === 1) {
-      app.pendingChat = { unitId: ids[0], create: true };
-      loadInspector(app, ids[0]);
-    } else app.thread = null;
+    const unit = ids.length === 1 ? unitById(app, ids[0]) : null;
+    if (unit) return selectConversation(app, { unit });
     renderShell(app);
   };
   app.mapState.layerAbove = () => Boolean(app.phonePanelOpen || app.queuePanelOpen);
@@ -3564,6 +3689,12 @@ function settingsSurface(app, document, t) {
     syncLabel: t(syncCopy(app.settingsSync?.state ?? (info.service?.syncState === "error" ? "error" : app.sync))),
     look: app.look,
     language: app.language,
+    importedLooks: app.importedLooks ?? [],
+    importing: app.importingLook === true,
+    lookError: app.lookError ?? "",
+    lookNotice: app.lookNotice ?? "",
+    lookFile: app.lookFile ?? "",
+    lookDuplicate: app.lookDuplicate ? app.lookDuplicate.name : "",
     canWrite: app.store.capabilities.includes("settings.write"),
     canManage: app.store.capabilities.includes("home.manage"),
     canRevoke: app.store.capabilities.includes("grant.revoke"),
@@ -3630,6 +3761,10 @@ function settingsSurface(app, document, t) {
       app.root.querySelector("[data-preference-instructions]")?.focus();
     },
     onLook: (look) => chooseSetting(app, { look }),
+    onImportLook: () => importTheme(app),
+    onRemoveLook: (look) => confirmRemoveLook(app, look),
+    onReplaceLook: () => replaceDuplicateLook(app),
+    onKeepLook: () => { app.lookDuplicate = null; renderShell(app); },
     onLanguage: (language) => chooseSetting(app, { language }),
     onOpen: (raw, replacing) => beginHome(app, raw, replacing),
     onClose: () => endHome(app),
@@ -3764,14 +3899,15 @@ function paintServiceBanner(app, shell) {
   const error = stopped || stream?.state === 'error' || app.recoveryError;
   const banner = element(document, 'div', { role: error ? 'alert' : 'status', 'data-service-banner': stopped ? 'stopped' : error ? 'unavailable' : 'reconnecting' });
   // These scoped board dimensions avoid altering other task surfaces.
-  Object.assign(banner.style, { position: 'absolute', top: '40px', left: 'calc(50% - 260px)', zIndex: '20', padding: '10px 12px 10px 14px',
-    display: 'flex', alignItems: 'center', gap: '10px', borderRadius: '14px', background: error ? 'var(--error-soft)' : 'var(--waiting-soft)', fontSize: '13px', maxWidth: 'calc(100% - 28px)' });
+  Object.assign(banner.style, { position: 'absolute', top: '40px', left: '50%', transform: 'translateX(-50%)', zIndex: '20', padding: '10px 12px 10px 14px',
+    display: 'flex', alignItems: 'center', gap: '10px', borderRadius: 'var(--radius-control)', border: '1px solid var(--line)',
+    background: `color-mix(in srgb, ${error ? 'var(--error)' : 'var(--waiting)'} 12%, var(--panel))`, fontSize: '13px', width: 'max-content', maxWidth: 'min(560px, calc(100% - 28px))' });
   if (!error) banner.append(element(document, 'span', { class: 'spinner', 'aria-hidden': 'true', style: 'width:15px;height:15px' }));
   banner.append(element(document, 'span', { 'data-service-copy': 'true', text: recoveryText(app, stopped ? 'stopped' : error ? 'unavailable' : 'reconnecting', {
     machine: app.store.settings?.service?.machine ?? app.store.view?.mind?.machine ?? '',
   }) }));
   const button = (action, key, handler) => element(document, 'button', { type: 'button', class: 'btn', 'data-action': action,
-    style: 'min-height:32px;min-width:32px', text: recoveryText(app, key), disabled: app.recoveryPending ? '' : null, onclick: handler });
+    style: 'min-height:32px;min-width:32px;flex:none;white-space:nowrap', text: recoveryText(app, key), disabled: app.recoveryPending ? '' : null, onclick: handler });
   if (error) banner.append(button('service-details', 'details', () => showServiceDetails(app)));
   if (stopped) banner.append(button('recover-service', 'restart', () => app.recovery ? recoverSession(app) : showServiceDetails(app)));
   else banner.append(button('retry-service', 'retry', () => app.recovery && !app.api.token ? recoverSession(app) : startServiceStream(app)));
@@ -4054,8 +4190,10 @@ function clearPhoneDialog(app) {
   dialog.replaceChildren(); dialog.remove();
 }
 
-function noteHome(app, data) {
+function noteHome(app, data, eventId = null) {
   const home = homeState(app);
+  // Older stream frames must not revoke the grant returned by a newer request.
+  if (home.grant && home.grantCursor && (eventId === home.grantCursor || isAfterCursor(home.grantCursor, eventId))) return;
   home.expiredLocally = false;
   noteHomeChange(home, data);
   if (data?.home && app.store.settings) app.store.settings.home = home.home;
@@ -4097,7 +4235,172 @@ function dataOf(event) {
   return event?.envelope?.data ?? {};
 }
 
+function importTheme(app) {
+  if (app.importingLook) return;
+  const document = app.root.ownerDocument;
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".zip,application/zip";
+  input.hidden = true;
+  document.body.append(input);
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (file) readThemeFile(app, file);
+  });
+  input.addEventListener("cancel", () => input.remove());
+  input.click();
+}
+
+async function fileToBase64(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  }
+  return btoa(binary);
+}
+
+// The reason a file was refused, as the board words it: the file name, then one plain reason.
+function lookFailure(app, code) {
+  return text(app.language, "lookNotImported", { file: app.lookFile || "ZIP", reason: lookError(app.language, code) });
+}
+
+async function readThemeFile(app, file) {
+  app.lookError = "";
+  app.lookNotice = "";
+  app.lookDuplicate = null;
+  app.lookFile = file.name || "";
+  if (!file.size || file.size > 4 * 1024 * 1024) {
+    app.lookError = lookFailure(app, file.size ? "look_too_large" : "look_empty");
+    renderShell(app);
+    return;
+  }
+  try {
+    await postTheme(app, await fileToBase64(file), false);
+  } catch (error) {
+    app.lookError = lookFailure(app, error?.code);
+    renderShell(app);
+  }
+}
+
+async function replaceDuplicateLook(app) {
+  const pending = app.lookDuplicate;
+  if (!pending || app.importingLook) return;
+  app.lookDuplicate = null;
+  try {
+    await postTheme(app, pending.archiveBase64, true);
+  } catch (error) {
+    app.lookError = lookFailure(app, error?.code);
+    renderShell(app);
+  }
+}
+
+async function postTheme(app, archiveBase64, replace) {
+  const pending = app.activity?.get("settings");
+  if (pending?.phase === "pending") await pending.promise.catch(() => {});
+  // A refused theme is answered beside the action, not as a failed activity, so it is caught inside the tracked work.
+  let refused = null;
+  await track(app, "settings", text(app.language, "importingTheme"), async () => {
+      app.importingLook = true;
+      renderShell(app);
+      try {
+        const body = { archiveBase64 };
+        if (replace) body.replace = true;
+        const revision = app.store.settings?.revision;
+        if (typeof revision === "string") body.expectedRevision = revision;
+        const operation = createOperation({ method: "POST", path: "/settings/looks", body });
+        let result;
+        try {
+          result = await request(app.api, "POST", "/settings/looks", { operation });
+        } catch (error) {
+          if (!String(error?.code ?? "").startsWith("look_") && error?.code !== "body_too_large") throw error;
+          refused = error;
+          return;
+        }
+        if (Array.isArray(result.data.looks)) app.importedLooks = result.data.looks;
+        if (app.store.settings) {
+          app.store.settings.settings = result.data.settings;
+          app.store.settings.revision = result.data.revision;
+          if (Array.isArray(result.data.looks)) app.store.settings.looks = result.data.looks;
+        }
+        await releaseViewerLook(app);
+        if (!app.queuedSetting) applyChoice(app, presentation(app.store.viewer, result.data.settings));
+        app.lookError = "";
+        const added = (result.data.looks ?? []).find((item) => item.id === result.data.settings?.look);
+        const name = added ? (app.language === "es" ? added.name?.es : added.name?.en) || added.id : "";
+        app.lookNotice = name && !app.queuedSetting ? text(app.language, "lookImported", { name }) : "";
+      } finally {
+        app.importingLook = false;
+      }
+  });
+  if (refused) {
+    const error = refused;
+    if (error.code === "look_exists" && !replace) {
+      // The board asks inline, beside the action: Replace updates the theme in place, Cancel keeps it.
+      const known = (app.importedLooks ?? []).find((item) => item.id === error.details?.lookId);
+      const name = (known && (app.language === "es" ? known.name?.es : known.name?.en)) || error.details?.reason || text(app.language, "lookThisTheme");
+      app.lookDuplicate = { name, archiveBase64 };
+      renderShell(app);
+      return;
+    }
+    throw error;
+  }
+}
+
+// Importing or removing changes the saved look, so a look this window was opened with stops overriding it,
+// exactly as a choice from the grid does.
+async function releaseViewerLook(app) {
+  if (app.store.viewer?.look == null) return;
+  await patchOwnViewer(app, { look: null }, createOperation({ method: "PATCH", path: "/viewer", body: { look: null } }));
+}
+
+function confirmRemoveLook(app, look) {
+  const name = app.language === "es" ? look.name?.es : look.name?.en;
+  showDialog(app.root.ownerDocument, {
+    title: text(app.language, "removeLookTitle", { name: name || look.id }),
+    body: text(app.language, app.look === look.id ? "removeLookInUse" : "removeLookBody", { name: name || look.id }),
+    confirm: text(app.language, "removeLook"),
+    cancel: text(app.language, "cancel"),
+    onConfirm: () => removeTheme(app, look),
+  });
+}
+
+async function removeTheme(app, look) {
+  const pending = app.activity?.get("settings");
+  if (pending?.phase === "pending") await pending.promise.catch(() => {});
+  await track(app, "settings", text(app.language, "removeLook"), async () => {
+    const body = { confirmed: true };
+    const revision = app.store.settings?.revision;
+    if (typeof revision === "string") body.expectedRevision = revision;
+    const operation = createOperation({ method: "DELETE", path: "/settings/looks/:lookId", params: { lookId: look.id }, body });
+    const result = await request(app.api, "DELETE", operation.path, { operation });
+    if (Array.isArray(result.data.looks)) app.importedLooks = result.data.looks;
+    if (app.store.settings) {
+      app.store.settings.settings = result.data.settings;
+      app.store.settings.revision = result.data.revision;
+      if (Array.isArray(result.data.looks)) app.store.settings.looks = result.data.looks;
+    }
+    await releaseViewerLook(app);
+    if (!app.queuedSetting) applyChoice(app, presentation(app.store.viewer, result.data.settings));
+    const name = app.language === "es" ? look.name?.es : look.name?.en;
+    app.lookNotice = result.data.fellBack && !app.queuedSetting ? text(app.language, "lookRemoved", { name: name || look.id }) : "";
+    app.lookError = "";
+  });
+}
+
 function chooseSetting(app, patch) {
+  // A choice made while another is saving waits for it, then saves; the last choice wins.
+  if (Object.hasOwn(patch, "look")) app.lookNotice = "";
+  const current = app.activity?.get("settings");
+  if (current?.phase === "pending") {
+    app.queuedSetting = { ...(app.queuedSetting ?? {}), ...patch };
+    return current.promise.catch(() => {}).then(() => {
+      const next = app.queuedSetting;
+      app.queuedSetting = null;
+      return next ? chooseSetting(app, next) : undefined;
+    });
+  }
   let saved = null;
   let viewerOperation = null;
   return track(app, "settings", text(app.language, "savingSetting"), async (record) => {
@@ -4197,7 +4500,7 @@ function applyMutationResult(app, operation, result) {
   }
   if (operation.path !== "/settings/home-network") return;
   const home = homeState(app);
-  if (result.data?.key) takeGrant(home, result.data);
+  if (result.data?.key) { takeGrant(home, result.data); home.grantCursor = result.meta?.eventCursor ?? null; }
   else {
     clearGrant(home);
     home.home = result.data;
@@ -4312,7 +4615,8 @@ function quietActivity(key, records = []) {
 function activityAnnouncement(app, record) {
   const seconds = Number(record.elapsed) || 0;
   const waiting = seconds >= 1 ? `. ${sendText(app, 'waiting', { seconds })}` : '';
-  return `${record.label}. ${sendText(app, 'takingLonger')}${waiting}`;
+  // Labels are sentences that already end in a period; the joining period is not doubled.
+  return `${String(record.label ?? '').replace(/\.\s*$/, '')}. ${sendText(app, 'takingLonger')}${waiting}`;
 }
 
 // The polite region announces a slow request once. A tick that only advances the seconds must not replace it,
@@ -4525,6 +4829,7 @@ function enableHome(app, raw) {
       const result = await openHome(app.api, addresses, retained);
       record.operation = result.operation;
       takeGrant(home, result.data);
+      home.grantCursor = result.meta?.eventCursor ?? null;
       home.phoneDialogFocused = false;
       if (app.store.settings) app.store.settings.home = home.home;
       return { ...result, data: home.home };
@@ -4636,6 +4941,7 @@ function renderSignedOut(app) {
   const t = (key, variables) => text(app.language, key, variables);
   document.documentElement.lang = app.language;
   document.documentElement.dataset.look = app.look;
+  paintLookTokens(app);
   document.documentElement.dataset.mode = 'phone';
   // A desktop window opened from the desktop icon that lost its session (a reload, for one) is not a phone: it is told how to
   // open the app again instead of being asked for a phone code.
@@ -4863,7 +5169,10 @@ function syncLiveRegions(app) {
   releaseSettledAction(app);
   ensureLive(app);
   const visible = outcomeVisible(app);
-  const pending = activityNotices([...(app.activity?.values() ?? [])].filter(record => record.phase === "pending" && (record.scope ?? noteScope(app)) === noteScope(app)));
+  // Like the visible notice, the polite region speaks of a request only once it is really slow; the Overseer's
+  // conversation loading on every opening is not announced as taking longer than usual.
+  const pending = activityNotices([...(app.activity?.values() ?? [])].filter(record => record.phase === "pending" && (record.scope ?? noteScope(app)) === noteScope(app)
+    && (Number(record.elapsed) || 0) >= (app.slowNoticeAfterS ?? SLOW_NOTICE_S)));
   const status = pending.length ? pending.map(record => stableActivityAnnouncement(app, record)).join(" ")
     : visible && app.actionTone !== "error" ? app.actionNote : "";
   const error = visible && app.actionTone === "error" ? app.actionNote : "";
@@ -4883,7 +5192,7 @@ function brand(document) {
   two.setAttribute("class", "two");
   two.setAttribute("d", "M30 18 42 25 42 39 30 46 18 39 18 25 Z");
   svg.append(one, two);
-  return element(document, "div", { class: "brand" }, svg, element(document, "span", { class: "brand-name", text: "ONEM1ND" }));
+  return element(document, "div", { class: "brand" }, svg, element(document, "span", { class: "brand-name" }, element(document, "span", { text: "ONEM" }), element(document, "span", { class: "brand-one", text: "1" }), element(document, "span", { text: "ND" })));
 }
 
 function syncCopy(sync) {
@@ -5326,12 +5635,12 @@ function removeSelectedUnit(app, unit) {
     onConfirm: () => { enqueueDeletion(app, { units: [unit.id] }); },
   });
   dialog.setAttribute("data-remove-unit", unit.id);
-  Object.assign(dialog.style, { width: "480px", maxWidth: "calc(100vw - 32px)", padding: "24px", borderRadius: "22px", background: "var(--panel)", border: "1px solid var(--line2)" });
+  Object.assign(dialog.style, { width: "480px", maxWidth: "calc(100vw - 32px)", padding: "24px", borderRadius: "var(--radius-panel)", background: "var(--panel)", border: "1px solid var(--line2)" });
   Object.assign(dialog.querySelector("h2").style, { fontSize: "18px", fontWeight: "700", margin: "0 0 18px" });
   Object.assign(dialog.querySelector("p").style, { fontSize: "13.5px", color: "var(--mute)", margin: "0 0 18px" });
   const buttons = dialog.querySelectorAll("button");
   for (const button of buttons) Object.assign(button.style, { minWidth: "32px", minHeight: "32px" });
-  Object.assign(buttons[1].style, { background: "var(--error)", color: "var(--error-ink)" });
+  Object.assign(buttons[1].style, { background: "var(--remove-fill, var(--error))", borderColor: "var(--remove-border, var(--error))", color: "var(--remove-ink, var(--error-ink))" });
 }
 
 function selectionInspector(app, t, units) {
@@ -5342,6 +5651,7 @@ function selectionInspector(app, t, units) {
   const actions = element(document, "div", { class: "selection-actions" });
   if (app.store.capabilities.includes("chat.manage")) actions.append(mapButton(app, "message-all", t("messageAll", { count: units.length }), () => app.mapState.onGroupMessage(units.map((unit) => unit.id))));
   if (app.store.capabilities.includes("unit.connect")) actions.append(mapButton(app, "connect-lead", t("connectToLead"), () => chooseSelectionLead(app)));
+  if (app.store.capabilities.includes("chat.manage")) actions.append(mapButton(app, "pick-move", t("pickMove"), () => openMoveAgents(app, units)));
   if (app.store.capabilities.includes("unit.create")) actions.append(mapButton(app, "delete-selection", text(app.language, "menuDeleteSelected", { count: units.length }), () => confirmDeleteMany(app, units.map((unit) => unit.id), []), { class: "btn danger" }));
   actions.append(mapButton(app, "clear-selection", t("clearSelection"), () => { app.mapState.selection.clear(); app.store.selected.unitId = null; app.thread = null; renderShell(app); }));
   panel.append(actions, element(document, "p", { class: "field-hint", text: t("finalGroupHint") }));
@@ -5940,10 +6250,10 @@ function chatPanel(app, t) {
     const own = message.fromId === "root:master" || unitById(app, message.fromId)?.role === "master";
     const article = element(document, "article", { class: own ? "bubble own" : "bubble", "data-from": message.fromId ?? "", "data-own": own ? "true" : "false" });
     const when = formatShortTime(app.language, message.timestamp || message.date || "");
-    article.append(element(document, "p", {
-      class: "bubble-meta",
-      text: `${messageSender(app, message)}${when ? ` ${when}` : ""}`,
-    }));
+    // The sender's name leads every bubble so each message says who wrote it; the time follows, quieter.
+    article.append(element(document, "p", { class: "bubble-meta" },
+      element(document, "strong", { class: "bubble-from", text: messageSender(app, message) }),
+      ...(when ? [element(document, "time", { class: "bubble-time", text: when })] : [])));
     const row = element(document, "p", {
       "data-message": message.id,
       "data-read": message.read ? "true" : "false",
@@ -5961,9 +6271,9 @@ function chatPanel(app, t) {
     if (own) {
       Object.assign(article.style, { background: "transparent", color: "var(--text)", padding: "0 0 0 28px", gap: "4px" });
       // A message of pictures or buttons alone has no text, so it draws no empty bubble.
-      if (row.textContent || message.failed) Object.assign(row.style, { background: "var(--me)", color: "var(--me-text)", padding: "10px 14px", borderRadius: "18px", fontSize: "14.5px", ...(message.failed ? { border: "1px solid var(--error)" } : {}) });
+      if (row.textContent || message.failed) Object.assign(row.style, { background: "var(--me)", color: "var(--me-text)", padding: "10px 14px", borderRadius: "16px 16px 4px 16px", fontSize: "14.5px", ...(message.failed ? { border: "1px solid var(--error)" } : {}) });
       const meta = article.querySelector(".bubble-meta");
-      Object.assign(meta.style, { fontFamily: "var(--mono)", fontSize: "12px", fontWeight: "700", color: "var(--mute)" });
+      Object.assign(meta.style, { justifyContent: "flex-end", color: "var(--mute)" });
       const { key: state, at } = sentLineState(message);
       const label = sendText(app, state, { time: at ? formatClock(app.language, at) : "" });
       const status = message.pending && !message.failed ? progressMark(document, label) : element(document, "span", { text: label });
@@ -6004,8 +6314,17 @@ function chatPanel(app, t) {
     if (app.waitingRecord?.item?.planId && app.waitingRecord.item.chatId === thread.chat.id) transcript.append(renderWaitingRecord(app, t));
   }
   if (thread.unseen) transcript.append(element(document, "p", { "data-new-messages": "true", text: t("newMessages") }));
+  let lastScrollTop = null;
   transcript.addEventListener("scroll", () => {
+    // A list taken out of the page by a redraw reports a scroll to 0; it must not overwrite where the person was reading.
+    if (!transcript.isConnected) return;
+    const previous = lastScrollTop;
+    lastScrollTop = transcript.scrollTop;
     thread.scrollTop = transcript.scrollTop;
+    // Scrolling up to the top loads the earlier messages by itself: there is no button for it. Only a move upward within
+    // this drawn list counts, so opening or redrawing a conversation, which restores its place, never loads them.
+    if (previous !== null && transcript.scrollTop < previous && transcript.scrollTop <= OLDER_EDGE
+      && (thread.nextCursor || (thread.windowStart ?? 0) > 0)) loadOlder(app);
     const before = thread.nearBottom;
     thread.readPause = false;
     updateNearBottom(thread, transcript);
@@ -6041,8 +6360,6 @@ function chatPanel(app, t) {
     if (thread.chat.listed !== false) row.append(manageButton("unlist", t("removeFromList"), { listed: false }));
     if (thread.chat.listed === false) row.append(manageButton("reopen", t("reopenChat"), { listed: true }));
   }
-  // Older messages may still be on the service, or loaded and waiting above the window.
-  if (thread.nextCursor || (thread.windowStart ?? 0) > 0) row.append(element(document, "button", { type: "button", class: "btn", "data-action": "older", text: t("loadOlder"), onclick: () => loadOlder(app) }));
   if (agentTabs?.unitOnly && agentTabs.tab === 'work') panel.append(unitWork(document, agentTabs, app.language, t));
   else if (sessionView?.tab === 'work') {
     const work = renderSessionWork(document, sessionView, app.language, {
@@ -6057,6 +6374,7 @@ function chatPanel(app, t) {
     const composer = element(document, "input", { class: "composer", "data-composer": "true", "data-chat": thread.chat.id, "data-keep": keepId("chat", thread.chat.id), "aria-label": t("send") });
     const savedChat = inputDrafts(app).chats.get(thread.chat.id);
     composer.value = savedChat?.value ?? thread.composer ?? "";
+    if (thread.composerSelection?.every(Number.isInteger)) composer.setSelectionRange?.(...thread.composerSelection);
     composer.addEventListener("input", () => {
       const draft = fieldDraft(composer);
       inputDrafts(app).chats.set(thread.chat.id, draft);
@@ -6078,19 +6396,20 @@ function chatPanel(app, t) {
       title: t("send"),
       onclick: () => submitComposer(app, composer),
     }, icon(document, "send"));
-    const name = group ? t("messageTheGroup") : directUnit ? t("messageUnit", { unit: directUnit.alias || displayName(directUnit.unit) }) : t("composerLabel");
+    const recipient = directUnit?.role === 'overseer' && !directUnit.alias ? (app.language === 'es' ? 'el Overseer' : 'the Overseer') : directUnit ? unitDisplayName(directUnit) : '';
+    const name = group ? t("messageTheGroup") : directUnit ? t(app.layout !== 'phone' && app.mode === 'map' ? 'messageTo' : 'messageUnit', { name: recipient, unit: directUnit.alias || displayName(directUnit.unit) }) : t("composerLabel");
     const hint = group ? startText(app.language, 'goesToLead') : directUnit ? startText(app.language, 'readsNext') : t("composerHint");
     composer.setAttribute("aria-label", name);
     composer.setAttribute("placeholder", name);
     const hintId = `composer-hint-${thread.chat.id}`;
-    composer.setAttribute("aria-describedby", hintId);
+    if (app.layout === 'phone' || app.mode !== 'map' || !directUnit) composer.setAttribute("aria-describedby", hintId);
     const attach = element(document, "button", { type: "button", class: "composer-attach", "data-action": "attach", "aria-label": t("attachToMessage"), title: t("attachToMessage"),
       onclick: () => openAttachDialog(app, thread) }, icon(document, "plus"));
     panel.append(element(document, "label", { class: "field composer-field" },
       element(document, "span", { class: "field-label visually-hidden", text: name }),
       thread.parts?.length ? renderPendingParts(document, thread.parts, { t, titleOf: (action) => chatActionTitle(app, action), onRemove: (part) => removePart(app, thread, part) }) : null,
       element(document, "div", { class: "composer-row" }, attach, composer, send),
-      element(document, "p", { class: "field-hint", id: hintId, text: hint })));
+      app.layout !== 'phone' && app.mode === 'map' && directUnit ? null : element(document, "p", { class: "field-hint", id: hintId, text: hint })));
   }
   return panel;
 }
@@ -6237,6 +6556,12 @@ function takePendingChat(app) {
     app.chatOpening = false;
     if (!app.disposed && app.pendingChat) takePendingChat(app);
   };
+  const existing = [...(app.chatList?.catalog ?? []), ...app.store.indexes.chats.values()].find(chat => chat.kind === 'direct'
+    && chat.members?.length === 2 && chat.members.includes(wanted) && chat.members.includes('root:master') && !chat.archived);
+  if (app.layout !== 'phone' && existing && stillSelected()) {
+    Promise.resolve(showChat(app, existing)).finally(finish);
+    return;
+  }
   if (!pending.create) {
     openExistingDirect(app, pending.unitId, stillSelected).finally(finish);
     return;
@@ -6265,6 +6590,7 @@ function openExistingDirect(app, unitId, accept = () => true) {
 
 function showChat(app, chat) {
   captureInputs(app);
+  retainConversationViewport(app);
   const directId = chat.kind === 'direct' ? chat.members?.find(id => id !== 'root:master') : null;
   const group = app.store.indexes.groups.get(chat.id);
   app.store.selected.chatId = chat.id;
@@ -6273,11 +6599,11 @@ function showChat(app, chat) {
   else if (directId && (app.store.audience === 'phone' || app.layout !== 'phone')) {
     app.store.selected.unitId = directId;
     if (app.inspectorData?.unitId !== directId && !activityPending(app, `inspector:${directId}`)) loadInspector(app, directId);
-  } else if (app.store.audience === 'phone') app.store.selected.unitId = null;
+  } else app.store.selected.unitId = null;
   if (app.mapState) {
     app.mapState.selectedGroupId = app.store.selected.groupId;
-    if (group) app.mapState.selection.clear();
-    else if (app.store.selected.unitId && app.layout !== 'phone') app.mapState.selection = new Set([app.store.selected.unitId]);
+    if (group || !app.store.selected.unitId) app.mapState.selection.clear();
+    else if (app.store.selected.unitId && app.layout !== 'phone') app.mapState.selection = new Set(unitById(app, app.store.selected.unitId)?.role === 'overseer' ? [] : [app.store.selected.unitId]);
   }
   app.chatThreads ??= new Map();
   app.thread = app.chatThreads.get(chat.id) ?? createThread(chat);
@@ -6305,7 +6631,11 @@ function loadOlder(app) {
   const anchor = host?.querySelector?.("[data-message]");
   const measuredId = anchor?.getAttribute?.("data-message") ?? null;
   const measuredOffset = anchor?.offsetTop ?? 0;
-  if (!app.thread?.chat) return;
+  // Scrolling fires many events at the top; one load runs at a time.
+  if (!app.thread?.chat || app.thread.loadingOlder) return;
+  const thread = app.thread;
+  thread.loadingOlder = true;
+  const done = () => { thread.loadingOlder = false; };
   if (app.thread) {
     app.thread.nearBottom = false;
     if (measuredId) app.thread.anchorId = measuredId;
@@ -6319,10 +6649,10 @@ function loadOlder(app) {
     if (next && node) next.scrollTop += (node.offsetTop ?? 0) - measuredOffset;
   };
   // Messages already loaded above the window need no request: the window moves up to them.
-  if (!app.thread.nextCursor) { keepInView(); return; }
+  if (!app.thread.nextCursor) { try { keepInView(); } finally { done(); } return; }
   track(app, `older:${app.thread.chat.id}`, text(app.language, "loadingConversation"), async () => {
     await loadMessages(app.api, app.thread, true);
-  }).then(keepInView).catch((error) => noteAction(app, error));
+  }).then(keepInView).catch((error) => noteAction(app, error)).finally(done);
 }
 
 // The window opens above the message the person was reading, which stays in it near the bottom, so the older ones show.
@@ -6572,9 +6902,17 @@ function refreshInspectorWaiting(app) {
   }).catch(() => {});
 }
 
-function loadInspector(app, unitId) {
-  const ticket = (app.inspectorTicket ?? 0) + 1;
+// A load carries the ticket of the call that asked for it, and the result of an older ticket is dropped. A call made while the same
+// unit is still loading therefore cannot take over that load, whose ticket it would outdate: it takes its ticket now and loads once
+// the earlier one ends, unless a later call took the ticket meanwhile.
+function loadInspector(app, unitId, own = null) {
+  const ticket = own ?? (app.inspectorTicket ?? 0) + 1;
   app.inspectorTicket = ticket;
+  const earlier = own === null ? app.activity?.get(`inspector:${unitId}`) : null;
+  if (earlier?.phase === 'pending') {
+    const again = () => app.disposed || app.inspectorTicket !== ticket ? undefined : loadInspector(app, unitId, ticket);
+    return earlier.promise.then(again, again);
+  }
   // A full load supersedes the waiting refreshes already in flight; a task change during the load supersedes the load's tasks and waiting items.
   const waitingTicket = app.inspectorWaitingTicket = (app.inspectorWaitingTicket ?? 0) + 1;
   const name = unitById(app, unitId)?.unit || unitId;

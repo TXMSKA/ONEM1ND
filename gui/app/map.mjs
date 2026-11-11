@@ -5,6 +5,8 @@ import {
   FRAME_HEAD,
   CELL_W,
   LABEL_TEXT_WIDTH,
+  canvasDetail,
+  canvasRoutePoint,
   edgeEndpoints,
   fitLabel,
   frameHolds,
@@ -19,6 +21,10 @@ import {
 } from "./map-geometry.mjs";
 import { isAfterCursor } from "./state.mjs";
 import { clusterCamera, interpolateCamera } from './cluster-geometry.mjs';
+import { buildCanvasModel, canvasSnapshot, createCanvasActivity, liveCanvasActivity, recordCanvasActivity } from './canvas-model.mjs';
+import { text } from './i18n.mjs';
+import { clientLabel } from './clusters.mjs';
+import { roleLabel } from './start-copy.mjs';
 
 export const NODE_RADIUS = 28;
 
@@ -69,13 +75,19 @@ export function nameFit(zone, text, zoom, measure) {
   return { ...fit, badge, side, chipGap, chipPad, width: Math.max(fit.width, parts.reduce((sum, part) => sum + part, 0) + chipGap * (parts.length - 1) + chipPad * 2) };
 }
 
-export function createMap({ units = [], groups = [], saved = { nodes: {}, groups: {} }, api = null } = {}) {
+export function createMap({ units = [], groups = [], saved = { nodes: {}, groups: {} }, api = null, store = null, snapshot = null } = {}) {
+  const input = store ? canvasSnapshot(store) : snapshot;
+  if (input) { units = input.units ?? []; saved = { layout: input.layout ?? saved.layout ?? saved, revision: input.layoutRevision ?? saved.revision ?? null }; }
   const wrapped = layoutRecord(saved);
   const layout = structuredClone(wrapped.layout ?? { nodes: {}, groups: {} });
   layout.nodes ??= {}; layout.groups ??= {};
-  const placed = placeUnits(units.filter(unit => unit.role !== 'master' && !unit.removed), layout, groups);
+  const placed = input ? { positions: buildCanvasModel(input, { layout }).positions, origins: {} }
+    : placeUnits(units.filter(unit => unit.role !== 'master' && !unit.removed), layout, groups);
   return {
     api,
+    store,
+    canvasInput: input,
+    canvasActivity: createCanvasActivity(),
     units,
     groups,
     selectedGroupId: null,
@@ -119,7 +131,8 @@ export function adoptInitialLayout(map, saved) {
   if (wrapped.revision == null) return false;
   const layout = structuredClone(wrapped.layout ?? { nodes: {}, groups: {} });
   layout.nodes ??= {}; layout.groups ??= {};
-  const placed = placeUnits(map.units.filter(unit => unit.role !== 'master' && !unit.removed), layout, map.groups);
+  const placed = map.canvasInput ? { positions: buildCanvasModel(map.canvasInput, { layout }).positions, origins: {} }
+    : placeUnits(map.units.filter(unit => unit.role !== 'master' && !unit.removed), layout, map.groups);
   map.saved = layout;
   map.positions = placed.positions;
   map.origins = placed.origins;
@@ -131,6 +144,7 @@ export function adoptInitialLayout(map, saved) {
 export function renderMap(document, host, map, labels = {}) {
   map.document = document;
   map.host = host;
+  if (map.store || map.canvasInput) return renderCanvas(document, host, map, labels);
   const rect = hostRect(host);
   const nodes = visibleNodes(map);
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -867,6 +881,7 @@ function zoneLayout(map) {
 }
 
 export function personalZones(map) {
+  if (map.store || map.canvasInput) return canvasForMap(map).frames.map(frame => ({ ...frame, group: frame, anchor: frame.bounds, compact: false }));
   const { frames } = zoneLayout(map), drag = map.drag;
   if (!drag) return frames;
   // While a cluster is dragged it, the clusters inside it and their units follow the pointer.
@@ -891,6 +906,7 @@ export function hitClusterHeader(map, point) {
 }
 
 function homeFrame(map, unitId) {
+  if (map.store || map.canvasInput) return null;
   const id = zoneLayout(map).homes.get(unitId);
   return id ? zoneLayout(map).frames.find(frame => frame.group.id === id) ?? null : null;
 }
@@ -946,6 +962,10 @@ function commitClusterMove(map) {
 }
 
 function nodeExtent(node) {
+  if (node.box) {
+    const labelWidth = node.far ? 180 / node.zoom : 0, width = Math.max(node.box.w, labelWidth);
+    return { x: node.x - width / 2, y: node.box.y, width, height: node.box.h + (node.far ? 24 / node.zoom : 0) };
+  }
   const half = Math.max(node.radius, (CELL_W - 12) / 2);
   return { x: node.x - half, y: node.y - node.radius, width: half * 2, height: node.radius * 2 + 36 };
 }
@@ -958,6 +978,7 @@ export function graphBounds(map) {
 // The core stores a new unit at {0, 0}. Once clusters exist, that origin is not a place on the Map:
 // agents move inside their frame and the Overseer moves outside every frame.
 export function settlePositions(map) {
+  if (map?.store || map?.canvasInput) { canvasForMap(map); return; }
   if (!map?.groups?.some(group => !group.deleted)) return;
   // Only the places the person chose are kept; every other unit takes its cell again, so cells never go stale.
   const placed = placeUnits((map.units ?? []).filter(unit => unit.role !== 'master' && !unit.removed),
@@ -1022,6 +1043,9 @@ export function selectPersonalGroup(map, id) {
 }
 
 function visibleNodes(map) {
+  if (map.store || map.canvasInput) return canvasForMap(map).cards.map(card => ({ ...card,
+    x: card.box.x + card.box.w / 2, y: card.box.y + card.box.h / 2, radius: Math.min(card.box.w, card.box.h) / 2,
+    label: card.title, zoom: map.view.zoom, far: (map.canvasFar?.value ?? 0) > 0.5 }));
   const indexed = new Map(map.units.map((unit) => [unit.id, unit]));
   const leads = new Set();
   for (const unit of map.units) {
@@ -1198,11 +1222,15 @@ function refresh(map) {
     const id = active?.getAttribute?.("data-unit-id");
     const handle = active?.getAttribute?.("data-handle") ?? null;
     const groupId = active?.getAttribute?.("data-group-id");
+    const cardRef = active?.getAttribute?.('data-card-ref');
+    const canvasGroupId = active?.getAttribute?.('data-canvas-group-id');
     const helping = Boolean(active) && active === map.helpButton;
     renderMap(map.document, map.host, map, map.labels ?? {});
     // A node and its Connect handle share the unit id, so focus returns to the same kind of control.
     if (id) [...map.host.querySelectorAll(`[data-unit-id="${id}"]`)].find((node) => (node.getAttribute?.("data-handle") ?? null) === handle)?.focus?.();
     if (groupId) map.host.querySelector(`[data-group-id="${groupId}"]`)?.focus?.();
+    if (cardRef) [...map.host.querySelectorAll('[data-card-ref]')].find(node => node.getAttribute('data-card-ref') === cardRef)?.focus?.();
+    if (canvasGroupId) [...map.host.querySelectorAll('[data-canvas-group-id]')].find(node => node.getAttribute('data-canvas-group-id') === canvasGroupId)?.focus?.();
     if (helping) map.helpButton?.focus?.();
   }
 }
@@ -1261,6 +1289,191 @@ function hostRect(host) {
 
 function byId(a, b) {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+export function setCanvasSnapshot(map, snapshot) {
+  map.canvasInput = snapshot;
+  map.units = snapshot.units ?? [];
+  if (snapshot.layout) {
+    map.saved = structuredClone(snapshot.layout);
+    map.saved.nodes ??= {}; map.saved.groups ??= {};
+    map.authoritative = { layout: structuredClone(map.saved), revision: snapshot.layoutRevision ?? null };
+    map.revision = snapshot.layoutRevision ?? null;
+    for (const card of buildCanvasModel(snapshot).cards) {
+      const point = card.kind === 'agent' ? map.saved.nodes[card.id] : map.saved.cards?.[card.ref];
+      if (point && !map.pending.has(card.id) && !map.gesture?.ids?.includes(card.id)) map.positions[card.id] = { ...point };
+    }
+  }
+  return canvasForMap(map);
+}
+
+function canvasForMap(map) {
+  const snapshot = map.store ? canvasSnapshot(map.store) : map.canvasInput;
+  if (map.store && snapshot.layoutRevision !== map.canvasStoreRevision) {
+    map.canvasStoreRevision = snapshot.layoutRevision;
+    setCanvasSnapshot(map, snapshot);
+  }
+  const model = buildCanvasModel(snapshot, { layout: map.saved, positions: map.positions, far: map.canvasFar?.value ?? 0 });
+  map.positions = model.positions;
+  map.canvasModel = model;
+  return model;
+}
+
+export function applyCanvasEvent(map, event) {
+  if (!map.store && !map.canvasInput) return false;
+  const changed = recordCanvasActivity(map.canvasActivity, event, canvasForMap(map), clock(map));
+  if (changed || event.name === 'notification.changed') refresh(map);
+  return changed;
+}
+
+function canvasMotion(map) {
+  const view = map.document?.defaultView;
+  return !map.reducedMotion && !view?.matchMedia?.('(prefers-reduced-motion: reduce)').matches && Boolean(view?.requestAnimationFrame);
+}
+
+function updateCanvasDetail(map) {
+  const now = clock(map), detail = map.canvasFar ??= { goal: false, value: 0, from: 0, startedAt: now };
+  const goal = canvasDetail(map.view.zoom, detail.goal);
+  if (goal !== detail.goal) Object.assign(detail, { goal, from: detail.value, startedAt: now });
+  const elapsed = canvasMotion(map) ? Math.min(1, (now - detail.startedAt) / 220) : 1;
+  detail.value = detail.from + (Number(detail.goal) - detail.from) * (1 - (1 - elapsed) ** 3);
+  return elapsed < 1 && detail.value !== Number(detail.goal);
+}
+
+function animateCanvas(map, moving) {
+  const view = map.document?.defaultView;
+  if (map.canvasFrame || map.disposed || !view?.requestAnimationFrame || !moving) return;
+  map.canvasFrame = view.requestAnimationFrame(() => { map.canvasFrame = null; if (!map.disposed) refresh(map); });
+}
+
+// The canvas is drawn with the rules of styles.css (.map[data-canvas="free"]): the content policy allows no inline style element.
+
+function canvasForElement(document, tag, attributes = {}, content = null) {
+  const node = tag === 'path' || tag === 'g' || tag === 'circle' || tag === 'rect' || tag === 'svg'
+    ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value));
+  if (content !== null) node.textContent = String(content);
+  return node;
+}
+
+// Until the canvas has its own menu, a right click keeps the Map's existing menus: an agent card opens the agent's menu,
+// anywhere else opens New agent, New cluster and Fit, so creation stays reachable without the Hierarchy panel.
+function canvasContextMenu(map, host, event) {
+  if (!map.onContextMenu) return;
+  event.preventDefault?.();
+  const unitId = event.target?.closest?.('[data-unit-id]')?.getAttribute?.('data-unit-id');
+  const box = !event.clientX && !event.clientY ? event.target?.getBoundingClientRect?.() : null;
+  const world = toWorld({ x: event.clientX, y: event.clientY }, hostRect(host), map.view);
+  map.onContextMenu({ ...(unitId ? { kind: 'unit', id: unitId } : { kind: 'map', world }),
+    x: box ? box.left + box.width / 2 : event.clientX, y: box ? box.top + box.height / 2 : event.clientY });
+}
+
+function renderCanvas(document, host, map, labels) {
+  const morphing = updateCanvasDetail(map), model = canvasForMap(map), zoom = map.view.zoom;
+  const language = map.store?.settings?.settings?.language ?? map.store?.view?.settings?.language ?? document.documentElement?.lang ?? 'en';
+  const t = (key, variables) => text(language, key, variables);
+  host.setAttribute('data-canvas', 'free');
+  host.style.backgroundSize = `${28 * zoom}px ${28 * zoom}px`;
+  host.style.backgroundPosition = `${map.view.x}px ${map.view.y}px`;
+  const svg = canvasForElement(document, 'svg', { class: 'map-edges', 'aria-hidden': true });
+  const wires = canvasForElement(document, 'g', { transform: `translate(${map.view.x} ${map.view.y}) scale(${zoom})` });
+  const layer = canvasForElement(document, 'div', { class: 'canvas-world', 'data-detail': map.canvasFar.goal ? 'far' : 'near' });
+  layer.style.transform = `translate(${map.view.x}px,${map.view.y}px) scale(${zoom})`;
+  layer.style.setProperty?.('--canvas-inverse-zoom', String(1 / zoom));
+  for (const frame of model.frames) {
+    const b = frame.bounds;
+    wires.append(canvasForElement(document, 'rect', { class: 'canvas-frame', x: b.x, y: b.y, width: b.w, height: b.h, 'data-canvas-group': frame.id }));
+    const title = canvasForElement(document, 'button', { type: 'button', class: 'canvas-frame-title', 'data-canvas-group-id': frame.id }, frame.title);
+    Object.assign(title.style, { left: `${b.x + 12}px`, top: `${b.y + 8}px`, maxWidth: `${b.w - 24}px` });
+    title.addEventListener('click', () => map.onCanvasGroupSelect?.(frame.id));
+    layer.append(title);
+  }
+  const pulses = liveCanvasActivity(map.canvasActivity, clock(map));
+  for (const edge of model.connections) {
+    const live = pulses.filter(pulse => pulse.edgeId === edge.id);
+    const attributes = { 'data-kind': edge.kind, 'data-live': live.length > 0, 'data-connection-id': edge.id };
+    wires.append(canvasForElement(document, 'path', { ...attributes, class: 'canvas-wire', d: edge.route.d }),
+      canvasForElement(document, 'path', { ...attributes, class: 'canvas-arrow', d: edge.route.arrow }),
+      canvasForElement(document, 'path', { ...attributes, class: 'canvas-arrow', d: edge.route.dot }));
+    for (const pulse of live) {
+      const fraction = canvasMotion(map) ? (clock(map) - pulse.startedAt) / 900 : 0.5;
+      const [x, y] = canvasRoutePoint(edge.route, pulse.reverse ? 1 - fraction : fraction);
+      wires.append(canvasForElement(document, 'circle', { class: 'canvas-pulse', cx: x, cy: y, r: 7, 'data-message-id': pulse.messageId,
+        'data-motion': canvasMotion(map) ? 'travelling' : 'static', 'data-delivery': map.canvasActivity.notices.get(`${pulse.messageId}\0${edge.id}`) ?? 'stored' }));
+    }
+  }
+  svg.append(wires);
+  for (const card of model.cards) {
+    const far = map.canvasFar.value > 0.5;
+    const button = canvasForElement(document, 'button', { type: 'button', class: 'canvas-card', 'data-card-ref': card.ref, 'data-kind': card.kind,
+      'data-far': far, 'aria-label': card.title || t('canvasNewNote'), 'aria-pressed': map.selection.has(card.id) });
+    if (card.kind === 'agent') button.setAttribute('data-unit-id', card.id);
+    const b = card.box;
+    Object.assign(button.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` });
+    const glyph = card.kind === 'agent' ? roleIcon(card.role) : card.kind === 'repository' ? 'folder' : card.kind === 'board' ? 'blueprint' : 'document';
+    if (far) {
+      button.append(icon(document, glyph), canvasForElement(document, 'span', { class: 'canvas-far-label' }, card.title));
+      if (card.kind === 'agent') button.append(canvasForElement(document, 'i', { class: 'canvas-mark canvas-far-mark', 'data-status': card.status, 'aria-hidden': true }));
+    } else if (card.kind === 'agent') {
+      const avatar = canvasForElement(document, 'span', { class: 'canvas-avatar' }); avatar.append(icon(document, glyph));
+      const title = canvasForElement(document, 'span', { class: 'canvas-title' });
+      const runtime = [roleLabel(language, card.role, card.roleName), card.client ? clientLabel(card.client, language) : '', card.account, card.model].filter(Boolean).join(', ');
+      title.append(canvasForElement(document, 'strong', {}, card.title), canvasForElement(document, 'small', { title: runtime }, runtime));
+      const activity = canvasForElement(document, 'span', { class: 'canvas-activity' });
+      const status = ['working', 'waiting', 'idle', 'out', 'quota'].includes(card.status) ? card.status : 'unknown';
+      const label = card.permission ? t('waitingForPermission') : card.activity || t(`status${status[0].toUpperCase()}${status.slice(1)}`);
+      activity.append(canvasForElement(document, 'i', { class: 'canvas-mark', 'data-status': card.permission ? 'waiting' : card.status, 'aria-hidden': true }),
+        canvasForElement(document, 'span', { title: label }, label));
+      button.append(avatar, title, activity);
+    } else if (card.kind === 'note') button.append(canvasForElement(document, 'span', { class: 'canvas-note-text' }, card.text));
+    else button.append(icon(document, glyph), canvasForElement(document, 'span', { class: 'canvas-resource-name' }, card.title));
+    if (card.kind === 'agent') {
+      const badges = canvasForElement(document, 'span', { class: 'canvas-badges' });
+      for (const [kind, count] of [['pending', card.pending], ['unread', card.unread]]) if (count > 0) badges.append(canvasForElement(document, 'span',
+        { class: 'canvas-badge', 'data-badge': kind, 'aria-label': kind === 'unread' ? labels.unread?.(count) ?? String(count)
+          : t(count === 1 ? 'waitingCountOne' : 'waitingCountOther', { count }) }, count));
+      button.append(badges);
+    }
+    for (const side of ['R', 'L', 'T', 'B']) button.append(canvasForElement(document, 'i', { class: 'canvas-ring', 'data-side': side, 'aria-hidden': true }));
+    button.addEventListener('click', event => {
+      if (map.gesture?.dragging || map.dragEndedAt && Date.now() - map.dragEndedAt < 250) return;
+      selectOne(map, card.id, event?.shiftKey);
+      refresh(map);
+      if (card.kind === 'agent') map.onSelect?.(card.id);
+      else map.onOpenCard?.(card.ref);
+    });
+    layer.append(button);
+  }
+  const controls = canvasForElement(document, 'div', { class: 'map-zoom', role: 'group', 'aria-label': labels.zoom ?? t('finalZoom') });
+  const rect = hostRect(host), center = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
+  for (const [action, label, run] of [
+    ['zoom-out', labels.zoomOut ?? t('finalZoomOut'), () => wheelZoom(map, { ...center, deltaY: 1 }, rect)],
+    ['zoom-reset', `${Math.round(zoom * 100)}%`, () => resetZoom(map, center, rect)],
+    ['zoom-in', labels.zoomIn ?? t('finalZoomIn'), () => wheelZoom(map, { ...center, deltaY: -1 }, rect)],
+    ['fit-map', labels.fit ?? t('finalFit'), () => fitMap(map)],
+  ]) {
+    // Minus, plus and Fit are icons of one square size, named on hover, so the bar keeps one rhythm in every language;
+    // the percentage is the one word in it.
+    const glyph = { 'zoom-out': 'minus', 'zoom-in': 'plus', 'fit-map': 'focus' }[action];
+    const button = canvasForElement(document, 'button', { type: 'button', class: 'map-zoom-button', 'data-action': action, 'aria-label': label,
+      ...(glyph ? { title: label } : {}) }, glyph ? null : label);
+    if (glyph) button.append(icon(document, glyph));
+    button.addEventListener('click', () => { run(); refresh(map); }); controls.append(button);
+  }
+  const empty = canvasForElement(document, 'div', { class: 'canvas-empty' });
+  if (!model.cards.length) {
+    const mark = canvasForElement(document, 'span', { class: 'canvas-empty-mark', 'aria-hidden': true }); mark.append(icon(document, 'map'));
+    empty.append(mark, canvasForElement(document, 'p', {}, t('canvasEmpty')), canvasForElement(document, 'p', {}, t('canvasEmptyHint')));
+  }
+  host.replaceChildren(svg, layer, empty, controls);
+  if (!host.boundCanvas) {
+    host.boundCanvas = true;
+    host.addEventListener('wheel', event => { wheelZoom(map, event, hostRect(host)); refresh(map); });
+    for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'keydown', 'contextmenu'])
+      host.addEventListener(type, event => map.onCanvasInput ? map.onCanvasInput(type, event) : type === 'contextmenu' && canvasContextMenu(map, host, event));
+  }
+  animateCanvas(map, morphing || pulses.length > 0);
+  return model.cards.map(card => card.id);
 }
 
 export function queueLayoutPatch(map, id, position) {

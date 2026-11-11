@@ -1,3 +1,5 @@
+import { text } from "./i18n.mjs";
+
 const LAMP = "M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9V16h7v-2.1A6 6 0 0 0 12 3z";
 
 const ICONS = {
@@ -209,26 +211,27 @@ export function labelDialog(dialog, heading) {
 export function labeledField(document, label, hint, control) {
   fieldHintSerial += 1;
   const id = `field-hint-${fieldHintSerial}`;
-  control.setAttribute("aria-describedby", id);
-  return element(document, "label", { class: "field" },
-    element(document, "span", { class: "field-label", text: label }),
+  const describedBy = control.getAttribute("aria-describedby");
+  control.setAttribute("aria-describedby", [describedBy, hint ? id : null].filter(Boolean).join(" "));
+  return element(document, "label", { class: "field o-field" },
+    element(document, "span", { class: "field-label o-fl", text: label }),
     control,
-    element(document, "p", { class: "field-hint", id, text: hint }),
+    hint ? element(document, "p", { class: "field-hint o-fh", id, text: hint }) : null,
   );
 }
 
 export function showDialog(document, { title, body, confirm, cancel, retry, onConfirm, error: initialError }) {
   const invoker = document.activeElement;
   const dialog = document.createElement("dialog");
-  dialog.className = "dialog";
-  const heading = element(document, "h2", { text: title });
+  dialog.className = "dialog o-dialog";
+  const heading = element(document, "h2", { class: "o-dt", text: title });
   labelDialog(dialog, heading);
-  const copy = element(document, "p", { text: body ?? "" });
-  const actions = element(document, "div", { class: "dialog-actions" });
-  const cancelButton = element(document, "button", { type: "button", class: "btn ghost", text: cancel });
+  const copy = element(document, "p", { class: "o-pick-b", text: body ?? "" });
+  const actions = element(document, "div", { class: "dialog-actions o-acts" });
+  const cancelButton = element(document, "button", { type: "button", class: "btn ghost o-btn quiet", text: cancel });
   actions.append(cancelButton);
   if (confirm) {
-    const confirmButton = element(document, "button", { type: "button", class: "btn primary", text: confirm });
+    const confirmButton = element(document, "button", { type: "button", class: "btn primary o-btn", text: confirm });
     const showConfirm = (label) => {
       confirmButton.replaceChildren();
       confirmButton.append(document.createTextNode(label));
@@ -244,8 +247,9 @@ export function showDialog(document, { title, body, confirm, cancel, retry, onCo
         dialog.close();
       } catch (error) {
         setBusy(confirmButton, false);
-        showConfirm(retry || "Retry");
-        const note = element(document, "p", { class: "action-note", "data-dialog-error": "true", role: "alert", text: error?.message || "The action failed." });
+        const language = document.documentElement?.lang === "es" ? "es" : "en";
+        showConfirm(retry || text(language, "retry"));
+        const note = element(document, "p", { class: "action-note", "data-dialog-error": "true", role: "alert", text: error?.message || text(language, "actionFailed") });
         if (error?.code) note.setAttribute("data-code", error.code);
         insertDialogError(dialog, actions, note);
       }

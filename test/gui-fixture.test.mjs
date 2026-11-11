@@ -235,7 +235,7 @@ test("reads use the contract envelope, real revisions, and malformed-record issu
   assert.equal(icon.status, 200);
   assert.match(icon.headers.get("content-type") ?? "", /^image\/svg\+xml/);
   const iconText = await icon.text();
-  assert.equal(iconText.includes("#ff2d55"), true);
+  assert.equal(iconText.includes("#7b956e"), true);
   assert.equal(iconText.includes("data:"), false);
   const page = await fetch(`${fixture.origin}/`);
   const pageText = await page.text();

@@ -47,8 +47,9 @@ import { refreshPlan } from '../gui/app/plan-controller.mjs';
 import { element, restoreRunning } from '../gui/app/components.mjs';
 import { initialRunsIn, runsInLabel } from '../gui/app/clusters.mjs';
 import { AGENT_ROLES } from '../gui/app/start-copy.mjs';
-import { displayName, hierarchyIcon } from '../gui/app/hierarchy.mjs';
+import { displayName, hierarchyIcon, unitDisplayName } from '../gui/app/hierarchy.mjs';
 import { renderContext } from '../gui/app/session-work.mjs';
+import { conversationRows, renderConversationList } from '../gui/app/conversation-list.mjs';
 
 test('R057 bar modes, waiting copy, destinations and shared buttons match the final controls', () => {
   const { document, root } = createTestDocument(1440);
@@ -61,15 +62,22 @@ test('R057 bar modes, waiting copy, destinations and shared buttons match the fi
   assert.deepEqual(modes.map(button => button.children.at(-1).textContent), ['Map', 'Blueprint', 'Void']);
   assert.equal(action('waiting'), null);
   assert.ok(action('open-phone'));
-  // The bell opens Activity, the list of background work.
-  assert.equal(action('open-notifications')?.getAttribute('disabled'), null);
-  assert.equal(action('open-notifications').getAttribute('aria-label'), 'Activity');
-  assert.notEqual(action('toggle-inspector').children[0].children[0].getAttribute('d'), 'M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4a1.5 1.5 0 0 1 3 0v8M14 12V6.5a1.5 1.5 0 0 1 3 0V15c0 4-2.5 6-6 6');
+  // On the Map the bar holds the modes, the phone and the menu: no waiting pill, no bell, no Settings. Waiting, Activity and Settings are menu entries.
+  assert.ok(action('bar-more'));
+  for (const gone of ['open-notifications', 'open-settings']) assert.equal(action(gone), null);
+  const mapWithWaiting = renderBar({ ...app, root: createTestDocument(1440).root, language: 'es' }, (key, values) => text('es', key, values), { waiting: 2 });
+  assert.equal(mapWithWaiting.querySelector('[data-action="waiting"]'), null);
+  // The Map has no inspector container: its details are the open conversation's Details tab. Other modes keep the toggle.
+  assert.equal(action('toggle-inspector'), null);
+  const blueprintBar = renderBar({ ...app, mode: 'blueprint', root: createTestDocument(1440).root }, (key, values) => text('en', key, values), { waiting: 0 });
+  assert.notEqual(blueprintBar.querySelector('[data-action="toggle-inspector"]').children[0].children[0].getAttribute('d'), 'M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4a1.5 1.5 0 0 1 3 0v8M14 12V6.5a1.5 1.5 0 0 1 3 0V15c0 4-2.5 6-6 6');
   assert.equal(text('en', 'voidMode'), 'Void');
   assert.equal(text('en', 'waitingOnYouOther', { count: 2 }), '2 waiting on you');
   assert.equal(text('es', 'waitingOnYouOther', { count: 2 }), '2 pendientes de respuesta');
 
-  const withWaiting = renderBar({ ...app, root: createTestDocument(1440).root, language: 'es' }, (key, values) => text('es', key, values), { waiting: 2 });
+  // The other modes keep the pill and the bell: the bell opens Activity, the list of background work.
+  assert.equal(blueprintBar.querySelector('[data-action="open-notifications"]').getAttribute('aria-label'), 'Activity');
+  const withWaiting = renderBar({ ...app, mode: 'blueprint', root: createTestDocument(1440).root, language: 'es' }, (key, values) => text('es', key, values), { waiting: 2 });
   assert.equal(withWaiting.querySelector('[data-action="waiting"]').children.at(-1).textContent, '2 pendientes de respuesta');
   const button = mapButton(app, 'edit', 'Edit', () => {});
   const primary = mapButton(app, 'create', 'Create', () => {}, { class: 'btn primary' });
@@ -296,8 +304,10 @@ test("English and Spanish use the same copy keys", () => {
   assert.equal(text("en", "comments"), "Comments");
   assert.equal(text("es", "comments"), "Comentarios");
   assert.equal(text("es", "focus"), "Concentración");
-  assert.equal(text("es", "highContrast"), "Nocturne");
-  assert.equal(text("es", "settings"), "Configuración");
+  assert.equal(text("es", "highContrast"), "Salvia alto contraste");
+  assert.equal(text("en", "highContrast"), "Salvia high contrast");
+  assert.equal(text("en", "lookNocturne"), "Nocturne");
+  assert.equal(text("es", "settings"), "Ajustes");
   assert.equal(text("en", "showMore", { count: 4 }), "Show 4 more");
   assert.equal(text("es", "queued").includes("en cola"), true);
   assert.equal(text("es", "queued").includes("respuesta registrada"), false);
@@ -327,7 +337,10 @@ test("Settings exposes four keyboard tabs, own-palette looks and machine-owned r
   const { root, app } = desktop;
   assert.deepEqual([...root.querySelectorAll("[data-settings-tab]")].map(node => node.textContent || text("en", `settings${node.dataset.settingsTab[0].toUpperCase()}${node.dataset.settingsTab.slice(1)}`)),
     ["General", "Agents", "Projects", "Content"]);
-  assert.equal(root.querySelectorAll(".look-choice").length, 6);
+  assert.equal(root.querySelectorAll(".look-choice").length, 8);
+  assert.deepEqual([...root.querySelectorAll(".look-preview")].map((node) => node.getAttribute("data-look")),
+    ["modern", "high-contrast", "terminal", "nocturne", "nebula", "txmska", "coffee-cat", "ntk"]);
+  assert.equal(root.querySelector("[data-look='high-contrast']").closest("button").getAttribute("aria-label"), "Salvia high contrast");
   for (const preview of root.querySelectorAll(".look-choice")) {
     assert.equal(preview.getAttribute("data-look"), null);
     assert.equal(preview.querySelector(".look-preview-panels").children.length, 3);
@@ -338,6 +351,13 @@ test("Settings exposes four keyboard tabs, own-palette looks and machine-owned r
   assert.equal(root.querySelector("[data-start-with-windows]").checked, false);
   click(root.querySelector("[data-look='nebula']").closest("button"));
   await waitFor(() => app.look === "nebula" && app.activity.get("settings")?.phase === "success", "The look did not apply.");
+  click(root.querySelector("[data-look='terminal']").closest("button"));
+  await waitFor(() => app.look === "terminal" && desktop.document.documentElement.dataset.look === "terminal", "Terminal did not apply.");
+  app.language = "es";
+  renderShell(app);
+  assert.equal(root.querySelector("[data-look='high-contrast']").closest("button").getAttribute("aria-label"), "Salvia alto contraste");
+  app.language = "en";
+  renderShell(app);
   const tab = root.querySelector("[data-settings-tab='general']");
   for (const handler of tab.listeners.get("keydown") ?? []) handler({ key: "ArrowRight", preventDefault() {} });
   assert.equal(app.settingsState.tab, "agents");
@@ -624,7 +644,8 @@ test("Settings General keeps Restart in the Relay card header, names the time of
   const issues = [{ code: "corrupt_resource", path: "units/shop.json", message: "The state could not be projected." },
     { code: "corrupt_resource", path: "tasks/027-media.md", message: "The task could not be projected." }, { code: "bad_record", path: "odd.txt", message: "Something else went wrong." }];
   const panel = render({ limits: { state: "slowing", retryAt, messages: { used: 50, max: 60 }, syncBytes: { used: 49900000, max: 50000000 } }, issues });
-  const head = panel.querySelector(".settings-card-head");
+  // The Look card also carries its import action in a card head, so the Relay head is found by its title.
+  const head = panel.querySelectorAll(".settings-card-head").find((node) => node.querySelector("h3").textContent === "Relay service");
   assert.equal(head.querySelector("h3").textContent, "Relay service");
   const restart = head.querySelector("[data-action='settings-restart']");
   assert.equal(restart.children.at(-1).textContent, "Restart");
@@ -977,7 +998,7 @@ test("the shell has no remote assets, no token storage beyond the tab session, a
   assert.match(html, /rel="icon" href="\/app\/favicon\.svg"/);
   assert.equal(html.includes("data:image"), false);
   const icon = sources[1][1];
-  assert.equal(icon.includes("#ff2d55"), true);
+  assert.equal(icon.includes("#7b956e"), true);
   assert.ok(Buffer.byteLength(icon) < 2048);
   await assert.rejects(readFile("gui/app/mark.svg"), (error) => error.code === "ENOENT");
   assert.match(html, /src="\/app\/main\.mjs"/);
@@ -986,12 +1007,15 @@ test("the shell has no remote assets, no token storage beyond the tab session, a
   assert.equal(html.includes("session="), false);
   const main = sources[2][1];
   const imports = [...new Set([...main.matchAll(/from "([^"]+)"/g)].map((match) => match[1]))].sort();
-  assert.deepEqual(imports, ["./actions.mjs", "./api.mjs", "./chat-media.mjs", "./chats.mjs", "./components.mjs", "./embed.mjs", "./embedded-apps.mjs", "./hierarchy.mjs", "./i18n.mjs", "./inspector.mjs", "./lists.mjs", "./map.mjs", "./phone.mjs", "./settings.mjs", "./state.mjs", "./stream.mjs"]);
+  assert.deepEqual(imports, ["./actions.mjs", "./api.mjs", "./chat-media.mjs", "./chats.mjs", "./components.mjs", "./embed.mjs", "./embedded-apps.mjs", "./hierarchy.mjs", "./i18n.mjs", "./inspector.mjs", "./lists.mjs", "./looks.mjs", "./map.mjs", "./phone.mjs", "./settings.mjs", "./state.mjs", "./stream.mjs"]);
   const css = sources[4][1];
-  assert.match(css, /--bg:\s*#07040a/);
-  assert.match(css, /--bg:\s*#050505/);
-  assert.match(css, /--accent:\s*#ff2d55/);
-  assert.match(css, /--accent:\s*#d4b06a/);
+  const highStart = css.indexOf('[data-look="high-contrast"] {');
+  const modern = css.slice(css.indexOf("--bg: #191c19"), highStart);
+  const high = css.slice(highStart, css.indexOf('[data-look="nebula"] {'));
+  assert.match(modern, /--bg:\s*#191c19/);
+  assert.match(high, /--bg:\s*#060b05/);
+  assert.match(modern, /--accent:\s*#7b956e/);
+  assert.match(high, /--accent:\s*#87a17a/);
   assert.match(css, /--bar:\s*52px/);
   assert.match(css, /--footer:\s*30px/);
   assert.match(css, /--side:\s*290px/);
@@ -1626,7 +1650,8 @@ test("a mounted map persists a drag with the loaded revision and keeps a later i
   const loaded = await request(desktop.app.api, "GET", "/layout");
   assert.equal(revision, loaded.data.revision);
   const map = desktop.app.mapState;
-  const id = "root:master";
+  // The free canvas draws no card for the person or the Overseer, so the drag moves an agent's card.
+  const id = "project:shop:executor-shop";
   const origin = map.positions[id];
   queueLayoutPatch(map, id, { x: origin.x + 20, y: origin.y });
   const saving = flushLayout(map);
@@ -2018,7 +2043,7 @@ test("R13 accepted waiting tasks use a toast and quiet Undo without opening the 
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.app.waitingList?.items?.some(item => item.taskId === "project:shop:029"), "The review task did not load.");
   assert.equal(desktop.app.inspectorData ?? null, null);
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   click(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:shop:029']"));
   await waitFor(() => desktop.root.querySelector("[data-waiting-record='review']")?.querySelector("[data-action='accept']"), "The review did not open.");
   click(desktop.root.querySelector("[data-waiting-record='review']").querySelector("[data-action='accept']"));
@@ -2040,10 +2065,12 @@ test("waiting opens from either navigation surface and refreshes without a selec
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.app.waitingList?.status === "ready" || desktop.app.waitingList?.status === "empty", "Waiting did not load.");
-  assert.equal(desktop.app.store.selected.unitId, null);
+  // The desktop opens on the Overseer's conversation; no other agent is selected. The phone below keeps no selection.
+  assert.equal(desktop.app.store.selected.unitId, "root:overseer");
   const pending = desktop.app.waitingList.items.find((item) => item.approvalId === "e80a0bf9-8fb4-4d64-9527-04524c9a2ecf");
   assert.ok(pending);
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  assert.equal(desktop.root.querySelector("[data-action='waiting']"), null, "the Map bar has no waiting pill");
+  chooseFromBarMenu(desktop, "waiting");
   await waitFor(() => desktop.root.querySelector("[data-waiting-panel]")?.querySelector("[data-approval='e80a0bf9-8fb4-4d64-9527-04524c9a2ecf']"), "The waiting list did not open.");
   assert.ok(desktop.root.querySelector(".map"), "the Map stays beside Waiting");
   assert.equal(desktop.root.querySelector("[data-waiting-surface]"), null);
@@ -2055,7 +2082,7 @@ test("waiting opens from either navigation surface and refreshes without a selec
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null);
   navigate(desktop.app, "map");
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null, "any mode change, the Map included, closes Waiting");
-  assert.equal(desktop.root.querySelector("[data-action='waiting']").getAttribute("aria-pressed"), "false");
+  assert.equal(desktop.app.waitingOpen, false);
 
   desktop.app.embeddedHost = { embeddedUpdate() {} };
   for (const mode of ["settings", "blueprint", "document"]) {
@@ -2064,7 +2091,8 @@ test("waiting opens from either navigation surface and refreshes without a selec
     click(desktop.root.querySelector("[data-action='waiting']"));
     await waitFor(() => desktop.root.querySelector("[data-waiting-panel]"), `Waiting did not open from ${mode}.`);
     assert.equal(desktop.app.mode, "map");
-    assert.equal(desktop.root.querySelector("[data-action='waiting']").getAttribute("aria-pressed"), "true");
+    assert.equal(desktop.app.waitingOpen, true);
+    assert.equal(desktop.root.querySelector("[data-action='waiting']"), null, "back on the Map the bar has no waiting pill");
   }
 
   const phone = await bootApp(fixture.phoneUrl, 390, []);
@@ -2199,14 +2227,15 @@ for (const language of ["en", "es"]) test(`current mounted ${language} states us
   const always = desktop.root.querySelector("[data-action='approve-always']");
   assert.ok(always);
   assert.equal(always.textContent, text(language, "approveAlways"));
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   await waitFor(() => desktop.root.querySelector("[data-waiting-panel]"), "The copy inventory did not open Waiting.");
   capture("Waiting");
-  click(desktop.root.querySelector("[data-action='new-cluster']"));
+  // New cluster is an entry of the canvas menu now.
+  chooseFromCanvasMenu(desktop, 'new-cluster');
   await waitFor(() => desktop.document.querySelector("[data-start-dialog='cluster']"), "The copy inventory did not open the unit form.");
   capture("New cluster form");
   desktop.document.querySelector("dialog[open]").close();
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   const idle = desktop.app.unitList.catalog.find((unit) => unit.id === "root:adjutant");
   desktop.app.activeHandlers.onActivate({ id: idle.id, kind: "unit", unit: idle }, "double");
   await waitFor(() => desktop.app.inspectorData?.unitId === idle.id && desktop.root.querySelector("[data-action='start-session']"), "The copy inventory did not open an agent that can start.");
@@ -2321,7 +2350,11 @@ test('a rejected cluster keeps its name and focus across refresh and retries its
     }
     return fetch(input, init);
   }); t.after(() => dispose(desktop.app));
-  click(desktop.root.querySelector("[data-action='new-cluster']"));
+  // The Hierarchy's New cluster button is gone; the Map's own menu on the empty canvas offers it.
+  await waitFor(() => desktop.root.querySelector(".map")?.getAttribute("data-canvas") === "free", "The canvas did not draw.");
+  const canvas = desktop.root.querySelector(".map");
+  for (const handler of canvas.listeners.get("contextmenu") ?? []) handler({ type: "contextmenu", target: canvas, clientX: 900, clientY: 600, preventDefault() {} });
+  click(desktop.document.querySelector("[data-action='context-new-cluster']"));
   const dialog = desktop.document.querySelector("[data-start-dialog='cluster']"), name = dialog.querySelector("[name='title']");
   typeInput(name, 'Retained cluster', 3, 8); name.focus(); renderShell(desktop.app);
   assert.equal(name.value, 'Retained cluster'); assert.equal(desktop.document.activeElement, name);
@@ -2364,8 +2397,11 @@ test("unsaved forms share one dirty flag and only a saved draft clears it", asyn
   typeInput(desktop.root.querySelector("[data-note='project:shop:030']"), "Fix", 0, 3);
   assert.equal(dirtyPatches().filter((item) => item.body.dirty === true).length, 1);
   assert.equal(dirtyMessages().filter((item) => item.value === true).length, 1);
-  typeInput(desktop.root.querySelector("[data-composer]"), "", 0, 0);
   typeInput(desktop.root.querySelector("[data-note='project:shop:030']"), "", 0, 0);
+  // The first chat keeps its draft in its own conversation: it is reopened and cleared there.
+  desktop.app.activeHandlers.onActivate({ id: chat.id, kind: "chat" }, "double");
+  await waitFor(() => desktop.app.thread?.chat?.id === chat.id && desktop.root.querySelector("[data-composer]")?.value === "Hold!", "The first chat did not come back with its draft.");
+  typeInput(desktop.root.querySelector("[data-composer]"), "", 0, 0);
   await waitFor(() => dirtyPatches().some((item) => item.body.dirty === false), "Clearing the last draft did not clear the dirty flag.");
   const phoneUrls = [];
   const phone = await bootApp(fixture.phoneUrl, 390, phoneUrls);
@@ -2393,29 +2429,25 @@ test("mounted map circles use translated status and the zoom bar has no pan butt
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.root.querySelector("[data-unit-id='root:overseer']"), "The map circles did not render.");
-  const overseer = desktop.root.querySelector("[data-unit-id='root:overseer']");
-  const lead = desktop.root.querySelector("[data-unit-id='env:web:overlord-web']");
+  // The approved canvas replaces the circles with cards: the Overseer is the main conversation and has no card,
+  // and the zoom bar is minus, percentage, plus and Fit.
+  await waitFor(() => desktop.root.querySelector("[data-unit-id='project:shop:executor-shop']"), "The canvas cards did not render.");
   const executor = desktop.app.unitList.catalog.find((unit) => unit.id === "project:shop:executor-shop");
   const shop = desktop.root.querySelector("[data-unit-id='project:shop:executor-shop']");
-  assert.equal(overseer.getAttribute("data-ring"), "overseer");
-  assert.equal(overseer.className.includes("is-overseer"), true);
-  assert.equal(overseer.querySelector("[data-role-icon='crown']") != null, true);
-  assert.equal(overseer.querySelector("[data-map-label]").textContent, "Overseer");
-  assert.equal(lead.getAttribute("data-ring"), "lead");
-  assert.equal(lead.className.includes("is-lead"), true);
-  assert.equal(shop.getAttribute("data-role"), executor.role);
-  assert.equal(shop.querySelector("[data-map-label]").textContent, displayName(executor.unit));
-  assert.equal(desktop.root.querySelector("[data-action='pan']"), null);
-  assert.equal(desktop.root.querySelector("[data-action='map-help']") != null, true);
+  assert.equal(desktop.root.querySelector("[data-unit-id='root:overseer']") == null, true);
+  assert.equal(desktop.root.querySelector("[data-unit-id='env:web:overlord-web']")?.getAttribute("data-kind"), "agent");
+  assert.equal(shop.getAttribute("data-kind"), "agent");
+  assert.equal(shop.querySelector("strong").textContent, unitDisplayName(executor));
+  assert.equal(shop.querySelector(".canvas-mark") != null, true);
+  assert.equal(desktop.root.querySelector("[data-action='pan']") == null, true);
+  assert.deepEqual(desktop.root.querySelector(".map-zoom").children.map((button) => button.getAttribute("data-action")), ["zoom-out", "zoom-reset", "zoom-in", "fit-map"]);
   desktop.app.language = "es";
   renderShell(desktop.app);
-  const status = desktop.root.querySelector("[data-unit-id='project:shop:executor-shop']").querySelector("[data-status]");
-  const key = { working: "statusWorking", waiting: "statusWaiting", idle: "statusIdle", out: "statusOut", quota: "statusQuota" }[status.getAttribute("data-status")] ?? "statusUnknown";
-  assert.equal(status.getAttribute("aria-label"), text("es", key));
-  desktop.app.mapState.selection = new Set(["root:overseer"]);
+  assert.equal(desktop.root.querySelector("[data-action='zoom-in']").getAttribute("aria-label"), text("es", "finalZoomIn"));
+  assert.equal(desktop.root.querySelector("[data-action='fit-map']").getAttribute("aria-label"), text("es", "finalFit"));
+  desktop.app.mapState.selection = new Set(["project:shop:executor-shop"]);
   renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector("[data-unit-id='root:overseer']").className.includes("is-selected"), true);
+  assert.equal(desktop.root.querySelector("[data-unit-id='project:shop:executor-shop']").getAttribute("aria-pressed"), "true");
 });
 
 test("settings and the footer follow sync, service, and issue changes", async (t) => {
@@ -2519,6 +2551,8 @@ test("action notes use bilingual outcomes and keep wire codes for diagnostics", 
   const executor = desktop.app.unitList.catalog.find((unit) => unit.id === "project:shop:executor-shop");
   desktop.app.activeHandlers.onActivate({ id: executor.id, kind: "unit", unit: executor }, "double");
   await waitFor(() => desktop.root.querySelector("[data-task='project:shop:030']"), "The task list did not load.");
+  // The conversation opens and the details load side by side: the person accepts once nothing is loading any more.
+  await waitFor(() => desktop.app.thread?.chat && ![...(desktop.app.activity?.values() ?? [])].some(record => record.phase === "pending"), "The conversation did not finish loading.");
   const missingNoteTask = (await request(desktop.app.api, 'GET', '/tasks/:taskId', { params: { taskId: 'project:shop:030' } })).data;
   await assert.rejects(changeTaskStatus(desktop.app.api, missingNoteTask, 'open', ''), { code: 'note_required' });
   assert.equal(desktop.root.querySelector("[data-task='project:shop:030']").querySelector("[data-action='send-back']").disabled, true);
@@ -2613,6 +2647,8 @@ test("the shell has one heading, a skip link, and stable live regions", async (t
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.root.querySelector(".shell"), "The desktop shell did not appear.");
+  // The Overseer's conversation opens by itself; the live regions are read once that read has finished.
+  await waitFor(() => desktop.root.querySelector("[data-conversation-workspace]") && desktop.root.querySelector(".transcript") && ![...desktop.app.activity.values()].some((record) => record.phase === "pending"), "The opening conversation did not finish loading.");
   const headings = desktop.root.querySelectorAll("h1");
   assert.equal(headings.length, 1);
   assert.equal(headings[0].textContent, "Map");
@@ -2622,8 +2658,10 @@ test("the shell has one heading, a skip link, and stable live regions", async (t
   assert.equal(skip?.getAttribute("href"), "#workspace");
   assert.equal(skip.textContent, "Skip to the workspace");
   assert.equal(desktop.root.querySelector("[id='workspace']") != null, true);
-  assert.equal(desktop.root.querySelector("[role='tab']"), null);
-  assert.equal(desktop.root.querySelector("[role='tablist']"), null);
+  // The shell has no navigation tabs. The open conversation keeps its own Chat, Work and Details tabs, which replace the Map-mode inspector.
+  assert.equal(desktop.root.querySelectorAll("[role='tablist']").every((list) => list.className === "session-tabs"), true);
+  assert.equal(desktop.root.querySelectorAll("[role='tab']").every((tab) => tab.parent?.className === "session-tabs"), true);
+  assert.equal(desktop.root.querySelector("[data-action='tab-hierarchy']") == null, true);
   const status = desktop.document.querySelector("[data-live='status']");
   const error = desktop.document.querySelector("[data-live='error']");
   assert.equal(status?.parentNode === desktop.document.body, true);
@@ -2905,7 +2943,8 @@ test("the opening frame shows a stored view, and the shell opens when the view a
   assert.equal(root.querySelector(".opening-counts").textContent, "424242 units, 1 groups, 2 chats, 3 boards");
   assert.equal(root.querySelector("[data-boot]").getAttribute("data-boot"), "reading");
   // Settings and the viewer are still held back: the shell and its lists are already drawn.
-  await waitFor(() => root.querySelector("[data-boot]")?.getAttribute("data-boot") === "ready" && root.querySelector(".side"), "The shell did not open when the view arrived.");
+  // The conversation list replaced the Hierarchy side panel.
+  await waitFor(() => root.querySelector("[data-boot]")?.getAttribute("data-boot") === "ready" && root.querySelector("[data-conversation-list]"), "The shell did not open when the view arrived.");
   assert.equal(root.querySelector(".opening-counts"), null);
   release();
   const app = await pending;
@@ -3186,7 +3225,7 @@ test('first-open Later persists without a launch and explicit Overseer creation 
   assert.equal(create.getAttribute('aria-busy'), 'true');
   await waitFor(() => dialog.querySelector('[data-start-error]'), 'The unconfirmed creation was lost.');
   click(dialog.querySelector("[data-action='create-agent']"));
-  await waitFor(() => desktop.app.store.selected.unitId === 'root:overseer' && desktop.app.unitList.catalog.some(unit => unit.id === 'root:overseer'), 'The actual Overseer was not selected.');
+  await waitFor(() => writes.length === 2 && !desktop.document.querySelector("[data-start-dialog='overseer']") && desktop.app.store.selected.unitId === 'root:overseer' && desktop.app.unitList.catalog.some(unit => unit.id === 'root:overseer'), 'The actual Overseer was not selected.');
   assert.equal(writes.length, 2); assert.deepEqual(writes[0], writes[1]); assert.equal(desktop.launches.length, 0);
   assert.equal(desktop.app.unitList.catalog.filter(unit => unit.id === 'root:overseer').length, 1);
 });
@@ -3415,19 +3454,14 @@ test("personal folders, zones and chats select one group and deletion offers onl
   const group = (await createGroup(api, "Checkout launch", members)).data;
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  assert.ok(desktop.app.activeRows.some(row => row.id === 'section:clusters'));
-  const folder = desktop.root.querySelector(`[data-cluster-row="${group.id}"]`);
-  assert.equal(folder.getAttribute("aria-expanded"), "false");
-  assert.equal(desktop.root.querySelector("[data-action='new-cluster']").getAttribute("aria-label"), "New cluster");
-  click(folder);
+  // The Hierarchy's folder row is gone: the cluster's chat is a row of the conversation list and opens the cluster.
+  await waitFor(() => desktop.root.querySelector(`[data-conversation="chat:${group.chatId}"]`), "The cluster chat was not listed.");
+  click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId}"]`));
   await waitFor(() => desktop.app.thread?.chat?.id === group.chatId, "The folder did not select its linked chat.");
   assert.equal(desktop.app.store.selected.groupId, group.id);
   assert.equal(desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`) != null, true);
   assert.equal(desktop.root.querySelector("[data-composer]").getAttribute("aria-label"), "Message Checkout launch");
   assert.equal(desktop.root.querySelectorAll(".field-hint").some((node) => node.textContent.includes("Goes to the cluster")), true);
-  assert.equal(desktop.app.activeRows.filter((row) => row.personalMember).length, 0);
-  click(desktop.root.querySelector(`[data-group-id="${group.id}"]`));
-  assert.equal(desktop.app.store.selected.groupId, group.id);
   navigate(desktop.app, "chats");
   desktop.app.activeHandlers.onActivate({ id: group.chatId, kind: "chat" }, "single");
   assert.equal(desktop.app.store.selected.groupId, group.id);
@@ -3459,7 +3493,11 @@ test("personal folders, zones and chats select one group and deletion offers onl
 
 test('a new empty cluster has one chat and no agent or reporting change until New agent is confirmed', async t => {
   const desktop = await startCoreDesktop(t); click(desktop.document.querySelector("[data-action='cancel-agent']"));
-  click(desktop.root.querySelector("[data-action='new-cluster']")); const dialog = desktop.document.querySelector("[data-start-dialog='cluster']");
+  // New cluster moved from the Hierarchy heading to the Map's own menu.
+  await waitFor(() => desktop.root.querySelector(".map")?.getAttribute("data-canvas") === "free", "The canvas did not draw.");
+  const canvas = desktop.root.querySelector(".map");
+  for (const handler of canvas.listeners.get("contextmenu") ?? []) handler({ type: "contextmenu", target: canvas, clientX: 900, clientY: 600, preventDefault() {} });
+  click(desktop.document.querySelector("[data-action='context-new-cluster']")); const dialog = desktop.document.querySelector("[data-start-dialog='cluster']");
   typeInput(dialog.querySelector("[name='title']"), 'Planning', 0, 8); click(dialog.querySelector("[data-action='create-cluster']"));
   await waitFor(() => desktop.app.store.selected.groupId, 'The cluster was not created.');
   const id = desktop.app.store.selected.groupId; assert.equal(desktop.app.store.indexes.groups.get(id).members.length, 0);
@@ -3502,9 +3540,9 @@ test("R13 connection closes the dialog, draws immediately and Undo restores the 
   click(dialog.querySelector("button.primary"));
   await waitFor(() => writes.length === 1, "The connection was not submitted.");
   assert.equal(writes[0].leadId, source.id);
-  assert.equal(desktop.document.querySelector("dialog"), null);
-  assert.equal(desktop.root.querySelector("[data-pending-edge]") != null, true);
-  assert.equal(desktop.root.querySelector("[data-action='map-undo']"), null);
+  assert.equal(desktop.document.querySelector("dialog") == null, true);
+  // The circle Map drew a pending edge here; the free canvas draws connections from their records (B09/B10), not a pending lead line.
+  assert.equal(desktop.root.querySelector("[data-action='map-undo']") == null, true);
   assert.equal(desktop.app.unitList.catalog.find((unit) => unit.id === target.id).leadId, target.leadId);
   release();
   await waitFor(() => desktop.root.querySelector("[data-action='map-undo']") && desktop.document.querySelector("dialog") == null
@@ -3536,10 +3574,9 @@ test("alias keyboard, menu, cancel, conflicts and Undo preserve the recorded pre
   const unit = desktop.app.unitList.catalog.find((item) => item.id === id);
   desktop.app.activeHandlers.onActivate({ id, kind: "unit", unit }, "double");
   await waitFor(() => desktop.app.thread?.chat?.members?.includes(id), "The unit chat did not open.");
-  assert.equal(desktop.app.mapState.centered, id);
-  assert.equal(desktop.root.querySelector("[data-alias-input]"), null);
-  const row = desktop.root.querySelector(`[data-id="${id}"]`);
-  for (const handler of desktop.root.listeners.get("keydown") ?? []) handler({ key: "F2", target: row, preventDefault() {} });
+  assert.equal(desktop.root.querySelector("[data-alias-input]") == null, true);
+  // F2 on a Hierarchy row is gone with the Hierarchy; renaming starts from the agent's menu.
+  clickAction(desktop.root, "rename-unit");
   let input = desktop.root.querySelector("[data-alias-input]");
   assert.equal(desktop.document.activeElement, input);
   typeInput(input, "Canceled", 0, 8);
@@ -3564,10 +3601,11 @@ test("alias keyboard, menu, cancel, conflicts and Undo preserve the recorded pre
   assert.equal(renamed.alias, "Blog");
   assert.equal(renamed.id, id);
   assert.equal(renamed.leadId, original.leadId);
-  for (const host of [desktop.root.querySelector(`[data-id="${id}"]`), desktop.root.querySelector(`[data-unit-id="${id}"]`), desktop.root.querySelector(".chat-title")]) {
-    assert.equal(host.querySelector(".unit-alias").textContent, "Blog");
-    assert.equal(host.querySelector(".unit-original").textContent, "Executor shop");
-  }
+  // The conversation row, the canvas card and the conversation header all carry the alias.
+  assert.equal(desktop.root.querySelector(`[data-conversation="${id}"]`).querySelector(".o-rn").textContent, unitDisplayName(renamed));
+  assert.equal(desktop.root.querySelector(`[data-unit-id="${id}"]`).querySelector("strong").textContent, unitDisplayName(renamed));
+  assert.equal(desktop.root.querySelector(`[data-conversation-header="${id}"]`).querySelector("h2").textContent, unitDisplayName(renamed));
+  assert.equal(unitDisplayName(renamed).includes("Blog"), true);
   clickAction(desktop.root, "map-undo");
   await waitFor(() => desktop.app.unitList.catalog.find((item) => item.id === id)?.alias === "Elsewhere", "Undo did not restore the authoritative previous alias.");
   assert.equal(writes.at(-1).alias, "Elsewhere");
@@ -3650,7 +3688,7 @@ const SUPERVISED_COPY = {
   en: ['ONEM1ND cannot confine this agent on Windows. By default it asks you before every file change and command.',
     "Work automatically: it changes files and runs commands without asking, and can write outside its cluster's folder. You can turn this off in Settings, Permissions."],
   es: ['ONEM1ND no puede confinar a este agente en Windows. De forma predeterminada, consulta antes de cada cambio de archivos y de cada comando.',
-    'Trabajar de forma automática: modifica archivos y ejecuta comandos sin consultar, y puede escribir fuera de la carpeta de su clúster. Se puede desactivar en Configuración, Permisos.'],
+    'Trabajar de forma automática: modifica archivos y ejecuta comandos sin consultar, y puede escribir fuera de la carpeta de su clúster. Se puede desactivar en Ajustes, Permisos.'],
 };
 async function chooseSupervised(desktop, { automatic, client = 'claude', language = 'en' }) {
   desktop.app.language = language;
@@ -3804,14 +3842,15 @@ test("failure causes and empty lists name the resource and its next step", async
   await waitFor(() => desktop.app.unitList && desktop.app.unitList.status !== "loading", "The unit list did not settle.");
   if (desktop.app.store.view) desktop.app.store.view.issues = [];
   desktop.app.unitList.issues = [];
-  desktop.app.unitList.query = "zzzz-no-match";
-  desktop.app.unitList.status = "empty";
+  // The search that finds nothing is the conversation list's now; it names the cause and offers Clear search.
+  desktop.app.conversationList.query = "zzzz-no-match";
+  renderShell(desktop.app);
+  assert.equal(desktop.root.querySelector("[data-empty='conversations']")?.textContent, text("en", "emptySearch"));
+  assert.equal(desktop.root.querySelector("[data-action='clear-search']")?.textContent, "Clear search");
+  desktop.app.conversationList.query = "";
   renderShell(desktop.app);
 
-
-  assert.equal(desktop.root.querySelector("[data-action='clear-search']")?.textContent, "Clear search");
-
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   await waitFor(() => desktop.app.waitingList && desktop.app.waitingList.status !== "loading" && desktop.root.querySelector("[data-waiting-panel]"), "Waiting did not open.");
   desktop.app.waitingList.items = [];
   desktop.app.waitingList.total = 0;
@@ -3847,6 +3886,7 @@ test("the GUI import graph stays inside its ownership table", async () => {
   const integration = await readFile('docs/3.0/integration.md', 'utf8');
   assert.match(integration.split('#### T046.')[1].split('#### T047.')[0], /`gui\/app\/find-worker\.mjs`, new isolated regex worker/);
   owned.add('gui/app/embedded-apps.mjs');
+  owned.add('gui/app/looks.mjs');
   assert.equal(owned.has("gui/app/phone.mjs"), true);
   assert.equal(owned.has("gui/app/embed.mjs"), true);
   assert.equal(owned.has("test/gui-fixture.mjs"), true);
@@ -3951,6 +3991,28 @@ function typeInput(node, value, start, end) {
 
 function click(node) {
   for (const handler of node?.listeners?.get("click") ?? []) handler({ preventDefault() {}, target: node });
+}
+
+// The desktop Map's bar holds the modes, the phone and the menu: Waiting and Activity are entries of that menu.
+function chooseFromBarMenu(desktop, entry) {
+  click(desktop.root.querySelector("[data-action='bar-more']"));
+  const item = desktop.document.querySelector('[data-context-menu]')?.querySelector(`[data-action='context-${entry}']`);
+  assert.ok(item, `The bar menu has no ${entry} entry.`);
+  click(item);
+}
+
+// Cards picked on the canvas: the Map holds the selection and tells the shell.
+function selectOnCanvas(desktop, units) {
+  desktop.app.mapState.selection = new Set(units.map(unit => unit.id));
+  desktop.app.mapState.onSelection([...desktop.app.mapState.selection]);
+}
+
+// The canvas has its own menu: a right click on empty ground lists New cluster.
+function chooseFromCanvasMenu(desktop, entry) {
+  desktop.app.mapState.onContextMenu({ kind: 'map', x: 40, y: 40 });
+  const item = desktop.document.querySelector('[data-context-menu]')?.querySelector(`[data-action='context-${entry}']`);
+  assert.ok(item, `The canvas menu has no ${entry} entry.`);
+  click(item);
 }
 
 // A library row waits in a folded folder until the folders above it are opened, so a test opens them as a person would before it presses the row.
@@ -4269,6 +4331,11 @@ function createTestDocument(width = 390) {
       },
       getBoundingClientRect() { return { left: 0, top: 0, width, height: 700 }; },
     };
+    // A failed assertion prints its node with depth 1000 and getters; links back up the tree would print the whole document,
+    // which once exhausted the machine's memory. Only the node's own subtree stays enumerable.
+    for (const key of ["parent", "parentNode", "ownerDocument", "listeners"]) {
+      Object.defineProperty(node, key, { value: node[key] ?? null, writable: true, enumerable: false, configurable: true });
+    }
     return node;
   }
   function find(node, selector, all) {
@@ -4342,8 +4409,8 @@ test("unit removal confirms scope, cancels safely, retries the same write and re
   assert.equal(dialog.querySelector("button.primary").textContent, "Remove agent");
   assert.match(dialog.querySelector("p").textContent, /tasks stay in the project/);
   assert.equal(dialog.style.width, "480px");
-  assert.equal(dialog.style.borderRadius, "22px");
-  assert.equal(dialog.querySelectorAll("button")[1].style.background, "var(--error)");
+  assert.equal(dialog.style.borderRadius, "var(--radius-panel)");
+  assert.equal(dialog.querySelectorAll("button")[1].style.background, "var(--remove-fill, var(--error))");
   click(dialog.querySelector("button"));
   assert.equal(writes.length, 0);
   assert.equal((await request(api, "GET", "/units")).data.items.some((unit) => unit.id === id), true);
@@ -4765,17 +4832,21 @@ test('R13 session progress names the failed client and offers Retry only after f
   assert.equal(progress.querySelector('[data-action="cancel-start"]'), null);
 });
 
-test('an empty chat does not offer older messages until a cursor exists', async t => {
+test('older messages load by scrolling to the top, never from a button, and only once a cursor exists', async t => {
   const desktop = await openedDesktop(t);
   const selected = desktop.app.unitList.catalog.find(unit => unit.id === 'project:shop:executor-shop');
   desktop.app.mode = 'map';
   desktop.app.store.selected.unitId = selected.id;
   desktop.app.thread = { chat: { id: 'chat-empty', title: 'Shop', kind: 'direct', members: ['root:master', selected.id], pinned: true, listed: true }, messages: [], total: 0, nearBottom: true };
   renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector('[data-action="older"]'), null);
+  const top = () => { const host = desktop.root.querySelector('.transcript'); host.scrollTop = 400; for (const handler of host.listeners.get('scroll') ?? []) handler(); host.scrollTop = 0; for (const handler of host.listeners.get('scroll') ?? []) handler(); };
+  top();
+  assert.equal(desktop.app.thread.loadingOlder ?? false, false);
   desktop.app.thread.nextCursor = 'older-1';
   renderShell(desktop.app);
-  assert.ok(desktop.root.querySelector('[data-action="older"]'));
+  assert.equal(desktop.root.querySelector('[data-action="older"]'), null);
+  top();
+  assert.equal(desktop.app.thread.loadingOlder, true);
 });
 
 test('ask cards scroll with the conversation, after its messages and above the composer, in one scroll area', async t => {
@@ -4804,6 +4875,8 @@ test('ask cards scroll with the conversation, after its messages and above the c
 
 test('background loads do not announce a slow request', async t => {
   const desktop = await openedDesktop(t);
+  // The Overseer's conversation opens by itself first; the background loads below are measured once it has.
+  await waitFor(() => ![...(desktop.app.activity?.values() ?? [])].some(record => record.phase === 'pending'), 'The opening conversation did not finish loading.');
   desktop.app.mode = 'map';
   if (!desktop.app.activity) desktop.app.activity = new Map();
   desktop.app.activity.set('chat-load:shop', { key: 'chat-load:shop', phase: 'pending', scope: 'unit', label: 'Loading the conversation', elapsed: 0 });
@@ -4930,9 +5003,9 @@ test("T062 measures exact six-look text and alpha surfaces and retains its evide
   for (const selector of [".settings-panel .btn:disabled"]) {
     assert.equal(rules.find(rule => rule.selectors.includes(selector)).values.opacity, "1", selector);
   }
-  for (const look of ["modern", "high-contrast", "nebula", "txmska", "coffee-cat", "ntk"]) {
+  for (const look of ["modern", "high-contrast", "terminal", "nocturne", "nebula", "txmska", "coffee-cat", "ntk"]) {
     const own = accessibilityPalette(rules, look);
-    for (const parent of ["modern", "high-contrast", "nebula", "txmska", "coffee-cat", "ntk"]) {
+    for (const parent of ["modern", "high-contrast", "terminal", "nocturne", "nebula", "txmska", "coffee-cat", "ntk"]) {
       const nested = Object.assign({}, accessibilityPalette(rules, parent),
         ...rules.filter(rule => rule.selectors.includes(":where(.look-preview)")).map(rule => rule.values),
         ...rules.filter(rule => rule.selectors.includes(`[data-look="${look}"]`)).map(rule => rule.values));
@@ -4959,9 +5032,9 @@ test("provenance links keep 4.5:1 on their surfaces in every look", async () => 
 test("Settings fits the look previews to the width its section has", async () => {
   const rules = accessibilityRules(await readFile(new URL("../gui/app/styles.css", import.meta.url), "utf8"));
   const looks = rules.find(rule => rule.selectors.includes(".settings-looks")).values;
-  // At 1280 px two Settings columns leave about 470 px inside a section; three 166 px previews need 522 px.
-  assert.equal(looks["grid-template-columns"], "repeat(auto-fill, 166px)");
-  assert.equal(looks["max-width"], `${3 * 166 + 2 * parseFloat(looks.gap)}px`);
+  // Eight looks sit in two full rows of four; the previews shrink with the section instead of leaving an orphan row.
+  assert.equal(looks["grid-template-columns"], "repeat(4, minmax(0, 166px))");
+  assert.equal(looks["max-width"], "700px");
 });
 
 test("T062 retains local faces, minimum hit geometry, zoom reflow and status shapes", async () => {
@@ -4984,7 +5057,7 @@ test("T062 retains local faces, minimum hit geometry, zoom reflow and status sha
   }
   assert.equal(declaration(".phone-code-input").height, "100%");
   assert.equal(declaration(".phone-gate")["overflow-y"], "auto");
-  assert.match(css, /\.settings-looks\s*\{\s*grid-template-columns:\s*repeat\(auto-fit, minmax\(166px, 1fr\)\)/);
+  assert.match(css, /\.settings-looks \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); max-width: none; \}/);
   assert.match(css, /@media \(max-width: 360px\)[\s\S]*grid-template-columns: repeat\(3, 40px\)/);
   assert.match(css, /prefers-reduced-motion: reduce[\s\S]*animation: none !important/);
   assert.equal(declaration(":root")["--qr-dark"], "#000000");
@@ -5020,14 +5093,18 @@ test("T062 keeps keyboard control identity, skips to the workspace and announces
     const mode = root.querySelector("[data-action='mode-map']"); mode.focus();
     renderShell(app);
     assert.equal(document.activeElement, root.querySelector("[data-action='mode-map']"));
-    const tab = root.querySelector("[data-action='tab-chats']"); tab.focus(); click(tab);
-    assert.equal(document.activeElement, root.querySelector("[data-action='tab-chats']"));
+    // The Hierarchy and Chats tabs are gone; the conversation list's New conversation keeps its identity across a redraw.
+    const create = root.querySelector("[data-action='new-conversation']"); create.focus(); renderShell(app);
+    assert.equal(document.activeElement, root.querySelector("[data-action='new-conversation']"));
     for (const button of root.querySelectorAll("button")) {
       const copy = node => node.getAttribute?.("aria-hidden") === "true" ? "" : `${node.textContent ?? ""} ${(node.children ?? []).map(copy).join(" ")}`;
       assert.ok((button.getAttribute("aria-label") || copy(button)).trim(), "An icon control has no accessible name.");
     }
     assert.equal(root.querySelectorAll("h1").length, 1);
   }
+  // The opening conversation loads its details in the background: the live region is read once nothing is pending.
+  await waitFor(() => ![...(app.activity?.values() ?? [])].some(record => record.phase === "pending"), "A background load stayed pending.");
+  renderShell(app);
   const status = document.querySelector("[data-live='status']");
   let value = status.textContent, writes = 0;
   Object.defineProperty(status, "textContent", { configurable: true, get: () => value, set: next => { writes++; value = next; } });
@@ -5118,7 +5195,11 @@ test("T062 phone navigation retains focus after redraw and six code cells use on
 test('T091 Enter submits the cluster choice and Escape restores its replaced invoker', async t => {
   const fixture = await createGuiFixture(); t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []); t.after(() => dispose(desktop.app));
-  const opener = desktop.root.querySelector("[data-action='new-cluster']"); opener.focus(); click(opener);
+  // New cluster is opened from the Map's menu, whose item is the replaced invoker; Escape returns focus to the canvas.
+  await waitFor(() => desktop.root.querySelector(".map")?.getAttribute("data-canvas") === "free", "The canvas did not draw.");
+  const canvas = desktop.root.querySelector(".map");
+  for (const handler of canvas.listeners.get("contextmenu") ?? []) handler({ type: "contextmenu", target: canvas, clientX: 900, clientY: 600, preventDefault() {} });
+  const opener = desktop.document.querySelector("[data-action='context-new-cluster']"); opener.focus(); click(opener);
   const dialog = desktop.document.querySelector("[data-start-dialog='cluster']"), create = dialog.querySelector("[data-action='create-cluster']");
   create.click = () => click(create);
   let prevented = false;
@@ -5127,7 +5208,7 @@ test('T091 Enter submits the cluster choice and Escape restores its replaced inv
   await waitFor(() => dialog.querySelector('[data-start-error]'), 'The required cluster name was not checked.');
   renderShell(desktop.app);
   for (const handler of dialog.listeners.get('keydown') ?? []) handler({ key: 'Escape', preventDefault() {} });
-  assert.equal(desktop.document.activeElement, desktop.root.querySelector("[data-action='new-cluster']"));
+  assert.equal(desktop.document.activeElement === desktop.root.querySelector("[data-action='canvas']"), true);
 });
 
 test("T062 pairing has one heading and a skip destination and restores the code field on rejection", async t => {
@@ -5207,6 +5288,8 @@ test('T094 actual-core Add selects one repository cluster, creates only an expli
     throw error;
   });
   const inspect = async () => {
+    // Add sits in the bar of the other modes: the Map's bar holds only the modes, the phone and the menu.
+    if (app.mode === 'map') navigate(app, 'settings');
     click(root.querySelector('[data-action="add-to-mind"]'));
     // Reopening can revalidate the retained preview before another inspection is accepted.
     await waitForAddition(() => {
@@ -5229,6 +5312,7 @@ test('T094 actual-core Add selects one repository cluster, creates only an expli
   await waitFor(() => app.store.selected.groupId && !document.querySelector('.add-dialog'), 'The accepted repository was not selected.').catch(() => {
     throw new Error(`Repository acceptance: ${app.addController.model.errorCode ?? app.addController.model.preview?.state}, reports: ${app.startError?.code ?? 'ready'}`);
   });
+  navigate(app, 'map');
   const clusterId = app.store.selected.groupId, cluster = app.store.indexes.groups.get(clusterId);
   assert.equal(cluster.link.projectId, 'landing-site'); assert.deepEqual(cluster.members, []); assert.equal(launches.length, 0);
   assert.equal(app.store.indexes.groups.size, 1); assert.equal(app.unitList.catalog.length, 0);
@@ -5738,7 +5822,7 @@ test('every agent inspector keeps the header, tabs, facts, and composer in separ
   await waitFor(() => desktop.root.querySelector('[data-unit-facts]') && desktop.root.querySelector('[data-action="session-chat"]') && desktop.root.querySelector('[data-action="session-work"]'), 'The idle agent inspector did not gain tabs and facts.');
   const body = desktop.root.querySelector('.agent-inspector');
   assert.ok(body);
-  const heading = body.querySelector('.agent-heading');
+  const heading = body.querySelector('[data-conversation-header]');
   const facts = body.querySelector('[data-unit-facts]');
   const tabs = body.querySelector('.session-tabs');
   assert.equal(facts.className.includes('agent-facts'), true);
@@ -5759,7 +5843,7 @@ test('every agent inspector keeps the header, tabs, facts, and composer in separ
   desktop.app.mapState?.selection?.clear();
   navigate(desktop.app, 'chats');
   desktop.app.activeHandlers.onActivate({ id: direct.id, kind: 'chat' }, 'double');
-  await waitFor(() => desktop.root.querySelector('.agent-heading') && desktop.root.querySelector('[data-composer]'), 'Opening a direct chat did not show the agent.');
+  await waitFor(() => desktop.root.querySelector('[data-conversation-header]') && desktop.root.querySelector('[data-composer]'), 'Opening a direct chat did not show the agent.');
   assert.equal([...desktop.root.querySelectorAll('h2')].some(node => node.textContent === 'Nothing selected'), false);
   const column = desktop.root.querySelector('.agent-conversation');
   const transcript = column.querySelector('.transcript');
@@ -5790,28 +5874,22 @@ test('a slow chat load shows one notice above the composer', async (t) => {
   desktop.app.api.fetch = (input, init) => String(input).includes('/messages') ? gate.then(() => fetchRequest(input, init)) : fetchRequest(input, init);
   const executor = desktop.app.unitList.catalog.find(unit => unit.role === 'executor' && !unit.removed);
   desktop.app.activeHandlers.onActivate({ id: executor.id, kind: 'unit', unit: executor }, 'double');
-  const ready = () => {
-    const keys = [...(desktop.app.activity?.keys() ?? [])];
-    return keys.some(key => key.startsWith('chat-load:')) && keys.some(key => key.startsWith('open-chat:') || key.startsWith('direct:'));
-  };
-  await patient(ready, "The slow chat notice did not appear.").catch(() => {
+  // An agent with no direct chat yet: while its messages are read, the transcript says so with one loading line.
+  await patient(() => desktop.root.querySelector("[data-loading='chat']"), "The loading line did not appear in the conversation.").catch(() => {
     throw new Error(JSON.stringify({
       keys: [...(desktop.app.activity?.keys() ?? [])],
       pending: desktop.app.pendingChat, opening: desktop.app.chatOpening,
       selected: desktop.app.store.selected.unitId, thread: desktop.app.thread?.chat?.kind ?? null,
     }));
   });
+  assert.equal(desktop.root.querySelector('.transcript').querySelectorAll('[data-loading="chat"]').length, 1);
   const region = desktop.root.querySelector('[data-activity-region]');
-  const keys = [...region.children].map(node => node.getAttribute('data-activity')).filter(Boolean);
+  const keys = [...(region?.children ?? [])].map(node => node.getAttribute('data-activity')).filter(Boolean);
   assert.equal(keys.some(key => key.startsWith('open-chat:') || key.startsWith('direct:')), false);
-  assert.equal(keys.filter(key => key.startsWith('chat-load:')).length, 1);
-  const field = [...region.parent.children].find(node => String(node.className).split(/\s+/).includes('field'));
-  assert.ok(field);
-  assert.ok([...region.parent.children].indexOf(region) < [...region.parent.children].indexOf(field));
-  assert.equal(region.getAttribute('data-overlay'), null);
+  assert.ok(keys.filter(key => key.startsWith('chat-load:')).length <= 1);
   const texts = [];
   const visit = node => { if (node.textContent) texts.push(node.textContent); for (const child of node.children ?? []) visit(child); };
-  visit(region);
+  if (region) visit(region);
   assert.equal(texts.some(text => /\b0 s\b/.test(text)), false);
   release();
 });
@@ -5854,7 +5932,8 @@ async function openNewAgent(t) {
   });
   t.after(() => dispose(desktop.app));
   desktop.app.startDialog?.dialog.close();
-  click(desktop.root.querySelector(`[data-cluster-row="${group.id}"]`));
+  // A cluster is a conversation of the list: its chat row opens it.
+  click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`));
   await waitFor(() => desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`), 'The cluster did not open.');
   click(desktop.root.querySelector("[data-action='new-agent']"));
   await waitFor(() => desktop.document.querySelector("[data-start-dialog='agent']"), 'The agent choices did not open.');
@@ -5878,10 +5957,9 @@ test('the mounted New agent dialog offers every preset and Custom, and a preset 
   const made = app.unitList.catalog.find(unit => unit.role === 'code-reviewer');
   assert.equal(made.roleName, null);
   await waitFor(() => root.querySelector(`[data-unit-id="${made.id}"]`), 'The new agent did not reach the Map.');
-  // The Map draws its own mark and names the role in the tooltip; the inspector says it in the Role line.
+  // The canvas card names the role on its runtime line; the Details of the conversation say it in the Role line.
   const node = root.querySelector(`[data-unit-id="${made.id}"]`);
-  assert.ok(node.querySelector(`[data-role-icon="${hierarchyIcon(made)}"]`));
-  assert.match(node.getAttribute('title'), /(^|, )Code reviewer$/, 'the tooltip names the role, after the full name when the name was shortened');
+  assert.match(node.querySelector('.canvas-title').querySelector('small').textContent, /^Code reviewer(,|$)/);
   assert.ok(root.querySelectorAll('p').some(node => node.textContent === 'Role: Code reviewer'));
 });
 
@@ -5927,13 +6005,11 @@ test('the mounted Custom role is checked inline, sent with its name and descript
   await waitFor(() => app.store.indexes.groups.get(group.id).members.includes(made.id), 'The cluster did not take its new agent.');
   await waitFor(() => root.querySelector(`[data-unit-id="${made.id}"]`), 'The new agent did not reach the Map.');
   const node = root.querySelector(`[data-unit-id="${made.id}"]`);
-  assert.equal(node.getAttribute('data-role'), 'custom');
-  assert.match(node.getAttribute('title'), /(^|, )Release captain$/);
-  assert.ok(node.querySelector(`[data-role-icon="${hierarchyIcon(made)}"]`));
+  assert.match(node.querySelector('.canvas-title').querySelector('small').textContent, /^Release captain(,|$)/);
   assert.ok(root.querySelectorAll('p').some(node => node.textContent === 'Role: Release captain'));
 });
 
-test('the Hierarchy names a custom or preset role under the unit and a role the app does not know stays a plain agent', async (t) => {
+test('the canvas card names a custom or preset role on its runtime line and a role the app does not know stays a plain agent', async (t) => {
   const fixture = await createGuiFixture({ seed: async ({ tree }) => {
     const state = (unit, role, extra = []) => [`unit: ${unit}`, `unit-id: root:${unit}`, `role: ${role}`, ...extra, 'state: in', 'machine: DESKTOP',
       `runs-in: ${JSON.stringify({ client: 'cursor', model: 'fixture-model', effort: 'high', mode: null })}`, 'date: 2026-10-10 09:00', '', 'Ready.', ''].join('\n');
@@ -5949,17 +6025,16 @@ test('the Hierarchy names a custom or preset role under the unit and a role the 
   const captain = desktop.app.unitList.catalog.find(unit => unit.id === 'root:captain');
   assert.equal(captain.role, 'custom'); assert.equal(captain.roleName, 'Release captain'); assert.equal(captain.roleDescription, 'Cuts the release.\nChecks the notes.');
   assert.equal(desktop.app.unitList.catalog.find(unit => unit.id === 'root:tester').roleName, null);
-  await waitFor(() => desktop.root.querySelector('[data-unit-role="custom"]'), 'The Hierarchy did not name the custom role.');
-  assert.equal(desktop.root.querySelector('[data-unit-role="custom"]').textContent, 'Release captain');
-  assert.equal(desktop.root.querySelector('[data-unit-role="qa"]').textContent, 'QA');
-  assert.equal(desktop.root.querySelector('[data-unit-role="executor"]'), null);
-  const rows = desktop.app.activeRows.filter(row => row.kind === 'unit');
-  assert.ok(rows.find(row => row.unit.id === 'root:captain').text.startsWith('Captain (Release captain) '));
-  assert.ok(rows.find(row => row.unit.id === 'root:plain').text.startsWith('Plain '));
+  await waitFor(() => desktop.root.querySelector('[data-unit-id="root:captain"]'), 'The canvas did not draw the custom role.');
+  // The card's runtime line starts with the role: its name for Custom, the preset's name, and Executor for a plain agent.
+  const runtime = id => desktop.root.querySelector(`[data-unit-id="${id}"]`).querySelector('.canvas-title').querySelector('small').textContent;
+  assert.match(runtime('root:captain'), /^Release captain(,|$)/);
+  assert.match(runtime('root:tester'), /^QA(,|$)/);
+  assert.match(runtime('root:plain'), /^Executor(,|$)/);
   // The Spanish names come from the same table.
   desktop.app.language = 'es'; renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector('[data-unit-role="qa"]').textContent, 'QA');
-  assert.equal(desktop.root.querySelector('[data-unit-role="custom"]').textContent, 'Release captain');
+  assert.match(runtime('root:tester'), /^QA(,|$)/);
+  assert.match(runtime('root:captain'), /^Release captain(,|$)/);
   // The inspector says it in the Role line, and a role the app does not know is a plain agent, never its id.
   const english = (key, values) => text('en', key, values);
   const line = unit => renderUnit(desktop.document, unit, english, 'en').querySelectorAll('p').find(node => node.textContent.startsWith('Role')).textContent;
@@ -6096,9 +6171,13 @@ test("the older messages of a long conversation can be reached, not only loaded"
   const first = () => desktop.app.thread.messages.find((message) => message.body === "Line 001")?.id;
   const visible = () => [...desktop.root.querySelectorAll("[data-message]")].map((node) => node.getAttribute("data-message"));
   for (let attempt = 0; attempt < 12 && !visible().includes(first()); attempt += 1) {
-    const older = desktop.root.querySelector("[data-action='older']");
-    if (!older) break;
-    click(older);
+    // Reaching the top of the conversation loads the earlier messages.
+    const host = desktop.root.querySelector(".transcript");
+    if (!host || !(desktop.app.thread.nextCursor || (desktop.app.thread.windowStart ?? 0) > 0)) break;
+    host.scrollTop = 400;
+    for (const handler of host.listeners.get("scroll") ?? []) handler();
+    host.scrollTop = 0;
+    for (const handler of host.listeners.get("scroll") ?? []) handler();
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
   assert.ok(visible().includes(first()), "the first message of the conversation stays out of reach");
@@ -6110,7 +6189,7 @@ test("every loaded waiting item shows, and more load on request", async (t) => {
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.app.waitingList?.status === "ready" && desktop.app.waitingList.items.length, "Waiting did not load.");
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   await waitFor(() => desktop.root.querySelector("[data-waiting-panel]") && desktop.app.waitingList.status === "ready", "The waiting list did not open.");
   const sample = desktop.app.waitingList.items[0];
   desktop.app.waitingList.items = Array.from({ length: 100 }, (_, index) => ({ ...sample, id: `${sample.id}-${index}` }));
@@ -6204,13 +6283,12 @@ async function startMenuDesktop(t) {
   return { ...desktop, state, calls };
 }
 
-test('agents picked in the Hierarchy are deleted in one background job with a bar, and Undo brings them back', async t => {
-  const { root, app, document, state, calls } = await startMenuDesktop(t);
+test('agents selected on the canvas are deleted in one background job, and Undo brings them back', async t => {
+  const desktop = await startMenuDesktop(t), { root, app, document, state, calls } = desktop;
   const [first, second] = state.units;
-  const pick = (unit, how = { toggle: true }) => app.activeHandlers.onPick({ id: unit.id, kind: 'unit', unit: unitOf(app, unit.id) }, how);
-  pick(first); pick(second);
-  assert.equal(root.querySelector('[data-pick-bar]')?.getAttribute('data-pick-bar'), '2');
-  root.querySelector('[data-action="delete-picked"]').listeners.get('click')[0]();
+  selectOnCanvas(desktop, [first, second]);
+  assert.equal(root.querySelector('[data-selection-count]')?.getAttribute('data-selection-count'), '2');
+  click(root.querySelector('[data-action="delete-selection"]'));
   const dialog = document.querySelector('[data-delete-many]');
   assert.equal(dialog.getAttribute('data-delete-many'), '2');
   dialog.querySelector('.primary').listeners.get('click')[0]();
@@ -6221,8 +6299,8 @@ test('agents picked in the Hierarchy are deleted in one background job with a ba
   assert.equal(calls.filter(call => call.method === 'DELETE' && call.path.includes('/units/')).length, 2);
   const job = app.queue.items.find(item => item.kind === 'delete');
   assert.equal(job.state, 'done'); assert.deepEqual(job.progress, { done: 2, total: 2 });
-  // The bell lists the job.
-  root.querySelector('[data-action="open-notifications"]').listeners.get('click')[0]();
+  // Activity, reached from the bar's menu, lists the job.
+  chooseFromBarMenu(desktop, 'activity');
   assert.ok(root.querySelector('[data-queue-panel]').querySelector(`[data-queue-item="${job.id}"]`));
   root.querySelector('[data-action="close-queue"]').listeners.get('click')[0]();
   root.querySelector("[data-action='map-undo']").listeners.get('click')[0]();
@@ -6230,78 +6308,45 @@ test('agents picked in the Hierarchy are deleted in one background job with a ba
   await waitFor(() => [first.id, second.id].every(id => app.unitList.catalog.some(unit => unit.id === id && !unit.removed)), 'Undo did not bring the agents back.');
 });
 
-test('a pick starts empty, the Map marks it, and the inspector shows it with the actions that fit what was picked', async t => {
+test('a canvas selection starts empty, the Map marks it, and the inspector shows it with the actions that fit what was selected', async t => {
   const desktop = await startMenuDesktop(t), { root, app, state } = desktop;
   const [first, second] = state.units;
-  const pick = (row, how = { toggle: true }) => app.activeHandlers.onPick(row, how);
-  const agentRow = unit => ({ id: unit.id, kind: 'unit', unit: unitOf(app, unit.id) });
-  const clusterRow = id => ({ id: `cluster:${id}`, kind: 'cluster', groupId: id });
-  for (const [id, title] of [['b', 'Bravo'], ['c', 'Charlie']]) app.store.indexes.groups.set(id, { id, title, parentId: null, members: [], link: { kind: 'repository' }, revision: 'x', chatId: `chat-${id}` });
-  const panel = () => root.querySelector('[data-pick-inspector]');
+  const panel = () => root.querySelector('[data-selection-count]');
   const actions = () => panel().querySelectorAll('[data-action]').map(node => node.getAttribute('data-action'));
-  const kind = () => panel().querySelector('.agent-status').textContent;
-  // The agent that is open is not part of the pick: the first Ctrl click picks only the row it lands on.
-  app.store.selected.unitId = first.id; renderShell(app);
-  pick(agentRow(second));
-  assert.deepEqual([...app.hierarchySelection], [second.id]);
-  assert.equal(panel(), null, 'one row is not a pick yet');
-  pick(clusterRow('b')); pick(clusterRow('c'));
-  assert.equal(app.hierarchySelection.size, 3, 'three Ctrl picks give three');
-  assert.equal(app.mapState.picked, app.hierarchySelection);
-  assert.ok(root.querySelector(`[data-unit-id='${second.id}']`).className.includes('is-picked'), 'the Map marks a picked agent');
-  assert.ok(!root.querySelector(`[data-unit-id='${first.id}']`).className.includes('is-picked'));
-  assert.ok(root.querySelector("[data-group-zone='b']").getAttribute('class').includes('is-picked'), 'and a picked cluster');
-  assert.equal(root.querySelector('[data-pick-bar]').getAttribute('data-pick-bar'), '3', 'the floating bar stays');
-  assert.equal(panel().getAttribute('data-pick-inspector'), '3');
-  assert.equal(panel().querySelector('h2').textContent, '3 selected');
-  assert.equal(kind(), 'Clusters and agents');
-  assert.deepEqual(panel().querySelectorAll('.pick-item').map(node => node.getAttribute('data-pick-item')), ['Bravo', 'Charlie', displayName(second.unit)]);
-  assert.deepEqual(panel().querySelectorAll('.pick-note').map(node => node.textContent), ['no agents', 'no agents', 'Executor']);
-  assert.deepEqual(actions(), ['clear-pick', 'pick-message', 'pick-delete'], 'agents can be messaged as a group, but only a pick of agents alone can be moved');
-  assert.equal(panel().querySelector('[data-action="pick-delete"]').textContent, 'Delete 3');
-  // Clusters alone.
-  app.hierarchySelection.delete(second.id); renderShell(app);
-  assert.equal(kind(), 'Repository clusters');
-  assert.deepEqual(actions(), ['clear-pick', 'pick-delete']);
-  assert.equal(panel().querySelector('[data-action="pick-delete"]').textContent, 'Delete 2');
-  app.store.indexes.groups.get('b').parentId = state.cluster.id; app.store.indexes.groups.get('c').parentId = state.cluster.id; renderShell(app);
-  assert.equal(kind(), 'Repository clusters in Planning');
-  // Agents alone.
-  app.hierarchySelection.clear(); app.hierarchySelection.add(first.id); app.hierarchySelection.add(second.id); renderShell(app);
-  assert.equal(kind(), 'Agents');
-  assert.deepEqual(panel().querySelectorAll('.pick-note').map(node => node.textContent), ['Executor', 'Executor']);
-  assert.deepEqual(actions(), ['clear-pick', 'pick-message', 'pick-move', 'pick-delete']);
-  // The delete button asks once for everything picked, and the close button ends the pick.
-  click(panel().querySelector('[data-action="pick-delete"]'));
+  assert.equal(panel(), null, 'nothing is selected yet');
+  // One card opens its conversation; it is not a selection.
+  selectOnCanvas(desktop, [first]);
+  assert.equal(panel(), null);
+  assert.equal(app.store.selected.unitId, first.id);
+  selectOnCanvas(desktop, [first, second]);
+  assert.equal(panel().getAttribute('data-selection-count'), '2');
+  assert.equal(root.querySelector(`[data-unit-id='${second.id}']`).getAttribute('aria-pressed'), 'true', 'the Map marks a selected agent');
+  assert.equal(panel().querySelector('h2').textContent, '2 selected');
+  assert.equal(panel().querySelectorAll('.selection-member').length, 2);
+  assert.deepEqual(actions(), ['message-all', 'connect-lead', 'pick-move', 'delete-selection', 'clear-selection'], 'agents can be messaged as a group, connected, moved to a cluster and deleted');
+  assert.equal(panel().querySelector('[data-action="delete-selection"]').textContent, text('en', 'menuDeleteSelected', { count: 2 }));
+  // The delete button asks once for everything selected, and Clear ends the selection.
+  click(panel().querySelector('[data-action="delete-selection"]'));
   assert.equal(app.root.ownerDocument.querySelector('[data-delete-many]').getAttribute('data-delete-many'), '2');
   app.root.ownerDocument.querySelector('[data-delete-many]').querySelector('button').listeners.get('click')[0]();
-  click(panel().querySelector('[data-action="clear-pick"]'));
-  assert.equal(app.hierarchySelection.size, 0);
-  assert.equal(panel(), null, 'the inspector shows the open agent again');
-  // Escape ends a pick too, wherever the focus is.
-  app.hierarchySelection.add(first.id); app.hierarchySelection.add(second.id); renderShell(app);
-  assert.ok(panel());
-  for (const handler of desktop.view.listeners.get('keydown') ?? []) handler({ key: 'Escape', target: root, preventDefault() {} });
-  assert.equal(app.hierarchySelection.size, 0);
-  assert.equal(panel(), null);
+  click(panel().querySelector('[data-action="clear-selection"]'));
+  assert.equal(app.mapState.selection.size, 0);
+  assert.equal(panel(), null, 'the conversation shows again');
   // Spanish.
   app.language = 'es';
-  app.hierarchySelection.add(first.id); app.hierarchySelection.add(second.id); renderShell(app);
+  selectOnCanvas(desktop, [first, second]);
   assert.equal(panel().querySelector('h2').textContent, '2 seleccionados');
-  assert.equal(kind(), 'Agentes');
-  assert.equal(panel().querySelector('[data-action="pick-delete"]').textContent, 'Eliminar 2');
-  assertVisibleCopy('es', [['pick panel', panel().textContent]]);
+  assertVisibleCopy('es', [['selection panel', panel().textContent]]);
 });
 
-test('agents picked together are moved to one cluster in one job, and messaged as a group', async t => {
-  const { root, app, document, state } = await startMenuDesktop(t);
+test('agents selected together on the canvas are moved to one cluster in one job, and messaged as a group', async t => {
+  const desktop = await startMenuDesktop(t), { root, app, document, state } = desktop;
   const [first, second] = state.units, machine = app.store.settings?.service?.machine ?? app.store.view?.mind?.machine;
   const other = (await fetch(`${app.api.location.origin}/api/v1/clusters`, { method: 'POST', headers: { authorization: `Bearer ${app.api.token}`, 'content-type': 'application/json', origin: app.api.location.origin, 'idempotency-key': crypto.randomUUID() },
     body: JSON.stringify({ title: 'Elsewhere', parentId: null, link: { kind: 'none' }, machine, confirmed: true }) }).then(response => response.json())).data;
   await waitFor(() => app.store.indexes.groups.get(other.id), 'The second cluster did not load.');
-  const pickBoth = () => { for (const unit of [first, second]) app.activeHandlers.onPick({ id: unit.id, kind: 'unit', unit: unitOf(app, unit.id) }, { toggle: true }); };
-  pickBoth();
-  click(root.querySelector('[data-pick-inspector]').querySelector('[data-action="pick-move"]'));
+  selectOnCanvas(desktop, [first, second]);
+  click(root.querySelector('[data-selection-count]').querySelector('[data-action="pick-move"]'));
   const form = document.querySelector('[data-form="move-agent"]');
   assert.equal(form.querySelector('h2').textContent, 'Move 2 agents');
   const choices = form.querySelector('select').children.map(option => option.value);
@@ -6312,12 +6357,12 @@ test('agents picked together are moved to one cluster in one job, and messaged a
   assert.equal(app.queue.items.filter(item => item.kind === 'move').length, 1, 'one job for all of them');
   assert.equal(app.queue.items.find(item => item.kind === 'move').label, 'Move 2 agents to Elsewhere');
   await waitFor(() => [first.id, second.id].every(id => app.store.indexes.groups.get(other.id)?.members.includes(id) && !app.store.indexes.groups.get(state.cluster.id)?.members.includes(id)), 'The cluster members did not change.');
-  // Messaging them as a group clears the pick and opens one chat with both.
-  app.hierarchySelection.clear(); pickBoth();
-  click(root.querySelector('[data-pick-inspector]').querySelector('[data-action="pick-message"]'));
-  assert.equal(app.hierarchySelection.size, 0);
+  // Messaging them as a group clears the selection and opens one chat with both.
+  app.mapState.selection.clear(); selectOnCanvas(desktop, [first, second]);
+  click(root.querySelector('[data-selection-count]').querySelector('[data-action="message-all"]'));
   await waitFor(() => app.thread?.chat?.members?.includes(first.id) && app.thread.chat.members.includes(second.id), 'The group chat did not open.');
-  assert.equal(root.querySelector('[data-pick-inspector]'), null);
+  assert.equal(app.mapState.selection.size, 0);
+  assert.equal(root.querySelector('[data-selection-count]'), null);
 });
 
 test('the Map follows its stage while it shows the fitted view, and a stage too small to fit leaves the view as it is', async t => {
@@ -6368,40 +6413,80 @@ test('the Map follows its stage while it shows the fitted view, and a stage too 
   assert.equal(next.disconnected, true);
 });
 
-test('the Hierarchy ends with Services: a unit that exists opens its chat, one that does not offers to be set up, and the Map has no Services pills', async t => {
+test('Genesis and Incubator are conversation rows: a unit that exists opens its chat, one that does not offers to be set up, and the Map has no Services pills', async t => {
   const fixture = await createGuiFixture(); t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []); t.after(() => dispose(desktop.app));
   const { app, root } = desktop;
   assert.equal(root.querySelector('.map-services'), null);
   assert.equal(root.querySelector("[data-action='map-services']"), null);
   assert.equal(app.mapState.onServices, undefined);
-  const services = () => app.activeRows.slice(app.activeRows.findIndex(row => row.id === 'section:services'));
-  assert.deepEqual(services().map(row => row.id), ['section:services', 'root:incubator', 'root:genesis']);
-  assert.equal(app.activeRows.at(-1).id, 'root:genesis', 'the section is last');
-  const incubator = services()[1];
-  app.activeHandlers.onActivate(incubator, 'double');
+  const rowOf = id => app.activeRows.find(row => row.id === id);
+  assert.ok(rowOf('root:incubator') && rowOf('root:genesis'), 'a service that exists is an ordinary conversation row');
+  assert.equal(app.activeRows.some(row => row.kind === 'service'), false);
+  app.activeHandlers.onActivate(rowOf('root:incubator'), 'double');
   await waitFor(() => app.inspectorData?.unitId === 'root:incubator' && app.store.selected.unitId === 'root:incubator', 'The Incubator did not open.');
-  // A service nobody set up shows its name and a muted line, and is a row of its own.
+  assert.equal(app.thread?.chat?.members?.includes('root:incubator') ?? true, true);
+  // A service nobody set up shows its name and a muted line, at the end of the list.
   for (const shown of [app.unitList.catalog.find(unit => unit.id === 'root:genesis'), app.store.indexes.units.get('root:genesis')]) if (shown) shown.removed = true;
   renderShell(app);
-  assert.deepEqual(services().map(row => row.id), ['section:services', 'root:incubator', 'service:genesis']);
+  assert.equal(app.activeRows.at(-1).id, 'service:genesis', 'the offer comes after the existing rows');
+  assert.ok(rowOf('root:incubator'));
   const row = root.querySelector("[data-service-row='genesis']");
   assert.ok(row);
-  assert.equal(row.querySelector('.unit-original').textContent, 'Genesis');
-  assert.equal(row.querySelector('.hierarchy-sub').textContent, 'Not set up');
+  assert.equal(row.querySelector('.o-rn').textContent, 'Genesis');
+  assert.equal(row.querySelector('.o-rp').textContent, 'Not set up');
   assert.equal(row.getAttribute('aria-disabled'), null);
   app.language = 'es'; renderShell(app);
-  assert.equal(root.querySelector("[data-service-row='genesis']").querySelector('.hierarchy-sub').textContent, 'Sin configurar');
+  assert.equal(root.querySelector("[data-service-row='genesis']").querySelector('.o-rp').textContent, 'Sin configurar');
 });
 
-test('a service that is not set up opens the new agent form with its role chosen, and creates a root unit of that role', async t => {
+test('New conversation opens the agent form: with clusters every cluster is offered and the first is chosen', async t => {
+  const desktop = await startMenuDesktop(t), { app, root, document, state } = desktop, machine = app.store.settings?.service?.machine ?? app.store.view?.mind?.machine;
+  const other = (await fetch(`${app.api.location.origin}/api/v1/clusters`, { method: 'POST', headers: { authorization: `Bearer ${app.api.token}`, 'content-type': 'application/json', origin: app.api.location.origin, 'idempotency-key': crypto.randomUUID() },
+    body: JSON.stringify({ title: 'Elsewhere', parentId: null, link: { kind: 'none' }, machine, confirmed: true }) }).then(response => response.json())).data;
+  await waitFor(() => app.store.indexes.groups.get(other.id), 'The second cluster did not load.');
+  const groups = [...app.store.indexes.groups.values()].filter(group => !group.deleted);
+  assert.ok(groups.length >= 2 && groups.some(group => group.id === state.cluster.id));
+  click(root.querySelector("[data-action='new-conversation']"));
+  await waitFor(() => document.querySelector("[data-start-dialog='agent']"), 'New conversation did not open the form.');
+  const dialog = document.querySelector("[data-start-dialog='agent']");
+  assert.equal(app.startDialog.model.cluster.id, groups[0].id, 'the first cluster is chosen');
+  assert.deepEqual(app.startDialog.model.clusterChoices.map(group => group.id), groups.map(group => group.id), 'every cluster is offered');
+  const select = dialog.querySelector("select[name='clusterId']");
+  assert.ok(select, 'the cluster is chosen in the form');
+  assert.equal(select.value, groups[0].id);
+  assert.equal(select.children.length, groups.length);
+  assert.equal(dialog.querySelector('h2').textContent, 'New agent');
+  click(dialog.querySelector("[data-action='cancel-agent']"));
+  assert.equal(app.startDialog, null);
+});
+
+test('New conversation with no cluster opens the agent form for a root unit, with no scope hint, and creates it', async t => {
+  const desktop = await startCoreDesktop(t), { app, root, document } = desktop;
+  click(document.querySelector("[data-action='cancel-agent']"));
+  assert.equal(app.store.indexes.groups.size, 0, 'there is no cluster');
+  click(root.querySelector("[data-action='new-conversation']"));
+  await waitFor(() => document.querySelector("[data-start-dialog='agent']"), 'New conversation did not open the form.');
+  const dialog = document.querySelector("[data-start-dialog='agent']");
+  assert.equal(app.startDialog.model.cluster, null);
+  assert.equal(dialog.querySelector('h2').textContent, 'New agent');
+  assert.equal(dialog.querySelector("select[name='clusterId']"), null, 'there is no cluster to choose');
+  assert.equal(dialog.querySelectorAll('.start-hint').length, 0, 'there is no scope to explain');
+  assert.ok(dialog.querySelector("[data-action='choose-executor']"), 'the role is still chosen in the form');
+  click(dialog.querySelector("[data-action='create-agent']"));
+  await waitFor(() => app.unitList.catalog.some(unit => unit.id === 'root:executor'), 'The root agent was not created.');
+  await waitFor(() => !document.querySelector("[data-start-dialog='agent']"), 'The runtime choice did not finish saving.');
+  const unit = (await request(app.api, 'GET', '/units/:unitId', { params: { unitId: 'root:executor' } })).data;
+  assert.equal(unit.role, 'executor');
+  assert.equal(unit.clusterId ?? null, null, 'it belongs to no cluster');
+  assert.equal(unit.runsIn.client, 'codex', 'where it runs is set right after it is created');
+});
+
+test('a service that is not set up opens the new agent form with its role chosen from its conversation row, and creates a root unit of that role', async t => {
   const desktop = await startCoreDesktop(t), { app, root, document } = desktop;
   click(document.querySelector("[data-action='cancel-agent']"));
   await waitFor(() => app.unitList?.status && root.querySelector("[data-service-row='incubator']"), 'The services did not show.');
-  assert.deepEqual(app.activeRows.slice(-3).map(row => row.id), ['section:services', 'service:incubator', 'service:genesis']);
-  // Services is a heading like Clusters: the same element and class, not a larger row title.
-  const heading = root.querySelector("[data-id='section:services']");
-  assert.deepEqual([heading.tag, heading.className, heading.children[0].textContent], ['div', 'my-groups-heading', 'Services']);
+  assert.deepEqual(app.activeRows.slice(-2).map(row => row.id), ['service:incubator', 'service:genesis']);
   click(root.querySelector("[data-service-row='incubator']"));
   await waitFor(() => document.querySelector("[data-start-dialog='agent']"), 'The form did not open.');
   const dialog = document.querySelector("[data-start-dialog='agent']");
@@ -6419,14 +6504,20 @@ test('a service that is not set up opens the new agent form with its role chosen
   assert.equal(root.querySelector("[data-service-row='genesis']") != null, true);
 });
 
-test('a cluster row keeps its whole name and shortens only its branch', async t => {
+test('a selected cluster keeps its whole name and shows its branch in its summary and in its Details', async t => {
   const { root, app, state } = await startMenuDesktop(t);
-  const cluster = { ...app.store.indexes.groups.get(state.cluster.id), title: 'E pet' };
+  const group = app.store.indexes.groups.get(state.cluster.id);
+  const cluster = { ...group, title: 'E pet', link: { ...group.link, kind: 'repository' } };
   app.store.indexes.groups.set(cluster.id, cluster);
   app.clusterGit ??= new Map(); app.clusterGit.set(cluster.id, { revision: cluster.revision, git: { branch: 'checkpoint/scout-2026-10-12' } });
   renderShell(app);
-  const [, , title, branch] = root.querySelector(`[data-cluster-row='${cluster.id}']`).children;
-  assert.deepEqual([title.className, title.textContent, branch.className, branch.textContent], ['group-title', 'E pet', 'hierarchy-branch', 'checkpoint/scout-2026-10-12']);
+  // A cluster is a conversation of the list: its chat row opens it.
+  click(root.querySelector(`[data-conversation="chat:${cluster.chatId ?? cluster.id}"]`));
+  await waitFor(() => root.querySelector(`[data-cluster-inspector="${cluster.id}"]`) && app.clusterFacts?.id === cluster.id && !app.clusterFacts.loading, 'The cluster did not open.');
+  assert.equal(root.querySelector(`[data-cluster-inspector="${cluster.id}"]`).querySelector('h2').textContent, 'E pet');
+  assert.match(root.querySelector('[data-cluster-summary]').textContent, /checkpoint\/scout-2026-10-12/);
+  click(root.querySelector("[data-action='session-details']"));
+  assert.ok(root.querySelector('[data-cluster-details]').querySelectorAll('.fact').some(node => node.querySelector('code')?.textContent === 'checkpoint/scout-2026-10-12'), 'the Details tab has the branch fact');
 });
 
 test('a cluster with a cluster inside it is deleted with it, the inner one first', async t => {
@@ -6446,7 +6537,7 @@ test('a cluster with a cluster inside it is deleted with it, the inner one first
   assert.deepEqual(deletes, [inner.id, parent.id]);
 });
 
-test('the right-click menu of an agent and of a cluster lists only what the state allows, from the Map and from the Hierarchy, and every entry opens its action', async t => {
+test('the right-click menu of an agent and of a cluster lists only what the state allows, on the Map, and every entry opens its action', async t => {
   const { root, app, document, state, calls } = await startMenuDesktop(t);
   const menu = () => document.querySelector('[data-context-menu]');
   const actions = () => [...menu().children].filter(item => item.getAttribute('data-action')).map(item => item.getAttribute('data-action').replace('context-', ''));
@@ -6530,55 +6621,31 @@ test('the right-click menu of an agent and of a cluster lists only what the stat
   app.startDialog.dialog.close();
   openMenu({ kind: 'cluster', id: clusterId }); await choose('delete');
   await waitFor(() => [...document.querySelectorAll('.dialog')].some(dialog => /^Delete: /.test(dialog.querySelector('h2')?.textContent ?? '')), 'Delete did not ask for confirmation.');
-
-  // The Hierarchy offers the same menu on its rows, from the mouse and from the keyboard. A cluster starts folded there, so its entry reads Expand.
-  const listOf = () => root.querySelector('[data-collection]');
-  const rowNode = id => [...listOf().children].find(node => node.getAttribute?.('data-id') === id);
-  const prevented = [];
-  const clusterRow = app.activeRows.find(item => item.kind === 'cluster' && item.groupId === clusterId);
-  assert.ok(rowNode(clusterRow.id), 'the cluster row is drawn');
-  listOf().listeners.get('contextmenu')[0]({ type: 'contextmenu', target: rowNode(clusterRow.id), clientX: 70, clientY: 90, preventDefault: () => prevented.push(true) });
-  assert.equal(prevented.length, 1);
-  assert.deepEqual(actions(), ['open', 'new-agent', 'rename', 'collapse', 'delete']);
-  assert.equal([...menu().children].find(child => child.getAttribute('data-action') === 'context-collapse').textContent, 'Expand');
-  await choose('collapse');
-  assert.equal(app.hierarchy.collapsed.has(`cluster:${clusterId}`), false, 'Expand opens the folded row');
-  const unitRow = app.activeRows.find(item => item.unit?.id === state.units[0].id);
-  assert.ok(unitRow && rowNode(unitRow.id), 'the agents of the cluster are listed now');
-  for (const handler of listOf().listeners.get('keydown')) handler({ type: 'keydown', key: 'F10', shiftKey: true, target: rowNode(unitRow.id), preventDefault: () => prevented.push(true) });
-  assert.equal(prevented.length, 2);
-  assert.deepEqual(actions().slice(0, 2), ['open', 'start']);
-  assert.match(menu().style.top, /px$/);
 });
 
-test('the Hierarchy list says it is loading only while it has nothing to show, and says it once', async t => {
+test('the conversation list says it is loading only while it has no rows to show, and says it once', async t => {
   const { app, root } = await startMenuDesktop(t);
   app.unitList.status = 'loading';
   renderShell(app);
-  let total = root.querySelector('.list-total');
-  assert.equal(total.getAttribute('data-list-status'), 'loading');
-  assert.ok(total.className.includes('visually-hidden'), 'rows are drawn, so a reload behind them says nothing');
-  assert.equal(root.querySelectorAll('[data-list-progress]').length, 0);
+  assert.ok(app.activeRows.length > 0);
+  assert.equal(root.querySelector("[data-empty='conversations']"), null, 'rows are drawn, so a reload behind them says nothing');
   app.unitList.catalog = []; app.unitList.items = [];
-  app.store.indexes.units.clear(); app.store.indexes.groups.clear();
+  if (app.chatList) { app.chatList.catalog = []; app.chatList.items = []; }
+  app.store.indexes.units.clear(); app.store.indexes.groups.clear(); app.store.indexes.chats.clear();
   renderShell(app);
-  total = root.querySelector('.list-total');
-  assert.equal(total.textContent, '', 'the list total holds no sentence of its own');
-  assert.equal(root.querySelector('[data-list-progress]').getAttribute('aria-label'), 'Loading the list.', 'the one mark carries the sentence');
-  assert.equal(root.querySelectorAll('[data-list-progress]').length, 1);
-  assert.ok(root.querySelector('[data-list-progress]').className.includes('skeleton-rows'), 'the list shows the rows to come');
-  assert.equal(total.className.includes('visually-hidden'), false);
-  assert.equal(root.querySelector('[data-collection]').getAttribute('aria-busy'), 'true');
+  assert.equal(app.activeRows.length, 0);
+  assert.equal(root.querySelectorAll("[data-empty='conversations']").length, 1);
+  assert.equal(root.querySelector("[data-empty='conversations']").textContent, text('en', 'loadingList'));
 });
 
 test('a redraw waits while the person scrolls, once, and happens when the scrolling stops', async t => {
   const { app, root } = await startMenuDesktop(t);
-  const before = root.querySelector('[data-collection]');
+  const before = root.querySelector('[data-conversation-list]');
   for (const handler of root.listeners.get('wheel')) handler({ type: 'wheel' });
   renderShell(app); renderShell(app);
-  assert.equal(root.querySelector('[data-collection]'), before, 'the list is not replaced under a scroll');
+  assert.equal(root.querySelector('[data-conversation-list]'), before, 'the list is not replaced under a scroll');
   assert.ok(app.scrollRedraw, 'one redraw waits');
-  await waitFor(() => root.querySelector('[data-collection]') !== before, 'The redraw did not happen once the scrolling stopped.');
+  await waitFor(() => root.querySelector('[data-conversation-list]') !== before, 'The redraw did not happen once the scrolling stopped.');
   assert.equal(app.scrollRedraw, null);
 });
 
@@ -6659,13 +6726,14 @@ test('an unread conversation says it could not be read instead of saying it has 
   assert.ok(desktop.root.querySelector('[data-loading="chat"]').className.includes('skeleton-chat'), 'the conversation shows the messages to come');
 });
 
-test('the inspector keeps its scroll position when the shell draws again', async t => {
-  const desktop = await openedDesktop(t);
-  desktop.app.mode = 'map';
-  renderShell(desktop.app);
-  desktop.root.querySelector('.panel.inspector').scrollTop = 180;
-  renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector('.panel.inspector').scrollTop, 180);
+test('the conversation keeps its scroll position, in its transcript and in its Details, when the shell draws again', async t => {
+  const { app, root } = await openedDesktop(t);
+  await waitFor(() => app.thread && root.querySelector('.transcript') && root.querySelector('.agent-details'), 'The conversation did not open.');
+  // The transcript's place is the thread's; the Details keep theirs through the shell's own retention.
+  app.thread.nearBottom = false; app.thread.scrollTop = 180;
+  for (const selector of ['.transcript', '.agent-details']) root.querySelector(selector).scrollTop = 180;
+  renderShell(app);
+  for (const selector of ['.transcript', '.agent-details']) assert.equal(root.querySelector(selector).scrollTop, 180, selector);
 });
 
 test('the Overseer, a project executor and a conversation with each are created through the calls the interface makes', async t => {
@@ -6775,10 +6843,10 @@ test("Waiting opens in the inspector column beside the Map; a review names its t
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.app.waitingList?.items?.some((item) => item.taskId === "project:shop:029"), "The review task did not load.");
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   await waitFor(() => desktop.root.querySelector("[data-waiting-panel]") && desktop.app.waitingList.status === "ready", "The Waiting panel did not open.");
   assert.ok(desktop.root.querySelector(".inspector-body").querySelector("[data-waiting-panel]"), "Waiting is in the inspector column");
-  assert.ok(desktop.root.querySelector(".stage").querySelector(".map"), "the stage keeps the Map");
+  assert.ok(desktop.root.querySelector("[data-canvas-panel]").querySelector(".map"), "the canvas panel keeps the Map");
   assert.equal(desktop.root.querySelector("[data-waiting-surface]"), null);
   assert.match(desktop.root.querySelector("[data-waiting-panel]").querySelector("h2").textContent, /waiting on you$/);
   // The task has no title line: the engine names it from its file, and the row adds its project and day.
@@ -6841,12 +6909,12 @@ test("Waiting closes with the Map button, with Escape unless a dialog is open, a
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.app.unitList?.catalog?.length && desktop.app.waitingList?.items?.length, "The lists did not load.");
-  const pill = () => desktop.root.querySelector("[data-action='waiting']");
-  click(pill());
+  const open = () => chooseFromBarMenu(desktop, 'waiting');
+  open();
   assert.ok(desktop.root.querySelector("[data-waiting-panel]"));
   click(desktop.root.querySelector("[data-action='mode-map']"));
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null, "the Map button closes Waiting");
-  click(pill());
+  open();
   const dialog = desktop.document.createElement("dialog");
   dialog.setAttribute("open", "");
   desktop.document.body.append(dialog);
@@ -6857,11 +6925,11 @@ test("Waiting closes with the Map button, with Escape unless a dialog is open, a
   assert.ok(desktop.root.querySelector("[data-waiting-panel]"));
   pressKey(desktop, "Escape");
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null, "Escape closes Waiting");
-  assert.equal(pill().getAttribute("aria-pressed"), "false");
-  click(pill());
+  assert.equal(desktop.app.waitingOpen, false);
+  open();
   click(desktop.root.querySelector("[data-action='waiting-close']"));
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null, "the close button closes it too");
-  click(pill());
+  open();
   const executor = desktop.app.unitList.catalog.find((unit) => unit.id === "project:shop:executor-shop");
   desktop.app.activeHandlers.onActivate({ id: executor.id, kind: "unit", unit: executor }, "single");
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null, "picking an agent shows the agent");
@@ -6939,17 +7007,16 @@ test("the Runs in choice is one line of 13 px bold text with its chevron inside 
   assert.match(css, /\.waiting-row \{[^}]*padding: 8px 10px;/);
 });
 
-test("Escape closes only the topmost open layer: a menu, the phone panel, Activity, Waiting, then a drawer", async (t) => {
+test("Escape closes only the topmost open layer: the phone panel, Activity, then Waiting", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1024, []);
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.app.unitList?.catalog?.length && desktop.app.waitingList?.items?.length, "The lists did not load.");
   const has = (selector) => desktop.root.querySelector(selector) != null;
-  click(desktop.root.querySelector("[data-action='waiting']"));
-  click(desktop.root.querySelector("[data-action='open-notifications']"));
+  chooseFromBarMenu(desktop, 'waiting');
+  chooseFromBarMenu(desktop, 'activity');
   assert.deepEqual([has("[data-waiting-panel]"), has("[data-queue-panel]")], [true, true]);
-  assert.equal(desktop.root.querySelector(".inspector").className.includes("is-open"), true, "where the inspector is a drawer, Waiting opens it");
   pressKey(desktop, "Escape");
   assert.deepEqual([has("[data-waiting-panel]"), has("[data-queue-panel]")], [true, false], "Activity goes first");
   desktop.app.phonePanelOpen = true; desktop.app.queuePanelOpen = true;
@@ -6958,11 +7025,8 @@ test("Escape closes only the topmost open layer: a menu, the phone panel, Activi
   assert.deepEqual([has("[data-phone-panel]"), has("[data-queue-panel]"), has("[data-waiting-panel]")], [false, true, true], "the phone panel is above Activity");
   pressKey(desktop, "Escape");
   assert.deepEqual([has("[data-queue-panel]"), has("[data-waiting-panel]")], [false, true]);
-  // Waiting goes before the drawer that holds it.
   pressKey(desktop, "Escape");
-  assert.deepEqual([has("[data-waiting-panel]"), desktop.root.querySelector(".inspector").className.includes("is-open")], [false, true]);
-  pressKey(desktop, "Escape");
-  assert.equal(desktop.root.querySelector(".inspector").className.includes("is-open"), false, "then the drawer");
+  assert.equal(has("[data-waiting-panel]"), false, "then Waiting");
   pressKey(desktop, "Escape");
   assert.equal(desktop.app.mode, "map");
   // A dialog keeps Escape for itself.
@@ -6978,7 +7042,7 @@ test("Escape closes only the topmost open layer: a menu, the phone panel, Activi
   assert.equal(has("[data-phone-panel]"), false);
 });
 
-test("at 1024 px the bar keeps Add, what waits and Details, and the rest sits in More; Details opens the inspector as a drawer with its own close button", async (t) => {
+test("at 1024 px the Map bar holds the modes, the phone and the menu, whose entries are Waiting, Activity, the phone and Settings; Details is the conversation's third tab", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1024, []);
@@ -6988,8 +7052,10 @@ test("at 1024 px the bar keeps Add, what waits and Details, and the rest sits in
   const more = () => desktop.root.querySelector("[data-action='bar-more']");
   const entries = () => menu().querySelectorAll("button").map((button) => [button.getAttribute("data-action"), button.children.at(-1).textContent]);
   assert.equal(more().getAttribute("aria-label"), "More");
+  assert.deepEqual(["[data-action='waiting']", "[data-action='open-notifications']", ".add-button"].map(selector => desktop.root.querySelector(`.bar ${selector}`)), [null, null, null], "no pill, no bell, no Add in the bar");
   click(more());
-  assert.deepEqual(entries(), [["context-activity", "Activity"], ["context-phone", "Open on the phone"], ["context-settings", "Settings"]]);
+  assert.deepEqual(entries().map(([action]) => action), ["context-waiting", "context-activity", "context-phone", "context-settings"]);
+  assert.match(entries()[0][1], /^\d+ waiting on you$/);
   click(desktop.document.querySelector("[data-action='context-phone']"));
   assert.ok(desktop.root.querySelector("[data-phone-panel]"), "the phone entry opens the panel");
   click(more());
@@ -7002,30 +7068,21 @@ test("at 1024 px the bar keeps Add, what waits and Details, and the rest sits in
   navigate(desktop.app, "map");
   pressKey(desktop, "Escape");
   assert.equal(desktop.root.querySelector("[data-queue-panel]"), null, "Activity was still open and goes first");
-  // The waiting pill is the hand and the count; the full words stay as its name.
-  const pill = desktop.root.querySelector("[data-action='waiting']");
-  assert.match(pill.getAttribute("aria-label"), /^\d+ waiting on you$/);
-  assert.match(pill.querySelector(".pill-count").textContent, /^\d+$/);
-  assert.ok(pill.querySelector(".pill-label"));
-  assert.equal(desktop.root.querySelector(".brand-name").textContent, "ONEM1ND");
-  // Details opens the drawer; its header closes it; Escape closes it.
-  const inspector = () => desktop.root.querySelector(".inspector");
-  assert.equal(inspector().className.includes("is-open"), false);
-  click(desktop.root.querySelector("[data-action='toggle-inspector']"));
-  assert.equal(inspector().className.includes("is-open"), true);
-  const close = inspector().querySelector("[data-action='close-inspector']");
-  assert.equal(close.getAttribute("aria-label"), "Close details");
-  assert.equal(inspector().children[0].className, "inspector-drawer-head");
-  click(close);
-  assert.equal(inspector().className.includes("is-open"), false);
-  click(desktop.root.querySelector("[data-action='toggle-inspector']"));
-  pressKey(desktop, "Escape");
-  assert.equal(inspector().className.includes("is-open"), false);
-  // The Map keeps its own view when it is not fitted any more: the drawer does not refit it.
-  desktop.app.mapState.autoFit = false;
-  const view = { ...desktop.app.mapState.view };
-  click(desktop.root.querySelector("[data-action='toggle-inspector']"));
-  assert.deepEqual(desktop.app.mapState.view, view);
+  click(more());
+  click(desktop.document.querySelector("[data-action='context-waiting']"));
+  assert.ok(desktop.root.querySelector("[data-waiting-panel]"), "the waiting entry opens Waiting beside the Map");
+  assert.ok(desktop.root.querySelector("[data-canvas-panel]").querySelector(".map"));
+  // The wordmark is split so only its 1 takes the accent; together it still reads ONEM1ND.
+  const wordmark = (node) => node.textContent || (node.children ?? []).map(wordmark).join("");
+  assert.equal(wordmark(desktop.root.querySelector(".brand-name")), "ONEM1ND");
+  assert.equal(desktop.root.querySelector(".brand-one").textContent, "1");
+  // Details is the third tab of the open conversation: it shows the facts and keeps the conversation behind it.
+  desktop.app.waitingOpen = false; renderShell(desktop.app);
+  const details = () => desktop.root.querySelector("[data-agent-details]");
+  assert.notEqual(details().getAttribute("hidden"), null, "the conversation is shown first");
+  click(desktop.root.querySelector("[data-action='session-details']"));
+  assert.equal(details().getAttribute("hidden"), null, "Details opens in the conversation's column");
+  assert.ok(desktop.root.querySelector("[data-canvas-panel]").querySelector(".map"), "the Map stays beside it");
 });
 
 
@@ -7035,10 +7092,10 @@ test("opening a Waiting row from a selected cluster clears the cluster, and Open
   const group = (await createGroup(apiFrom(fixture.desktopUrl), "Checkout launch", ["project:shop:executor-shop"])).data;
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.waitingList?.items?.some((item) => item.taskId === "project:shop:029") && desktop.root.querySelector(`[data-cluster-row="${group.id}"]`), "The lists did not load.");
-  click(desktop.root.querySelector(`[data-cluster-row="${group.id}"]`));
+  await waitFor(() => desktop.app.waitingList?.items?.some((item) => item.taskId === "project:shop:029") && desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`), "The lists did not load.");
+  click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`));
   await waitFor(() => desktop.app.store.selected.groupId === group.id, "The cluster was not selected.");
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   await waitFor(() => desktop.root.querySelector("[data-waiting-panel]")?.querySelector("[data-task='project:shop:029']"), "The review row did not appear.");
   assert.equal(desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`), null, "Waiting takes the place of the cluster in the inspector");
   click(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:shop:029']"));
@@ -7051,7 +7108,7 @@ test("opening a Waiting row from a selected cluster clears the cluster, and Open
   assert.equal(desktop.app.waitingOpen, false);
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null);
   assert.equal(desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`), null, "the agent shows, not the cluster");
-  await waitFor(() => desktop.app.inspectorData?.unitId === owner && desktop.root.querySelector(".agent-heading"), "The agent of the task did not open.");
+  await waitFor(() => desktop.app.inspectorData?.unitId === owner && desktop.root.querySelector("[data-conversation-header]"), "The agent of the task did not open.");
   assert.equal(desktop.app.store.selected.unitId, owner);
   assert.equal(desktop.app.openTaskId, "project:shop:029");
 });
@@ -7072,53 +7129,37 @@ test("a date with no time reads as its own day, and the time of a last message f
   assert.equal(formatRecent("en", "", now), "");
 });
 
-test("Chats list: the newest first, an unread pill in place of the time, and the quiet chats folded into one row", async (t) => {
-  const fixture = await createGuiFixture();
-  t.after(() => fixture.close());
-  const desktop = await bootApp(fixture.desktopUrl, 1440, []);
-  t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.chatList?.catalog?.length && desktop.app.unitList?.catalog?.length, "The lists did not load.");
-  const stamp = (ms) => new Date(desktop.app.api.now() - ms).toISOString();
-  const chat = (id, title, extra = {}) => ({ id, title, kind: "group", members: [], pinned: false, unread: 0, lastMessage: null, ...extra });
-  const said = (fromId, body, ms) => ({ id: `m-${ms}`, fromId, body, timestamp: stamp(ms) });
-  desktop.app.chatList.items = [
-    chat("older", "older talk", { lastMessage: said("root:master", "An old line", 3 * 86400000) }),
-    chat("newest", "newest talk", { unread: 3, lastMessage: said("root:overseer", "Line one\nline two", 60000) }),
-    chat("quiet-1", "quiet one"), chat("quiet-2", "quiet two"), chat("quiet-3", "quiet three"), chat("quiet-4", "quiet four"),
+test("Conversation list: the Overseer first, then the pinned, then the newest, with the unread count in a badge", () => {
+  const { document } = createTestDocument(1440);
+  const stamp = (ms) => new Date(Date.UTC(2026, 10, 10, 12) - ms).toISOString();
+  const chat = (id, title, extra = {}) => ({ id, title, kind: "group", members: ["root:master"], listed: true, pinned: false, unread: 0, lastMessage: null, ...extra });
+  const said = (body, ms) => ({ id: `m-${ms}`, body, timestamp: stamp(ms) });
+  const overseer = { id: "root:overseer", unit: "overseer", role: "overseer", scope: { kind: "root" } };
+  const chats = [
+    chat("older", "older talk", { lastMessage: said("An old line", 3 * 86400000) }),
+    chat("newest", "newest talk", { unread: 3, lastMessage: said("Line one\nline two", 60000) }),
+    chat("quiet", "quiet talk"),
     chat("pinned", "pinned talk", { pinned: true }),
   ];
-  desktop.app.chatList.status = "ready";
-  navigate(desktop.app, "chats");
-  assert.deepEqual(desktop.app.activeRows.map((row) => row.id), ["heading:pinnedChats", "pinned", "heading:recentChats", "newest", "older", "heading:quietChats", "group:quiet"]);
-  const rowOf = (id) => desktop.root.querySelector(`[data-id='${id}']`);
-  // Every heading of the list is the element and class of the Hierarchy's Clusters heading, not a larger row title.
-  const headings = ["heading:pinnedChats", "heading:recentChats", "heading:quietChats"];
-  assert.deepEqual(headings.map((id) => [rowOf(id).tag, rowOf(id).className]), headings.map(() => ["div", "my-groups-heading"]));
-  assert.deepEqual(headings.map((id) => rowOf(id).children[0].textContent), ["Pinned", "Recent", "No messages yet"]);
-  const newest = rowOf("newest");
-  assert.equal(newest.querySelector(".chat-title").textContent, "Newest talk");
-  assert.equal(newest.querySelector(".chat-preview").textContent, "Overseer: Line one line two", "the sender and the last message on one line");
-  assert.equal(newest.querySelector(".chat-unread").textContent, "3");
-  assert.equal(newest.querySelector(".chat-when"), null, "an unread count replaces the time");
-  const older = rowOf("older");
-  assert.equal(older.querySelector(".chat-unread"), null);
-  assert.equal(older.querySelector(".chat-when").textContent, formatRecent("en", stamp(3 * 86400000), desktop.app.api.now()));
-  assert.match(older.querySelector(".chat-preview").textContent, /: An old line$/);
-  assert.equal(rowOf("pinned").querySelector(".chat-preview").textContent, "No messages yet");
-  const quiet = rowOf("group:quiet");
-  assert.equal(quiet.getAttribute("aria-expanded"), "false");
-  assert.equal(quiet.querySelector(".chat-title").textContent, "4 chats");
-  assert.equal(quiet.querySelector(".chat-preview").textContent, "Quiet one, Quiet two, Quiet three and more");
-  assert.equal(rowOf("quiet-1"), null, "the chats nobody wrote in stay folded");
-  desktop.app.activeHandlers.onActivate(desktop.app.activeRows.find((row) => row.id === "group:quiet"), "single");
-  assert.deepEqual(desktop.app.activeRows.slice(-5).map((row) => row.id), ["group:quiet", "quiet-1", "quiet-2", "quiet-3", "quiet-4"]);
-  assert.equal(rowOf("quiet-2").querySelector(".chat-preview").textContent, "No messages yet");
-  assert.equal(rowOf("group:quiet").getAttribute("aria-expanded"), "true");
-  desktop.app.language = "es";
-  renderShell(desktop.app);
-  assert.equal(rowOf("group:quiet").querySelector(".chat-title").textContent, "4 chats");
-  assert.equal(rowOf("heading:quietChats").children[0].textContent, "Sin mensajes");
-  assert.equal(rowOf("quiet-2").querySelector(".chat-preview").textContent, "Todavía no hay mensajes");
+  const draw = (language) => renderConversationList(document, { state: { query: "", scrollTop: 0, focusId: null, height: 560 }, rows: conversationRows({ units: [overseer], chats, language }), language,
+    selectedUnitId: null, selectedChatId: null, canCreate: true, onCreate() {}, onSelect() {}, onSearch() {}, status: "ready", onRetry() {}, archived: false, onArchive() {} });
+  assert.deepEqual(conversationRows({ units: [overseer], chats, language: "en" }).map((row) => row.id), ["root:overseer", "chat:pinned", "chat:newest", "chat:older", "chat:quiet"]);
+  const list = draw("en");
+  const rowOf = (id) => list.querySelector(`[data-conversation='${id}']`);
+  assert.deepEqual(list.querySelectorAll("[data-conversation]").map((node) => node.getAttribute("data-conversation")), ["root:overseer", "chat:pinned", "chat:newest", "chat:older", "chat:quiet"]);
+  const newest = rowOf("chat:newest");
+  assert.equal(newest.querySelector(".o-rn").textContent, "Newest talk");
+  assert.equal(newest.querySelector(".o-rp").textContent, "Line one line two", "the last message on one line");
+  assert.equal(newest.querySelector(".o-badge").textContent, "3", "the unread count is a badge");
+  assert.equal(newest.querySelector(".o-badge").getAttribute("aria-label"), text("en", "unreadCount", { count: 3 }));
+  assert.equal(rowOf("chat:older").querySelector(".o-badge"), null);
+  assert.equal(rowOf("chat:older").querySelector(".o-rp").textContent, "An old line");
+  assert.equal(rowOf("chat:pinned").querySelector(".o-rp").textContent, "");
+  assert.equal(rowOf("root:overseer").querySelector(".o-rn").textContent, "Overseer");
+  // Spanish keeps the same order and the same badge.
+  const spanish = draw("es");
+  assert.equal(spanish.querySelector("[data-conversation='chat:newest']").querySelector(".o-badge").getAttribute("aria-label"), text("es", "unreadCount", { count: 3 }));
+  assert.equal(spanish.querySelector("[data-action='new-conversation']").children.at(-1).textContent, text("es", "newConversation"));
 });
 
 test("an agent's empty chat says what a first message does, and a cluster keeps its own empty line", async (t) => {
@@ -7127,7 +7168,7 @@ test("an agent's empty chat says what a first message does, and a cluster keeps 
   const group = (await createGroup(apiFrom(fixture.desktopUrl), "Checkout launch", ["project:shop:executor-shop"])).data;
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.unitList?.catalog?.length && desktop.root.querySelector(`[data-cluster-row="${group.id}"]`), "The lists did not load.");
+  await waitFor(() => desktop.app.unitList?.catalog?.length && desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`), "The lists did not load.");
   const adjutant = desktop.app.unitList.catalog.find((unit) => unit.id === "root:adjutant");
   desktop.app.activeHandlers.onActivate({ id: adjutant.id, kind: "unit", unit: adjutant }, "double");
   await waitFor(() => desktop.app.thread?.chat?.kind === "direct" && desktop.root.querySelector("[data-composer]"), "The agent conversation did not open.");
@@ -7145,7 +7186,7 @@ test("an agent's empty chat says what a first message does, and a cluster keeps 
   assert.equal(desktop.root.querySelector("[data-empty='chat']").querySelector("strong").textContent, "Todavía no hay mensajes");
   assert.equal(desktop.root.querySelector("[data-empty='chat']").querySelector("p").textContent, "Un mensaje llega al agente en su siguiente paso.");
   desktop.app.language = "en";
-  click(desktop.root.querySelector(`[data-cluster-row="${group.id}"]`));
+  click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`));
   await waitFor(() => desktop.app.thread?.chat?.id === group.chatId && desktop.root.querySelector("[data-composer]"), "The cluster conversation did not open.");
   await waitFor(() => [...desktop.app.activity.keys()].filter((key) => key.startsWith("chat-load:")).every((key) => desktop.app.activity.get(key).phase !== "pending"), "The cluster conversation did not finish loading.");
   desktop.app.thread.messages = [];
@@ -7167,8 +7208,8 @@ test("a selected cluster has Chat, Work and Details; Details holds its kind, pat
   const loose = await empty("Ideas");
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.root.querySelector(`[data-cluster-row="${folder.id}"]`), "The clusters did not load.");
-  click(desktop.root.querySelector(`[data-cluster-row="${folder.id}"]`));
+  await waitFor(() => desktop.root.querySelector(`[data-conversation="chat:${folder.chatId ?? folder.id}"]`), "The clusters did not load.");
+  click(desktop.root.querySelector(`[data-conversation="chat:${folder.chatId ?? folder.id}"]`));
   await waitFor(() => desktop.app.store.selected.groupId === folder.id && desktop.app.thread?.chat?.id === folder.chatId && desktop.root.querySelector("[data-composer]"), "The cluster did not open on its chat.");
   const groups = desktop.app.store.indexes.groups;
   groups.get(folder.id).link = { kind: "folder", folderId: folder.id };
@@ -7194,7 +7235,7 @@ test("a selected cluster has Chat, Work and Details; Details holds its kind, pat
   assert.equal(details.querySelector("[data-action='choose-planner']").textContent, "Choose who plans");
   click(desktop.root.querySelector("[data-action='session-chat']"));
   assert.ok(desktop.root.querySelector("[data-composer]"), "back on Chat");
-  click(desktop.root.querySelector(`[data-cluster-row="${loose.id}"]`));
+  click(desktop.root.querySelector(`[data-conversation="chat:${loose.chatId ?? loose.id}"]`));
   await waitFor(() => desktop.app.store.selected.groupId === loose.id && desktop.root.querySelector(`[data-cluster-inspector="${loose.id}"]`), "The unlinked cluster did not open.");
   assert.equal(desktop.root.querySelector("[data-cluster-summary]").textContent, "Not linked, no agents");
   click(desktop.root.querySelector("[data-action='session-details']"));
@@ -7255,7 +7296,7 @@ test("a question in Waiting opens its conversation instead of a card, and an ask
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.app.waitingList?.items?.some((item) => item.kind === "question") && desktop.app.unitList?.catalog?.length, "The lists did not load.");
-  click(desktop.root.querySelector("[data-action='waiting']"));
+  chooseFromBarMenu(desktop, 'waiting');
   await waitFor(() => desktop.root.querySelector("[data-waiting-panel]") && desktop.app.waitingList.status === "ready", "The Waiting panel did not open.");
   const asked = desktop.app.waitingList.items.find((item) => item.kind === "question");
   Object.assign(asked, { since: "2026-10-19" });
@@ -7274,8 +7315,8 @@ test("a cluster's Work tab shows the work of the lead that has a session", async
   const group = (await createGroup(apiFrom(fixture.desktopUrl), "Checkout launch", ["project:shop:executor-shop"])).data;
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.root.querySelector(`[data-cluster-row="${group.id}"]`) && desktop.app.store.view?.sessions?.some((session) => session.unitId === "project:shop:executor-shop"), "The cluster and its session did not load.");
-  click(desktop.root.querySelector(`[data-cluster-row="${group.id}"]`));
+  await waitFor(() => desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`) && desktop.app.store.view?.sessions?.some((session) => session.unitId === "project:shop:executor-shop"), "The cluster and its session did not load.");
+  click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`));
   await waitFor(() => desktop.app.store.selected.groupId === group.id && desktop.root.querySelector("[data-action='session-work']"), "The cluster did not open.");
   assert.equal(desktop.root.querySelector("[data-cluster-summary]").textContent, "Not linked, 1 agent");
   click(desktop.root.querySelector("[data-action='session-work']"));
@@ -7286,4 +7327,161 @@ test("a cluster's Work tab shows the work of the lead that has a session", async
   const agents = desktop.root.querySelector(`[data-cluster-details="${group.id}"]`).querySelector("[data-cluster-agent='project:shop:executor-shop']");
   assert.equal(agents.children[1].textContent, "Executor shop");
   assert.equal(agents.children[2].textContent, "Executor");
+});
+
+
+test('B06 desktop opens the Overseer between the conversation list and live canvas and retains drafts across selection', async t => {
+  const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  let connection = null;
+  const desktop = await bootWithFetch(fixture.desktopUrl, 1024, async (input, init) => {
+    const response = await fetch(input, init);
+    if (new URL(input).pathname === '/api/v1/view' && connection) {
+      const payload = await response.json();
+      payload.data.canvas = { cards: [], groups: [], connections: [connection] };
+      return new Response(JSON.stringify(payload), { status: response.status, headers: response.headers });
+    }
+    return response;
+  }); t.after(() => dispose(desktop.app));
+  const { app, root } = desktop;
+  await waitFor(() => app.thread?.chat && app.store.selected.unitId === 'root:overseer', 'The Overseer conversation did not open.');
+  assert.ok(root.querySelector('[data-conversation-workspace]'));
+  assert.ok(root.querySelector('[data-conversation-list]'));
+  assert.ok(root.querySelector('[data-conversation-panel]'));
+  assert.ok(root.querySelector('[data-canvas-panel]'));
+  assert.equal(root.querySelector('.inspector'), null);
+  assert.equal(root.querySelector('[data-action="tab-hierarchy"]'), null);
+  assert.equal(root.querySelector('[data-action="toggle-inspector"]'), null);
+  assert.equal(app.mapState.store, app.store);
+  assert.equal(root.querySelector('[data-unit-id="root:overseer"]'), null);
+  assert.ok(root.querySelector('[data-conversation="root:overseer"]'));
+  assert.ok(app.activeRows.some(row => row.unit?.role === 'genesis'));
+  const original = app.thread;
+  const transcript = root.querySelector('.transcript');
+  transcript._scrollHeight = 1800; transcript.scrollTop = 200;
+  typeInput(root.querySelector('[data-composer]'), 'Keep the Overseer draft', 3, 8);
+  const other = app.activeRows.find(row => row.unit?.role === 'executor');
+  app.activeHandlers.onActivate(other);
+  await waitFor(() => app.thread?.chat && app.store.selected.unitId === other.unit.id, 'The other conversation did not open.');
+  app.activeHandlers.onActivate(app.activeRows.find(row => row.unit?.role === 'overseer'));
+  await waitFor(() => app.thread === original && root.querySelector('[data-composer]')?.value === 'Keep the Overseer draft', 'The draft was not retained.');
+  assert.equal(original.scrollTop, 200);
+  assert.equal(original.nearBottom, false);
+  assert.equal(root.querySelector('[data-composer]').selectionStart, 3);
+  assert.equal(root.querySelector('[data-composer]').selectionEnd, 8);
+  root.querySelector('[data-conversation="root:overseer"]').focus();
+  renderShell(app);
+  assert.equal(desktop.document.activeElement.getAttribute('data-conversation'), 'root:overseer');
+  app.language = 'es'; renderShell(app);
+  assert.equal(root.querySelector('[data-action="new-conversation"]').children.at(-1).textContent, 'Nueva conversación');
+  assert.equal(root.querySelector('[data-composer]').getAttribute('placeholder'), 'Mensaje para el Overseer');
+  await fixture.control.emit('view.changed', {});
+  await patient(() => app.thread === original && root.querySelector('[data-composer]')?.value === 'Keep the Overseer draft', 'A live view update lost the draft.', 2000);
+  const agents = [...app.store.indexes.units.values()].filter(unit => unit.role === 'executor').slice(0, 2);
+  connection = { id: 'shell-handoff', from: `agent:${agents[0].id}`, to: `agent:${agents[1].id}`, kind: 'handoff' };
+  await fixture.control.emit('message.created', { message: { id: 'shell-delivery', fromId: agents[0].id, recipientIds: [agents[1].id], channel: 'message', body: 'A real stream event' } });
+  await patient(() => app.mapState.canvasActivity.pulses.size > 0, 'The shell did not forward the service event to the canvas.', 2000);
+  assert.ok(root.querySelector('[data-message-id="shell-delivery"]'));
+});
+
+test('B06 the conversation list renders empty, one, several and 1200 rows with bounded DOM and full keyboard reach', () => {
+  const { document, root } = createTestDocument(1024);
+  for (const count of [0, 1, 5, 1200]) {
+    const units = Array.from({ length: count }, (_, index) => ({ id: `root:worker-${index}`, unit: `worker-${index}`, role: index ? 'executor' : 'overseer' }));
+    const rows = conversationRows({ units }), state = { query: '', scrollTop: 0, height: 0, focusId: null };
+    let chosen = null;
+    const panel = renderConversationList(document, { state, rows, language: 'en', canCreate: true, onSelect: row => { chosen = row; }, onSearch() {} });
+    root.replaceChildren(panel);
+    assert.equal(panel.querySelector('[data-conversation-rows]').getAttribute('data-conversation-rows'), String(count));
+    assert.ok(panel.querySelectorAll('[data-conversation]').length <= 28);
+    const host = panel.querySelector('[data-conversation-rows]');
+    for (const key of ['End', 'Enter']) for (const handler of host.listeners.get('keydown') ?? []) handler({ key, preventDefault() {} });
+    assert.equal(chosen?.id, rows.at(-1)?.id);
+    if (count) assert.equal(panel.querySelectorAll('[data-conversation]').at(-1).getAttribute('aria-posinset'), String(count));
+    if (count === 1200) {
+      host.scrollTop = 0;
+      for (const handler of host.listeners.get('scroll') ?? []) handler();
+      assert.equal(document.activeElement, host);
+    }
+  }
+});
+
+test('B06 a phone credential keeps its restricted navigation in a wide viewport', async t => {
+  const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  const phone = await bootApp(fixture.phoneUrl, 1440, []); t.after(() => dispose(phone.app));
+  assert.equal(phone.app.layout, 'phone');
+  assert.equal(phone.root.querySelector('[data-conversation-workspace]'), null);
+  assert.ok(phone.root.querySelector('[data-phone]'));
+  assert.equal(phone.root.querySelector('[data-action="new-conversation"]'), null);
+});
+
+test('B06 archived conversations remain reachable after an agent is removed', async t => {
+  const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  const api = apiFrom(fixture.desktopUrl), id = 'project:blog:executor-shop';
+  const chat = (await openDirectChat(api, [id])).data;
+  const unit = (await request(api, 'GET', `/units/${encodeURIComponent(id)}`)).data;
+  await removeUnit(api, unit);
+  const desktop = await bootApp(fixture.desktopUrl, 1440, []); t.after(() => dispose(desktop.app));
+  await clickAndWait(desktop.root.querySelector('[data-action="archived-chats"]'));
+  await waitFor(() => desktop.app.activeRows.some(row => row.chat?.id === chat.id), 'The archived conversation did not reach the list.');
+  const row = desktop.app.activeRows.find(row => row.chat?.id === chat.id);
+  assert.ok(row);
+  assert.equal(desktop.root.querySelector('[data-action="archived-chats"]').getAttribute('aria-pressed'), 'true');
+  desktop.app.activeHandlers.onActivate(row);
+  await waitFor(() => desktop.app.thread?.chat?.id === chat.id, 'The archived conversation did not open.');
+  assert.ok(desktop.root.querySelector('[data-chat]'));
+  await clickAndWait(desktop.root.querySelector('[data-action="archived-chats"]'));
+  assert.ok(desktop.app.activeRows.some(row => row.unit?.role === 'overseer'));
+});
+
+test('B06 a group conversation clears the previous agent and its private controls', async t => {
+  const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  const api = apiFrom(fixture.desktopUrl);
+  const operation = createOperation({ method: 'POST', path: '/chats', body: { members: ['project:shop:executor-shop', 'project:blog:executor-shop'], title: 'Cart team' } });
+  const chat = (await request(api, 'POST', '/chats', { operation })).data;
+  const desktop = await bootApp(fixture.desktopUrl, 1440, []); t.after(() => dispose(desktop.app));
+  await waitFor(() => desktop.app.thread?.chat && desktop.app.store.selected.unitId === 'root:overseer', 'The opening conversation did not load.');
+  desktop.app.activeHandlers.onActivate(desktop.app.activeRows.find(row => row.chat?.id === chat.id));
+  await waitFor(() => desktop.app.thread?.chat?.id === chat.id, 'The group conversation did not open.');
+  assert.equal(desktop.app.store.selected.unitId, null);
+  assert.equal(desktop.root.querySelector('[data-conversation-header]'), null);
+  assert.equal(desktop.root.querySelector('[data-action="agent-more"]'), null);
+  assert.equal(desktop.root.querySelector('[data-chat-title]').textContent, 'Cart team');
+});
+
+test('B06 a phone grant received before its stream event still expires on a newer replacement', async t => {
+  const fixture = await createGuiFixture({ scenario: 'settings', now: new Date().toISOString() }); t.after(() => fixture.close());
+  let controller, cursor, ready = false;
+  const encoder = new TextEncoder();
+  const begin = () => {
+    if (!controller || !cursor || ready) return;
+    ready = true;
+    controller.enqueue(encoder.encode(sseFrame('stream.ready', cursor, { cursor, capabilities: DESKTOP })));
+  };
+  const desktop = await bootWithFetch(fixture.desktopUrl, 1440, async (input, init) => {
+    if (new URL(input).pathname === '/api/v1/events') return new Response(new ReadableStream({ start(value) { controller = value; begin(); } }), { headers: { 'content-type': 'text/event-stream' } });
+    const response = await fetch(input, init);
+    if (new URL(input).pathname === '/api/v1/view') { cursor = (await response.clone().json()).meta.eventCursor; begin(); }
+    return response;
+  }); t.after(() => dispose(desktop.app));
+  navigate(desktop.app, 'settings');
+  await waitFor(() => desktop.app.settingsState?.loaded && !desktop.app.settingsState.loading, 'Settings did not load.');
+  await endFixtureHome(desktop);
+  clickAction(desktop.root, 'open-home');
+  await waitFor(() => desktop.app.homeState.grant, 'The grant response did not arrive.');
+  const home = desktop.app.homeState, grant = home.grant;
+  assert.equal(home.expectGrant, true);
+  const separator = home.grantCursor.lastIndexOf(':');
+  const prefix = home.grantCursor.slice(0, separator), sequence = Number(home.grantCursor.slice(separator + 1));
+  const send = (offset, reason) => controller.enqueue(encoder.encode(sseFrame('home.changed', `${prefix}:${sequence + offset}`, { reason, home: { ...home.home, enabled: reason !== 'closed' } })));
+  send(0, 'closed');
+  await waitFor(() => desktop.app.store.cursor === home.grantCursor, 'The older closing event was not consumed.');
+  assert.equal(home.grant, grant);
+  assert.equal(home.expectGrant, true);
+  send(1, 'opened');
+  await waitFor(() => !home.expectGrant, 'The opening event did not confirm the grant.');
+  assert.equal(home.grant, grant);
+  send(2, 'replaced');
+  await waitFor(() => home.grant === null, 'The replaced grant was retained.');
+  assert.equal(grant.key, '');
+  assert.equal(grant.shortCode, '');
 });

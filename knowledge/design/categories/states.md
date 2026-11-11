@@ -1,6 +1,6 @@
 # States
 
-Every state a surface can reach besides the populated one: empty, loading, error, success, disabled, first use, not found. The inventory runs in [interface-states](../protocols/interface-states.md).
+Every state a surface can reach besides the populated one: empty, loading, error, success, disabled, first use, model output, not found. The inventory runs in [interface-states](../protocols/interface-states.md).
 
 ## Empty
 
@@ -87,6 +87,14 @@ Options:
 - **A one-time hint** on a new feature, remembered once dismissed.
 
 Open: [states.md, Onboarding](../states.md#onboarding); [ux-laws.md, Time and memory of the flow](../ux-laws.md#time-and-memory-of-the-flow).
+
+## Model output
+
+Applies when: a surface shows a model's answers, such as an assistant, a chat or a generated draft.
+
+Build: A conversation that starts from a few suggested requests, shows the model's steps while it works, streams into a block that grows downward only, opens citations from their marker and asks before changing the person's things.
+
+Open: [states.md, Model output](../states.md#model-output); [states.md, Loading](../states.md#loading).
 
 ## Not found
 

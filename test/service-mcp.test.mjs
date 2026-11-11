@@ -1,3 +1,4 @@
+import './relay-local-state.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
@@ -32,10 +33,53 @@ async function boot(t) {
   return { core, token: agent.token, desktop: local.json.data.token, port: core.http.port };
 }
 
+test('creation tools advertise bounded inputs, stable request identities and reject forged actor fields', async () => {
+  const schemas = toolSchemas();
+  for (const name of ['conversation_create', 'canvas_group_create']) {
+    const schema = schemas.find(tool => tool.name === name).inputSchema;
+    assert.ok(schema.required.includes('requestId'));
+    assert.equal(schema.properties.position.properties.x.maximum, 100000);
+    assert.equal(schema.additionalProperties, false);
+    const argumentsValue = { requestId: randomUUID(), ...(name === 'conversation_create' ? { templateId: 'helper' } : { title: 'Team', members: [] }) };
+    for (const extra of [{ unitId: 'root:overseer' }, { machine: 'REMOTE' }, { scope: 'root' }, { position: { x: 0, y: 0, z: 0 } }]) {
+      const result = await dispatch({}, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { ...argumentsValue, ...extra } } });
+      assert.equal(result.error.code, -32602);
+    }
+  }
+});
+
+test('MCP note reads are actor-bound and expose only attached context until disconnect', async t => {
+  const fixture = await makeCoreFixture(); t.after(() => dispose(fixture));
+  const { createCanvasCard } = await import('../engine/service/canvas.mjs');
+  const { createCanvasConnection, removeCanvasConnection } = await import('../engine/service/canvas-connections.mjs');
+  const { bindLaunchScope, prepareLaunchScope } = await import('../engine/service/file-access.mjs');
+  const desktop = { paths: fixture.paths, store: fixture.store, now: () => fixture.clock.now, principal: { audience: 'desktop', unitId: 'root:master' },
+    ownedPids: new Set([4242]), adapters: { codex: { confirm: async () => true } } };
+  await mkdir(path.join(fixture.paths.mind, 'user/state'), { recursive: true });
+  await writeFile(path.join(fixture.paths.mind, 'user/state/one.md'), 'unit: one\nunit-id: root:one\nrole: executor\nstate: in\nmachine: DESKTOP\n\n');
+  const note = await createCanvasCard(desktop, { kind: 'note', title: 'Attached', text: 'Attached note context.' });
+  const privateNote = await createCanvasCard(desktop, { kind: 'note', title: 'Private', text: 'Unattached secret context.' });
+  const edge = await createCanvasConnection(desktop, { from: 'agent:root:one', to: note.ref, kind: 'context' });
+  const prepared = await prepareLaunchScope(desktop, { id: randomUUID(), unitId: 'root:one' }), sessionId = randomUUID();
+  await bindLaunchScope(desktop, prepared.scope, { sessionId, client: 'codex', nativeSessionId: 'owned' }, 4242);
+  const agent = { ...desktop, principal: { audience: 'agent', unitId: 'root:one', sessionId } };
+  const invoke = (name, args) => dispatch(agent, { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } });
+  const listed = await invoke('canvas_context', {});
+  assert.equal(listed.result.isError, false); assert.equal(JSON.stringify(listed).includes(note.id), true);
+  assert.equal(JSON.stringify(listed).includes(privateNote.id), false); assert.equal(JSON.stringify(listed).includes(note.text), false);
+  const opened = await invoke('canvas_note_read', { noteId: note.id });
+  assert.equal(JSON.parse(opened.result.content[0].text).data.text, note.text);
+  const forbidden = await invoke('canvas_note_read', { noteId: privateNote.id });
+  assert.equal(forbidden.result.isError, true); assert.equal(JSON.stringify(forbidden).includes(privateNote.text), false);
+  assert.equal((await invoke('canvas_note_read', { noteId: note.id, unitId: 'root:two' })).error.code, -32602);
+  await removeCanvasConnection(desktop, edge.id, { expectedRevision: edge.revision });
+  assert.equal((await invoke('canvas_note_read', { noteId: note.id })).result.isError, true);
+});
+
 test('HTTP MCP accepts only the pinned protocol and lists the editor tools', async (t) => {
   const { port, token, desktop } = await boot(t);
   // Editor, session and actor-bound filesystem/Git tools share the pinned protocol.
-  assert.equal(toolSchemas().length, 27);
+  assert.equal(toolSchemas().length, 31);
   assert.equal(toolSchemas().filter(tool => tool.name.startsWith('plan_')).length, 9);
   assert.equal(toolSchemas().filter((tool) => /^(blueprint|void)_/.test(tool.name)).length, 10);
   assert.deepEqual(Object.keys(toolSchemas().find((tool) => tool.name === 'session_open').inputSchema.properties), ['client', 'machine', 'unitId', 'runMode', 'taskId', 'requestId']);
@@ -309,7 +353,7 @@ test('legacy MCP tools cannot cross the credential unit', async (t) => {
     headers,
     body: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'history', arguments: {} } },
   });
-  assert.equal(own.json.result.isError, false);
+  assert.equal(own.json.result.isError, false, JSON.stringify(own.json));
   const ownHistory = JSON.parse(own.json.result.content[0].text).data;
   assert.equal(ownHistory.messages.some((message) => message.body === 'visible to one\n' || message.body === 'visible to one'), true);
   assert.equal(JSON.stringify(ownHistory).includes('secret body of two'), false);
@@ -390,7 +434,7 @@ test('the link tool runs through the service: its receipt replays the code and a
   };
   const requestId = randomUUID();
   const made = await tool(one, 'link', { requestId });
-  assert.equal(made.failed, false);
+  assert.equal(made.failed, false, JSON.stringify(made.data));
   const link = made.data.data;
   assert.match(link.code, /^[2-9A-HJ-NP-Z]{5}$/);
   assert.equal((await tool(one, 'link', { requestId })).data.data.code, link.code, 'the receipt replays the same code');

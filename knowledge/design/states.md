@@ -58,3 +58,16 @@ A message that appears without the person moving focus is announced from a regio
 - **Show rather than tell**, inside the real product rather than a separate tutorial mode, one thing at a time, with a visible skip.
 - **Tours are short**: three or four steps on the first opening of a section, the rest behind a More control that continues the tour, skippable and replayable.
 - **What was seen is remembered.** A dismissed tip never returns, and a returning person is never onboarded again.
+
+## Model output
+
+Criteria for a surface that shows a model's answers, such as an assistant or a chat, to weigh in context rather than apply by rule.
+
+- **Recognition over recall.** An empty conversation offers a few starting requests to tap, written for this product, instead of a blank field alone.
+- **The work is visible.** While the model works, the steps it takes show as they happen, such as the sources read or the tool in use, so a longer wait reads as effort. Progress stays honest, as in Loading.
+- **Streaming never moves the layout.** Text arrives token by token into a block that grows downward only; nothing above it shifts, and the view does not jump while the person reads.
+- **Citations open from their marker.** A source opens as a popover grown from the number that cites it, as in [animation.md](animation.md#patterns-by-purpose), Origin, and hovering or focusing either the marker or the source highlights the other, with the passage it supports.
+- **The model asks before it changes the person's things.** It may suggest anything; an edit to the person's data, files or settings waits for a yes, and the yes shows what will change.
+- **The person's own actions are optimistic**: a sent message, a like or a save follows the optimistic update with rollback in [the states category](categories/states.md#loading).
+
+Source: Tom's note on the reel "8 design techniques for an AI chat" (https://www.instagram.com/reel/DffBKUZhy6B/) and the streaming item of "31 performance improvements" (https://www.instagram.com/reel/DfX019kJu7z/), 2026-11-10.

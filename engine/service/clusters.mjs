@@ -7,7 +7,7 @@ import { checkRevision, commitChange, prepareChangeUndo, readBytes, recoverTrans
 import { editChatMetadata, groupChatBytes, projectChatBytes } from './chats.mjs';
 import { projectGroup, groupTitle, groupMembers } from './groups.mjs';
 import { readCollection, readProjection, readSessions } from './projection.mjs';
-import { readUnitStates, stateHeader } from './state.mjs';
+import { readUnitStates, stateHeader, stateUnitId } from './state.mjs';
 import { parseRoutes } from '../relay/store.mjs';
 import { directoryIdentity, pathKey, readRepositoryIdentity } from './cluster-git.mjs';
 import { clusterMembers } from './cluster-policy.mjs';
@@ -26,6 +26,26 @@ export function clusterOwner(context, machine, { write = false } = {}) {
   validateMachineName(machine);
   if (machine !== context.paths.machine || (context.settingsOwner ?? context).active === false) fail(409, 'machine_unavailable', 'The selected cluster owner is unavailable.');
   if (write && context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may change clusters.');
+}
+// The one rule for a workspace assignment: the assigned cluster is a cluster the agent belongs to. An assignment naming a cluster the
+// agent has left is stale, and a stale one counts as no assignment. Memberships in further clusters, linked ones included, are allowed.
+export function workspaceAssignment(assigned, memberships) {
+  if (!assigned) return 'none';
+  return memberships.some(cluster => !cluster.deleted && cluster.id === assigned) ? 'complete' : 'stale';
+}
+function withoutHeader(source, name) {
+  const text = source.toString('utf8'), end = text.search(/\r?\n\r?\n/), head = end < 0 ? text : text.slice(0, end), rest = end < 0 ? '' : text.slice(end);
+  return Buffer.from(head.split(/\r?\n/).filter(line => !line.startsWith(`${name}:`)).join(head.includes('\r\n') ? '\r\n' : '\n') + rest);
+}
+// Leaving a cluster clears the choice of it in the state of each agent of this machine, in the same transaction as the membership.
+async function prepareAssignmentClears(context, clusterId, clustersAfter) {
+  const entries = [];
+  for (const state of await readUnitStates(context)) {
+    if (stateHeader(state.bytes, 'cluster-id') !== clusterId || stateHeader(state.bytes, 'machine') !== context.paths.machine) continue;
+    if (workspaceAssignment(clusterId, clustersAfter.filter(cluster => cluster.members.includes(state.id))) !== 'stale') continue;
+    entries.push(clusterEntry(context, state.relative, state.bytes, withoutHeader(state.bytes, 'cluster-id')));
+  }
+  return entries;
 }
 export function validateClusterLink(link) {
   if (!link || typeof link !== 'object' || Array.isArray(link)) fail(422, 'invalid_link', 'A cluster link is required.');
@@ -150,7 +170,8 @@ export async function patchCluster(context, id, input) {
     if (!beforeChat || revisionOf(beforeChat) !== current.record.chatRevision) fail(409, 'chat_changed', 'The linked chat changed.');
     const afterChat = editChatMetadata(beforeChat, { title: record.title, members: ['root:master', ...record.members].sort() });
     const after = bytes({ ...record, chatRevision: revisionOf(afterChat) }), cluster = projectGroup(after, id);
-    await commitChange(context, { id: randomUUID(), entries: [clusterEntry(context, current.relative, current.bytes, after), clusterEntry(context, relative, beforeChat, afterChat)],
+    const clears = await prepareAssignmentClears(context, id, (await rawClusters(context)).map(item => item.cluster.id === id ? cluster : item.cluster));
+    await commitChange(context, { id: randomUUID(), entries: [clusterEntry(context, current.relative, current.bytes, after), clusterEntry(context, relative, beforeChat, afterChat), ...clears],
       events: [...clusterEvents(cluster), { name: 'chat.changed', chatId: id, data: { chat: projectChatBytes(afterChat, id) } }], response: { status: 200, body: cluster } });
     const { refreshClusterProjects } = await import('./settings.mjs');
     await refreshClusterProjects(context);
@@ -167,7 +188,8 @@ export async function prepareClusterRemoval(context, id, expectedRevision) {
   if (!beforeChat || revisionOf(beforeChat) !== current.record.chatRevision) fail(409, 'chat_changed', 'The linked chat changed.');
   const afterChat = editChatMetadata(beforeChat, { listed: false, archived: true });
   const after = bytes({ ...current.record, deleted: true, chatRevision: revisionOf(afterChat) });
-  return { entries: [clusterEntry(context, current.relative, current.bytes, after), clusterEntry(context, relative, beforeChat, afterChat)],
+  const clears = await prepareAssignmentClears(context, id, records.map(item => item.cluster.id === id ? { ...item.cluster, deleted: true } : item.cluster).filter(cluster => !cluster.deleted));
+  return { entries: [clusterEntry(context, current.relative, current.bytes, after), clusterEntry(context, relative, beforeChat, afterChat), ...clears],
     events: [...clusterEvents(projectGroup(after, id)), { name: 'chat.changed', chatId: id, data: { chat: projectChatBytes(afterChat, id) } }],
     undoEvents: [...clusterEvents(current.cluster), { name: 'chat.changed', chatId: id, data: { chat: projectChatBytes(beforeChat, id) } }] };
 }
@@ -188,8 +210,29 @@ export async function clusterChoices(context, unitId) {
   const state = (await readUnitStates(context)).find(item => item.id === unitId);
   if (!state || unitId === 'root:master' || stateHeader(state.bytes, 'removed') === 'true') return { clusterId: null, choices: [], ambiguous: false };
   const choices = (await rawClusters(context)).filter(item => !item.cluster.deleted && item.cluster.members.includes(unitId)).map(item => item.cluster.id).sort();
-  const assigned = stateHeader(state.bytes, 'cluster-id');
-  return { clusterId: choices.includes(assigned) ? assigned : choices.length === 1 ? choices[0] : null, choices, ambiguous: choices.length > 1 && !choices.includes(assigned) };
+  // A header naming a cluster the agent is not in reads as absent.
+  const named = stateHeader(state.bytes, 'cluster-id'), assigned = choices.includes(named) ? named : null;
+  return { clusterId: assigned ?? (choices.length === 1 ? choices[0] : null), choices, ambiguous: choices.length > 1 && assigned === null };
+}
+
+export async function prepareWorkspaceMembership(context, unitId, clusterId) {
+  const entries = [], events = [];
+  for (const current of await rawClusters(context)) {
+    if (current.cluster.deleted || current.cluster.id !== clusterId && current.cluster.link.kind === 'none') continue;
+    const members = current.cluster.members.filter(id => id !== unitId);
+    if (current.cluster.id === clusterId) members.push(unitId);
+    members.sort();
+    if (canonicalJson(members) === canonicalJson(current.cluster.members)) continue;
+    if (members.length > 255) fail(422, 'invalid_members', 'A cluster can include at most 255 agents.');
+    const relative = `user/relay/chats/${current.cluster.id}/chat.md`, beforeChat = await readBytes(context.store, absolute(context, relative));
+    if (!beforeChat || revisionOf(beforeChat) !== current.record.chatRevision) fail(409, 'chat_changed', 'The linked chat changed.');
+    const afterChat = editChatMetadata(beforeChat, { members: ['root:master', ...members].sort() });
+    const after = bytes({ ...current.record, members, chatRevision: revisionOf(afterChat) });
+    entries.push(clusterEntry(context, current.relative, current.bytes, after), clusterEntry(context, relative, beforeChat, afterChat));
+    events.push(...clusterEvents(projectGroup(after, current.cluster.id)),
+      { name: 'chat.changed', chatId: current.cluster.id, data: { chat: projectChatBytes(afterChat, current.cluster.id) } });
+  }
+  return { entries, events };
 }
 
 // Shared identities are journaled with their chats; absolute directories exist only in this owner's ledger.
@@ -336,4 +379,44 @@ export async function validateClusterBundle(context, incoming) {
     else records.set(id, projectGroup(item.bytes, id));
   }
   assertTree([...records.values()]);
+}
+
+export async function validateWorkspaceBundle(context, incoming, machine = null) {
+  const relevant = incoming.filter(item => item.target?.kind === 'mind' && (/^user\/(?:state|(?:projects|envs)\/[^/]+\/state)\/[^/]+\.md$/.test(item.target.path)
+    || /^user\/gui\/groups\/[a-f0-9-]{36}\.json$/.test(item.target.path)));
+  if (!relevant.length) return;
+  const states = new Map((await readUnitStates(context)).map(state => [state.id, state]));
+  const currentClusters = await rawClusters(context);
+  const clusters = new Map(currentClusters.map(item => [item.cluster.id, item.cluster]));
+  const changed = new Set();
+  for (const item of relevant) {
+    if (item.target.path.startsWith('user/gui/groups/')) {
+      const id = path.posix.basename(item.target.path, '.json');
+      if (item.deleted) clusters.delete(id);
+      else clusters.set(id, projectGroup(item.bytes, id));
+      continue;
+    }
+    if (item.deleted || !item.bytes) continue;
+    const id = stateUnitId(item.bytes, item.target.path), before = states.get(id);
+    if (before && (stateHeader(before.bytes, 'cluster-id') !== stateHeader(item.bytes, 'cluster-id')
+      || stateHeader(before.bytes, 'workspace-revision') !== stateHeader(item.bytes, 'workspace-revision'))) {
+      if (machine !== null && (stateHeader(before.bytes, 'machine') !== machine || stateHeader(item.bytes, 'machine') !== machine)) fail(422, 'invalid_record_owner', 'Only the owning machine may reassign a workspace.');
+      changed.add(id);
+    }
+    states.set(id, { id, bytes: item.bytes });
+  }
+  for (const state of states.values()) {
+    if (!changed.has(state.id) && !stateHeader(state.bytes, 'workspace-revision') || stateHeader(state.bytes, 'removed') === 'true') continue;
+    const memberships = [...clusters.values()].filter(cluster => !cluster.deleted && cluster.members.includes(state.id));
+    // A new assignment must be complete; one the owner left behind by removing the agent from its cluster is stale and counts as none.
+    if (changed.has(state.id) && workspaceAssignment(stateHeader(state.bytes, 'cluster-id'), memberships) === 'stale') fail(422, 'invalid_workspace', 'A workspace assignment requires its complete membership bundle.');
+    for (const item of relevant.filter(item => item.target.path.startsWith('user/gui/groups/') && !item.deleted)) {
+      const after = projectGroup(item.bytes, path.posix.basename(item.target.path, '.json'));
+      const before = currentClusters.find(record => record.cluster.id === after.id)?.cluster;
+      if (Boolean(before?.members.includes(state.id)) === after.members.includes(state.id)) continue;
+      const relative = `user/relay/chats/${after.id}/chat.md`;
+      const chat = incoming.findLast(entry => entry.target?.kind === 'mind' && entry.target.path === relative);
+      if (!chat?.bytes || chat.deleted || revisionOf(chat.bytes) !== JSON.parse(item.bytes).chatRevision) fail(422, 'invalid_workspace', 'Workspace memberships and their chats must change together.');
+    }
+  }
 }

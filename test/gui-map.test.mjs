@@ -27,10 +27,42 @@ import {
   renderMap,
   requestConnect,
   resetZoom,
+  applyCanvasEvent,
   wheelZoom,
 } from "../gui/app/map.mjs";
 import { clusterCamera } from '../gui/app/cluster-geometry.mjs';
 import { buildHierarchy, flattenVisibleHierarchy, unitRoleName } from '../gui/app/hierarchy.mjs';
+import { createApi } from '../gui/app/api.mjs';
+import { applyEvent, createStore, loadResource, loadSnapshot, setDraft } from '../gui/app/state.mjs';
+
+test('canvas invalidation preserves note drafts, marks remote conflicts and separates visual frames from chat groups', async () => {
+  const card = { id: 'one', ref: 'note:one', text: 'First', revision: 'first' };
+  let canvas = { cards: [card], groups: [{ id: 'frame', members: [card.ref] }] };
+  const calls = [];
+  const api = createApi({ location: { origin: 'http://127.0.0.1', hash: '' }, fetch: async url => {
+    calls.push(new URL(url).pathname);
+    return new Response(JSON.stringify({ contract: 'hivem1nd-gui-v3', data: new URL(url).pathname.endsWith('/canvas') ? canvas : { canvas, groups: [{ id: 'chat-group' }] }, meta: { requestId: 'fixture', readAt: '2026-10-10T12:00:00.000Z', eventCursor: 'fixture:1', sync: 'local' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  } });
+  api.token = 'fixture';
+  const store = createStore();
+  await loadSnapshot(store, api);
+  assert.equal(store.indexes.canvasGroups.has('frame'), true);
+  assert.equal(store.indexes.groups.has('frame'), false);
+  assert.equal(store.indexes.groups.has('chat-group'), true);
+  setDraft(store, card.ref, 'Local note draft');
+  canvas = { ...canvas, cards: [{ ...card, text: 'Remote', revision: 'second' }] };
+  await applyEvent(store, api, { name: 'view.changed', envelope: { data: { collections: ['canvas'] } } });
+  assert.equal(store.drafts.get(card.ref), 'Local note draft');
+  assert.equal(store.conflicts.get(card.ref).revision, 'second');
+  store.mode = 'paged';
+  canvas = { cards: [], groups: [] };
+  await applyEvent(store, api, { name: 'view.changed', envelope: { data: { collections: ['canvas'] } } });
+  assert.equal(calls.at(-1), '/api/v1/canvas');
+  assert.deepEqual(store.conflicts.get(card.ref), { revision: null, deleted: true });
+  assert.equal(store.drafts.get(card.ref), 'Local note draft');
+  await loadResource(store, api, '/canvas', 'canvas');
+  assert.equal(store.indexes.canvasCards.size, 0);
+});
 
 test('canonical unread counts stay on the same aliased agent in Hierarchy and Map without selection acknowledgments', () => {
   const agent = { ...unit('root:worker', 'worker', 'executor', 'root'), alias: 'Cart', unread: 2 };
@@ -370,8 +402,9 @@ test("map circles keep role, status, and the name below the icon", async () => {
   const css = await readFile("gui/app/styles.css", "utf8");
   assert.match(css, /\.map-handle\s*\{[^}]*width:\s*44px/);
   assert.match(css, /\.map-handle\s*\{[^}]*height:\s*44px/);
-  const modern = css.split('[data-look="high-contrast"]')[0];
-  const contrast = css.split('[data-look="high-contrast"]')[1];
+  const highStart = css.indexOf('\n[data-look="high-contrast"] {');
+  const modern = css.slice(0, highStart);
+  const contrast = css.slice(highStart, css.indexOf('[data-look="nebula"] {'));
   assert.match(modern, /--radius-circle:\s*50%/);
   assert.match(contrast, /--radius-circle:\s*50%/);
   assert.match(css, /\.map-node\s*\{[^}]*border-radius:\s*var\(--radius-circle\)/);
@@ -483,7 +516,8 @@ function query(node, selector) {
     if (attribute) {
       const [name, raw] = attribute;
       const expected = raw?.replace(/['"]/g, "");
-      if (current.getAttribute?.(name) === expected) found.push(current);
+      const value = current.getAttribute?.(name);
+      if (raw === undefined ? value != null : value === expected) found.push(current);
     }
     for (const child of current.children ?? []) walk(child);
   };
@@ -628,4 +662,104 @@ test("the Map has no Services pills", () => {
   const walk = (node) => { names.push(node.className, node.getAttribute?.("data-action")); node.children?.forEach(walk); };
   walk(host);
   assert.equal(names.some((name) => /map-service|map-genesis/.test(name ?? "")), false);
+});
+
+function canvasFixture() {
+  const units = [unit('root:overseer', 'overseer', 'overseer', 'root'),
+    { ...unit('root:lead', 'lead', 'overlord', 'root'), context: 'Planning the cart work', status: 'working', runsIn: { client: 'codex', account: 'team', model: 'local-test-model' } },
+    { ...unit('root:worker', 'worker', 'executor', 'root'), status: 'waiting', unread: 2 }];
+  return { units, waiting: [{ id: 'approval', state: 'pending', kind: 'approval', approvalId: 'permission', unitId: 'root:worker' }],
+    layoutRevision: 'canvas-r1', layout: { nodes: { 'root:lead': { x: 28, y: 150 }, 'root:worker': { x: 330, y: 64 } }, cards: {
+      'repository:repo': { x: 612, y: 196 }, 'board:board': { x: 560, y: 400 }, 'note:note': { x: 36, y: 300 },
+    }, frames: { empty: { x: 800, y: 400 } } },
+    canvas: { cards: [{ id: 'repo', kind: 'repository', title: 'shop', resourceId: 'shop' },
+      { id: 'board', kind: 'board', title: 'Cart flow', resourceId: 'cart' }, { id: 'note', kind: 'note', title: 'Shipping', text: '<b>Plain text only</b>' }],
+    groups: [{ id: 'mixed', title: 'Shop team', members: ['agent:root:lead', 'repository:repo', 'note:note'] }, { id: 'empty', title: 'Next', members: [] }],
+    connections: [{ id: 'lead-worker', from: 'agent:root:lead', to: 'agent:root:worker', kind: 'lead', derived: true },
+      { id: 'workspace', from: 'agent:root:worker', to: 'repository:repo', kind: 'works-in', derived: true }] } };
+}
+
+test('the free canvas draws every kind, real runtime and activity, pending and unread separately, and no Overseer', () => {
+  const snapshot = canvasFixture(), original = structuredClone(snapshot), map = createMap({ snapshot }), host = createHost();
+  const opened = []; map.onSelect = id => opened.push(id);
+  renderMap(host.ownerDocument, host, map);
+  assert.equal(host.getAttribute('data-canvas'), 'free');
+  assert.equal(host.querySelectorAll('[data-kind="agent"]').length, 2);
+  for (const ref of ['agent:root:lead', 'agent:root:worker', 'repository:repo', 'board:board', 'note:note']) assert.ok(host.querySelector(`[data-card-ref="${ref}"]`));
+  assert.equal(host.querySelector('[data-unit-id="root:overseer"]'), null);
+  const lead = host.querySelector('[data-card-ref="agent:root:lead"]');
+  assert.equal(lead.style.width, '196px'); assert.equal(lead.style.height, '88px');
+  assert.equal(lead.querySelector('[title="Planning the cart work"]').textContent, 'Planning the cart work');
+  assert.equal(lead.children[1].children[1].textContent, 'Overlord, Codex, team, local-test-model');
+  const worker = host.querySelector('[data-card-ref="agent:root:worker"]');
+  assert.equal(worker.querySelector('[data-badge="pending"]').textContent, '1');
+  assert.equal(worker.querySelector('[data-badge="unread"]').textContent, '2');
+  assert.equal(worker.querySelector('[title="Waiting for permission"]').textContent, 'Waiting for permission');
+  assert.equal(worker.querySelectorAll('[data-side="R"]').length, 1);
+  assert.equal(host.querySelector('[data-card-ref="note:note"]').children[0].textContent, '<b>Plain text only</b>');
+  assert.equal(host.querySelectorAll('[data-canvas-group]').length, 2);
+  worker.listeners.get('click')[0]({}); assert.deepEqual(opened, ['root:worker']);
+  assert.deepEqual(snapshot, original);
+});
+
+test('live delivery pulses follow rerouted endpoints and reduced motion renders a static service-driven state', () => {
+  const snapshot = canvasFixture(), map = createMap({ snapshot }), host = createHost();
+  let now = 0;
+  host.ownerDocument.defaultView = { performance: { now: () => now }, matchMedia: () => ({ matches: true }) };
+  renderMap(host.ownerDocument, host, map);
+  assert.equal(host.querySelectorAll('[data-message-id]').length, 0);
+  const sent = { name: 'message.created', envelope: { data: { message: { id: 'actual-send', fromId: 'root:lead', recipientIds: ['root:worker'] } } } };
+  assert.equal(applyCanvasEvent(map, sent), true);
+  const pulse = host.querySelector('[data-message-id="actual-send"]');
+  assert.equal(pulse.getAttribute('data-motion'), 'static');
+  const before = [pulse.getAttribute('cx'), pulse.getAttribute('cy')];
+  map.positions['root:worker'] = { x: 500, y: 40 };
+  now = 100; renderMap(host.ownerDocument, host, map);
+  assert.notDeepEqual([host.querySelector('[data-message-id="actual-send"]').getAttribute('cx'), host.querySelector('[data-message-id="actual-send"]').getAttribute('cy')], before);
+  assert.equal(applyCanvasEvent(map, sent), false);
+  assert.equal(host.querySelectorAll('[data-message-id="actual-send"]').length, 1);
+  now = 900; renderMap(host.ownerDocument, host, map);
+  assert.equal(host.querySelectorAll('[data-message-id]').length, 0);
+});
+
+test('the free canvas consumes the B01 store indexes and bilingual copy without changing resource or cluster records', () => {
+  const snapshot = canvasFixture(), store = createStore();
+  store.view = { ...snapshot, settings: { language: 'es' } };
+  for (const item of snapshot.units) store.indexes.units.set(item.id, item);
+  for (const item of snapshot.canvas.cards) store.indexes.canvasCards.set(item.id, item);
+  for (const item of snapshot.canvas.groups) store.indexes.canvasGroups.set(item.id, item);
+  for (const item of snapshot.canvas.connections) store.indexes.canvasConnections.set(item.id, item);
+  store.indexes.groups.set('repository-cluster', { id: 'repository-cluster', members: ['root:worker'] });
+  const map = createMap({ store }), host = createHost();
+  renderMap(host.ownerDocument, host, map);
+  assert.ok(host.querySelector('[title="Esperando permiso"]'));
+  assert.equal(map.canvasModel.frames.length, 2);
+  assert.equal(store.indexes.groups.size, 1);
+  store.indexes.units.get('root:worker').unread = 0;
+  store.view.waiting = [];
+  store.indexes.canvasCards.delete('note');
+  renderMap(host.ownerDocument, host, map);
+  assert.equal(host.querySelector('[data-card-ref="note:note"]'), null);
+  assert.equal(host.querySelectorAll('[data-badge]').length, 0);
+  store.layout = { revision: 'canvas-r2', layout: { ...snapshot.layout, nodes: { ...snapshot.layout.nodes, 'root:worker': { x: -500, y: 0 } } } };
+  renderMap(host.ownerDocument, host, map);
+  assert.deepEqual(map.positions['root:worker'], { x: -500, y: 0 });
+});
+
+test('free canvas far/near hysteresis keeps names at a fixed size and transforms actual hit boxes', () => {
+  const map = createMap({ snapshot: canvasFixture() }), host = createHost();
+  for (const [zoom, detail] of [[1, 'near'], [0.7, 'near'], [0.699, 'far'], [0.75, 'far'], [0.78, 'far'], [0.781, 'near']]) {
+    map.view.zoom = zoom;
+    renderMap(host.ownerDocument, host, map);
+    assert.equal(map.canvasFar.goal ? 'far' : 'near', detail);
+    const node = host.querySelector('[data-card-ref="agent:root:lead"]');
+    assert.equal(node.getAttribute('data-far'), String(detail === 'far'));
+    if (detail === 'far') {
+      assert.equal(Number.parseFloat(node.style.width), 64);
+      assert.equal(node.children.find(child => child.getAttribute('class') === 'canvas-far-label').textContent, 'Lead');
+    }
+    const lead = map.canvasModel.byRef.get('agent:root:lead');
+    const center = { x: lead.box.x + lead.box.w / 2, y: lead.box.y + lead.box.h / 2 };
+    assert.equal(hitNode(center, [{ ...lead, id: 'lead' }], zoom).id, 'lead');
+  }
 });

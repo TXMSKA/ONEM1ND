@@ -46,8 +46,8 @@ async function world(t, options = {}) {
 function event(name, input, permission = 'ask', id = randomUUID()) { return { type: 'tool_call', id, name, input, permission }; }
 const call = (world, value, signal) => callLocalTool(world.context, world.registration, value, signal);
 
-test('C15 catalog uses the actual strict ToolProperty subset and the fourteen fixed bilingual titles', () => {
-  const tools = lyraToolDefinitions(); assert.equal(tools.length, 14); assert.equal(new Set(tools.map(tool => tool.name)).size, 14);
+test('C15 catalog uses the actual strict ToolProperty subset and the sixteen fixed bilingual titles', () => {
+  const tools = lyraToolDefinitions(); assert.equal(tools.length, 16); assert.equal(new Set(tools.map(tool => tool.name)).size, 16);
   for (const tool of tools) {
     assert.deepEqual(Object.keys(tool).sort(), ['description', 'effect', 'inputSchema', 'name', 'private', 'title']);
     assert.equal(tool.private, true); assert.equal(tool.description, tool.title.en);
@@ -252,6 +252,9 @@ test('plan_propose validates a bounded proposal, is offered only to a cluster le
   assert.equal(alone.names.includes('plan_propose'), false);
   await assert.rejects(alone.call(event('plan_propose', proposal)), { code: 'forbidden' });
   const cluster = await createCluster(owner, { title: 'Local', parentId: null, link: { kind: 'none' }, members: [state.registration.unitId], machine: 'DESKTOP', confirmed: true });
+  // Joining a cluster changes the agent's assigned workspace, so its session scope is re-prepared and re-bound to the new cluster.
+  const joined = await prepareLaunchScope(state.context, { id: state.registration.sessionId, unitId: state.registration.unitId, client: 'lyra' });
+  await bindLaunchScope(state.context, joined.scope, state.registration, null, state.registration.executionId);
   const lead = await bindLocalTools(state.context, state.registration);
   assert.equal(lead.names.includes('plan_propose'), true);
   state.context.decision = 'deny';

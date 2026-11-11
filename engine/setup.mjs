@@ -52,7 +52,7 @@ const SETUP_COPY = {
   en: { joinTitle: 'Join this M1ND', join: 'Join', closeTitle: 'Close ONEM1ND 2.x first', close: 'Sessions closed, migrate',
     offline: 'A session on an offline machine closes the next time that machine starts ONEM1ND.', review: 'Review changes in Settings' },
   es: { joinTitle: 'Unirse a esta M1ND', join: 'Unirse', closeTitle: 'Cerrar ONEM1ND 2.x primero', close: 'Sesiones cerradas, migrar',
-    offline: 'Una sesión en una máquina desconectada se cierra la próxima vez que esa máquina inicia ONEM1ND.', review: 'Revisar cambios en Configuración' },
+    offline: 'Una sesión en una máquina desconectada se cierra la próxima vez que esa máquina inicia ONEM1ND.', review: 'Revisar cambios en Ajustes' },
 };
 
 export async function createSetupSession(options = {}) {
@@ -122,7 +122,9 @@ export async function createSetupSession(options = {}) {
     copyCheckpoint: options.copyCheckpoint ?? null,
     migrationFaultAfterMoves: options.migrationFaultAfterMoves ?? null,
   });
+  if (options.oneScreenInstall === true) await session.useOneScreenInstall();
   await session.initialize();
+  if (options.oneScreenInstall === true) await session.useOneScreenInstall();
   return session;
 }
 
@@ -168,6 +170,7 @@ class SetupSession {
   }
 
   async initialize() {
+    if (this.oneScreenInstall && (await this.folderState()).kind === 'invalid') return;
     const draft = this.resume ? await this.readLocal('setup-draft.json') : null;
     if (draft) {
       if (draft.destinationPath !== this.mindPath || !draft.answers || !Number.isInteger(draft.step)) throw new CoreError(409, 'checkpoint_changed', 'The local setup draft does not match this M1ND.');
@@ -185,6 +188,11 @@ class SetupSession {
       if (/^2\./.test(found?.version ?? '')) this.detectedLegacyPath = found.path;
     }
     this.checkpoint = this.resume ? await this.readLocal('setup.json') : null;
+    if (this.oneScreenInstall && !this.checkpoint && this.existingMind
+      && (this.existingMind.line !== this.installVersion.line || this.existingMind.version !== this.installVersion.version)) {
+      this.currentStep = 2;
+      return;
+    }
     if (this.checkpoint) {
       await this.verifyCheckpoint();
       this.legacySourcePath = this.checkpoint.sourcePath;
@@ -263,7 +271,12 @@ class SetupSession {
       base.values = { mindPath: this.mindPath };
       base.relayPlus = { title: text(language, 'relayPlus'), badge: text(language, 'comingSoon'),
         body: text(language, 'relayPlusCopy'), disabled: true };
-      if (this.canAttach()) {
+      if (this.oneScreenInstall) {
+        base.folderState = await this.folderState();
+        base.blocked = base.folderState.blocked === true;
+        if (base.folderState.kind === 'join') this.alertedMind = normalizePath(this.mindPath);
+        delete base.relayPlus;
+      } else if (this.canAttach()) {
         const summary = await this.joinSummary();
         base.fields.push(field('attach', 'boolean', text(language, 'joinMind'), true));
         base.values.attach = this.answers.attach ?? true;
@@ -316,7 +329,57 @@ class SetupSession {
       ];
       base.notice = text(language, 'detectedDefaults');
     }
+    if (this.oneScreenInstall) {
+      base.number = id === 'location' ? 1 : 2;
+      base.total = 2;
+      base.back = false;
+      if (id === 'location') base.action = text(language, 'install');
+      if (id === 'service' || id === 'ready') {
+        if (id === 'service') {
+          base.title = text(language, 'installing');
+          base.description = text(language, 'installProgressDescription');
+        }
+        if (id === 'ready') base.progress = this.setupProgress();
+        if (base.preview?.conflicts?.length && !base.failure) base.action = text(language, 'install');
+      }
+    }
     return base;
+  }
+
+  async useOneScreenInstall() {
+    const kit = JSON.parse(await readFile(path.join(this.kitPath, 'package.json'), 'utf8'));
+    this.installVersion = { line: lineOfPackage(kit.name), version: kit.version };
+    this.oneScreenInstall = true;
+    this.desktopShortcut = this.answers.desktopShortcut ?? this.desktopShortcut;
+    if (!this.checkpoint && this.currentStep !== 8 && !this.answers.serviceOnly) {
+      this.currentStep = 2;
+      this.legacySourcePath = null;
+      this.answers.migrateLegacy = false;
+      this.answers.closeLegacy = false;
+      this.answers.confirm = false;
+      this.legacyConfirmation = false;
+    }
+  }
+
+  async folderState(candidate = this.mindPath) {
+    const language = this.answers.language;
+    try {
+      validateMindSelection(candidate, this.kitPath);
+      await assertNoLinks(candidate);
+      await validateDestinationType(candidate);
+      for (const marker of ['rules.md', 'files.md', 'user', 'user/VERSION']) await assertNoLinks(path.join(candidate, marker));
+      const mind = await this.inspectMind(candidate);
+      const exists = await lstat(candidate).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
+      if (mind && (mind.line !== this.installVersion.line || mind.version !== this.installVersion.version)) {
+        return { kind: 'older', blocked: true, title: text(language, 'folderOtherVersion'), body: text(language, 'folderIntakeHint') };
+      }
+      const kind = mind ? 'join' : exists ? 'empty' : 'missing';
+      const key = mind ? 'folderWillJoin' : exists ? 'folderWillPopulate' : 'folderWillCreate';
+      return { kind, title: text(language, key), body: text(language, key + 'Hint') };
+    } catch (error) {
+      if (!['EACCES', 'EPERM', 'ENOTDIR', 'unsafe_path', 'invalid_path'].includes(error.code) && !(error instanceof SetupValidationError)) throw error;
+      return { kind: 'invalid', blocked: true, title: text(language, 'folderUnavailable'), body: text(language, 'folderUnavailableHint') };
+    }
   }
 
   // Engine entry point only; the approved GUI continues to display its existing card.
@@ -415,18 +478,30 @@ class SetupSession {
       if (values.desktopShortcut !== undefined) {
         if (typeof values.desktopShortcut !== 'boolean') throw new SetupValidationError('desktopShortcut must be a boolean');
         this.desktopShortcut = values.desktopShortcut;
+        this.answers.desktopShortcut = values.desktopShortcut;
       }
       const selected = path.resolve(requireValue(values.mindPath ?? this.mindPath, 'mindPath'));
+      if (this.oneScreenInstall) {
+        const state = await this.folderState(selected);
+        if (state.blocked) {
+          if (values.changeFolder !== true) throw new SetupValidationError(state.title + ' ' + state.body);
+          this.mindPath = selected;
+          this.answers.mindPath = selected;
+          this.existingMind = null;
+          this.machineRecord = null;
+          return this.getStep();
+        }
+      }
       validateMindSelection(selected, this.kitPath);
       await validateDestinationType(selected);
       await this.selectMind(selected);
-      if (/^2\./.test(this.existingMind?.version ?? '')) throw new SetupValidationError('Choose a separate destination for the legacy M1ND copy.');
+      if (!this.oneScreenInstall && /^2\./.test(this.existingMind?.version ?? '')) throw new SetupValidationError('Choose a separate destination for the legacy M1ND copy.');
       if (values.changeFolder === true) { this.legacyConfirmation = false; await this.persistDraft(); return this.getStep(); }
       if (this.canAttach() && this.alertedMind !== normalizePath(selected)) { await this.persistDraft(); return this.getStep(); }
       this.answers.attach = this.canAttach();
       if (this.answers.attach && values.attach === false) throw new SetupValidationError('Choose another folder to create a new M1ND.');
       if (values.migrateLegacy !== undefined && typeof values.migrateLegacy !== 'boolean') throw new SetupValidationError('migrateLegacy must be a boolean');
-      this.answers.migrateLegacy = values.migrateLegacy ?? this.answers.migrateLegacy ?? true;
+      this.answers.migrateLegacy = this.oneScreenInstall ? false : values.migrateLegacy ?? this.answers.migrateLegacy ?? true;
       this.legacySourcePath = !this.answers.attach && this.answers.migrateLegacy ? this.detectedLegacyPath : null;
       if (values.closeLegacy === false) { this.legacyConfirmation = false; await this.persistDraft(); return this.getStep(); }
       if (this.legacySourcePath && recentLegacy(await legacySessions(this.legacySourcePath), Date.now()).length && values.closeLegacy !== true) {
@@ -455,7 +530,7 @@ class SetupSession {
   }
 
   async back() {
-    if (this.currentStep >= 7 || this.installing) throw new CoreError(409, 'back_unavailable', text(this.answers.language, 'backUnavailable'));
+    if (this.oneScreenInstall || this.currentStep >= 7 || this.installing) throw new CoreError(409, 'back_unavailable', text(this.answers.language, 'backUnavailable'));
     if (this.currentStep === 2) this.currentStep = 1;
     this.legacyConfirmation = false;
     await this.persistDraft();
@@ -646,6 +721,14 @@ class SetupSession {
     if (this.checkpoint) {
       await this.verifyCheckpoint();
       return;
+    }
+    if (this.oneScreenInstall) {
+      const state = await this.folderState();
+      if (state.blocked) {
+        this.currentStep = 2;
+        this.answers.confirm = false;
+        throw new SetupValidationError(state.title + ' ' + state.body);
+      }
     }
     const selected = await this.inspectMind(this.mindPath);
     if (/^2\./.test(selected?.version ?? '')) throw new SetupValidationError('Choose a separate destination for the legacy M1ND copy.');
@@ -1191,6 +1274,7 @@ class SetupSession {
   // The machine can be attached while the mind is already installed and this machine has no
   // finished record in it. A machine that finished its setup there is running it again.
   canAttach() {
+    if (this.oneScreenInstall) return this.existingMind?.line === this.installVersion.line && this.existingMind?.version === this.installVersion.version;
     return Boolean(this.existingMind) && !/^2\./.test(this.existingMind.version);
   }
 

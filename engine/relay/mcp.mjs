@@ -5,7 +5,7 @@ import { connectNativeService } from '../service/client.mjs';
 
 const MAX_LINE_CHARS = 1_048_576;
 const SUPPORTED_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-const MUTATING_TOOLS = new Set(['register', 'send_message', 'link', 'read_inbox', 'session_open', 'session_complete', 'blueprint_add_node', 'blueprint_update_node', 'blueprint_remove_node', 'blueprint_reply_comment', 'void_replace_range', 'void_reply_comment']);
+const MUTATING_TOOLS = new Set(['register', 'send_message', 'link', 'read_inbox', 'session_open', 'session_complete', 'conversation_create', 'canvas_group_create', 'blueprint_add_node', 'blueprint_update_node', 'blueprint_remove_node', 'blueprint_reply_comment', 'void_replace_range', 'void_reply_comment']);
 
 // The store counts a message body in UTF-8 bytes, which the character limit of a schema cannot say.
 const BYTE_LIMITS = { send_message: { body: 262144 } };
@@ -71,7 +71,7 @@ function editorTools() {
     ...entry,
     inputSchema: {
       ...entry.inputSchema,
-      required: (entry.inputSchema.required ?? []).filter((key) => key !== 'requestId'),
+      required: (entry.inputSchema.required ?? []).filter((key) => key !== 'requestId' || ['conversation_create', 'canvas_group_create'].includes(entry.name)),
     },
   }));
 }
@@ -119,7 +119,8 @@ export async function validateToolArguments(name, args) {
   for (const key of schema.required) if (!Object.hasOwn(args, key)) throw Object.assign(new Error(`Missing required argument: ${key}`), { code: 'INVALID_ARGUMENTS' });
   for (const [key, value] of Object.entries(args)) {
     const rule = schema.properties[key];
-    const valid = Array.isArray(rule.type) ? value === null && rule.type.includes('null') || typeof value === 'string' && rule.type.includes('string') : rule.type === 'array'
+    const valid = rule.anyOf ? rule.anyOf.some(choice => choice.type === 'object' ? Boolean(value && typeof value === 'object' && !Array.isArray(value)) : typeof value === choice.type && (!choice.enum || choice.enum.includes(value)))
+      : Array.isArray(rule.type) ? value === null && rule.type.includes('null') || typeof value === 'string' && rule.type.includes('string') : rule.type === 'array'
       ? Array.isArray(value)
       : rule.type === 'integer'
         ? Number.isInteger(value)
@@ -222,7 +223,7 @@ export async function serveRelayMcp({ mindPath, sessionId, nativeSessionId, clie
             service ??= await serviceConnector({ env, nativeSessionId, client });
             response = await service.callTool(params.name, forwarded);
           }
-        } else if (params.name.startsWith('plan_')) {
+        } else if (params.name.startsWith('plan_') || ['conversation_create', 'canvas_group_create'].includes(params.name)) {
           service ??= await serviceConnector({ env, nativeSessionId, client });
           response = await service.callTool(params.name, forwarded);
         } else if (operations) {

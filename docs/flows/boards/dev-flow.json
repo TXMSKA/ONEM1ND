@@ -1,0 +1,54 @@
+{
+ "formatVersion": 4,
+ "id": "dev-flow",
+ "title": "Dev flow",
+ "note": "Screens being designed, waiting for Tom. What he approves moves into Master flow.",
+ "pages": [
+  {
+   "id": "p-install",
+   "title": "Instalación",
+   "objects": [],
+   "order": []
+  },
+  {
+   "id": "p-settings",
+   "title": "Ajustes",
+   "objects": [],
+   "order": []
+  }
+ ],
+ "screens": [],
+ "links": [],
+ "components": [],
+ "fonts": [
+  {
+   "id": "font-atkinson-hyperlegible",
+   "family": "Atkinson Hyperlegible",
+   "src": "assets/6ea1fc16-ab70-4637-be65-da3f3f5b7eff.woff2",
+   "weight": 400,
+   "style": "normal"
+  },
+  {
+   "id": "font-atkinson-hyperlegible-700",
+   "family": "Atkinson Hyperlegible",
+   "src": "assets/fd567d16-c27d-4dfa-8dd1-8844da649e69.woff2",
+   "weight": 700,
+   "style": "normal"
+  },
+  {
+   "id": "font-atkinson-hyperlegible-400-italic",
+   "family": "Atkinson Hyperlegible",
+   "src": "assets/4539d6c5-2b3a-4dc2-a491-ce1c040c5630.woff2",
+   "weight": 400,
+   "style": "italic"
+  },
+  {
+   "id": "font-atkinson-hyperlegible-700-italic",
+   "family": "Atkinson Hyperlegible",
+   "src": "assets/ae18365f-d2ad-4832-8575-cbd07dc67822.woff2",
+   "weight": 700,
+   "style": "italic"
+  }
+ ],
+ "threads": []
+}

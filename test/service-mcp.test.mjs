@@ -117,7 +117,7 @@ test('HTTP MCP accepts only the pinned protocol and lists the editor tools', asy
   });
   assert.equal(ready.json.result.capabilities.tools.listChanged, false);
   assert.equal(ready.json.result.serverInfo.name, 'onem1nd-relay');
-  assert.equal(ready.json.result.serverInfo.version, '1.0.0');
+  assert.equal(ready.json.result.serverInfo.version, '1.0.0-beta.2');
   const ping = await call(port, 'POST', '/mcp', {
     token,
     body: { jsonrpc: '2.0', id: 8, method: 'ping' },

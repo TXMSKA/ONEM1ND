@@ -1,8 +1,8 @@
 # Changelog
 
-## ONEM1ND 1.0.0 - 2026-11-17
+## ONEM1ND 1.0.0-beta.2 - 2026-12-05
 
-First release of ONEM1ND 1.0.0. It follows 1.0.0-beta.1 on the same line with no new migration, and evolve records the mind's version as `onem1nd 1.0.0`.
+Second build of the ONEM1ND 1.0.0 beta. It follows 1.0.0-beta.1 on the same line with no new migration, and evolve records the mind's version as `onem1nd 1.0.0-beta.2`.
 
 ## ONEM1ND 1.0.0-beta.1 - 2026-11-05
 

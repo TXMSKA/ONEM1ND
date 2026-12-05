@@ -1,3 +1,4 @@
+import { writeDurableFile } from '../relan/durable-files.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
@@ -6,12 +7,13 @@ import { request } from 'node:https';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { atomicWriteFile, parseFrontmatter } from '../records.mjs';
+import { parseFrontmatter } from '../records.mjs';
 import { additionPath, interpreterRuntimes, recognizeAdditionParts, skillRuntimes } from './addition-parts.mjs';
 import { checkAddition } from './addition-check.mjs';
 import { CoreError, canonicalJson, hashBytes, isUuid } from './identity.mjs';
 import { assertLocalStaging, assertNoLinks } from './paths.mjs';
 import { additionSourceError, protectLocalFile } from './security.mjs';
+import { requireProgram } from '../program-path.mjs';
 
 const FILE_MAX = 16 * 1024 * 1024;
 const TREE_MAX = 64 * 1024 * 1024;
@@ -148,7 +150,8 @@ function gitOptions(context, signal, cwd) {
 
 function runGit(command, args, options, input) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, options);
+    // Git by its absolute path from the service's PATH (the child's environment carries none), never a `git.exe` in the folder (program-path.mjs).
+    const child = spawn(requireProgram(command, process.env), args, options);
     const chunks = []; let count = 0;
     const timer = setTimeout(() => child.kill(), options.timeout);
     child.stdout.on('data', bytes => { count += bytes.length; if (count > 256) child.kill(); else chunks.push(bytes); });
@@ -390,9 +393,9 @@ export async function additionStagingRoot(context, { create = true } = {}) {
 
 export async function writeAdditionLocal(context, file, bytes) {
   const root = await additionStagingRoot(context);
-  await assertNoLinks(file, { root });
-  await atomicWriteFile(file, bytes, { root });
-  await (context.protectLocalFile ?? protectLocalFile)(file, { store: context.store });
+  await writeDurableFile(file, bytes, { store: { confineRoot: root },
+    prepare: temporary => (context.protectLocalFile ?? protectLocalFile)(temporary, { store: context.store }),
+  });
 }
 
 export async function receiveAdditionChunk(context, upload, input) {

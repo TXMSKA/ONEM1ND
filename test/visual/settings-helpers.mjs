@@ -8,6 +8,8 @@ import { createSettingsOwner, publishMachineSettings } from '../../engine/servic
 import { writeBeat } from '../../engine/service/service.mjs';
 import { servicePaths } from '../../engine/service/paths.mjs';
 import { createStore } from '../../engine/service/store.mjs';
+import { openHome as openHomeAccess } from '../../engine/service/home.mjs';
+import { pairPhone } from '../phone-pairing.mjs';
 import { acceptRepositories, agentCredential, choice, createAgent, createOverseer } from './seed.mjs';
 import { placeNodes } from './map-helpers.mjs';
 
@@ -151,21 +153,14 @@ export async function standingApproval(world, unitId, command, cwd) {
 
 // ---- the home network and the phone -------------------------------------------------------------------------
 
-// Open home access through the core (what the person's earlier press of Open on the phone did) and, optionally, sign
-// phones in through the home listener with the code. Nothing returned here is ever printed or stored.
+// Open home access in the core (what Add a phone does, B21e; no route opens it) and, optionally, sign phones in through the
+// approved pairing, the only way a phone signs in. Nothing returned here is ever printed or stored.
 export async function openHome(world, { phones = 0 } = {}) {
-  const grant = await world.call('POST', '/settings/home-network', { enabled: true }, { key: world.key() });
+  const grant = await openHomeAccess(world.core.http.home, {});
   const origin = grant.addresses[0].origin;
   const tokens = [];
-  for (let index = 0; index < phones; index += 1) tokens.push((await homeExchange(origin, { code: grant.shortCode })).token);
+  for (let index = 0; index < phones; index += 1) tokens.push((await pairPhone(world.core.http.home, { peer: `10.0.0.${21 + index}` })).token);
   return { grant, origin, tokens };
-}
-
-export async function homeExchange(origin, secret) {
-  const response = await fetch(`${origin}/api/v1/auth/home`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(secret) });
-  const json = await response.json();
-  if (response.status !== 200) throw new Error(`POST /auth/home: ${response.status} ${json?.error?.code ?? ''}`);
-  return json.data;
 }
 
 // ---- a stopped service --------------------------------------------------------------------------------------

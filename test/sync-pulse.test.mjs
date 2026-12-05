@@ -742,3 +742,37 @@ test('a full quota window holds the next pack until the window names room, not f
   assert.equal((await listStaged(sync)).length, 0);
   void fixture;
 });
+
+test('a message published with prompt goes out at once while ordinary data keeps its batch window', async (t) => {
+  const { sync, origin, clock, pulse } = await pulseWorld(t);
+  const ordinary = await stageNote(sync, 'ordinary.txt', stamp(clock.now()));
+  await pulse.changed([ordinary[0].id]);
+  assert.equal(clock.pending(), 1);
+  await clock.advance(1999);
+  assert.deepEqual(await publishedPacks(origin), [], 'ordinary data waits for the quiet window');
+  const message = await stageMessage(sync, 'prompt-1', stamp(clock.now()));
+  await pulse.changed([message[0].id], { prompt: true });
+  await clock.advance(0);
+  const first = await publishedPacks(origin);
+  assert.equal(first.length, 1, 'the message did not wait for the window');
+  assert.deepEqual([...first[0]].sort(), [ordinary[0].id, message[0].id].sort(), 'what was already waiting goes in the same pack');
+  const after = await stageNote(sync, 'after.txt', stamp(clock.now()));
+  await pulse.changed([after[0].id]);
+  await clock.advance(1999);
+  assert.equal((await publishedPacks(origin)).length, 1, 'the next ordinary change batches again');
+  await clock.advance(1);
+  assert.equal((await publishedPacks(origin)).length, 2);
+});
+
+test('a prompt message still waits when publication is paused by the rate window', async (t) => {
+  const { fixture, sync, origin, ledger, clock, pulse } = await pulseWorld(t);
+  for (let index = 0; index < 60; index += 1) await reservePublication(ledger, { id: `fill-${index}`, messages: 1, bytes: 10 });
+  assert.equal((await limitsFor(ledger, 'publication')).state, 'paused');
+  const message = await stageMessage(sync, 'held', stamp(clock.now()));
+  await pulse.changed([message[0].id], { prompt: true });
+  await clock.advance(0);
+  assert.deepEqual(await publishedPacks(origin), []);
+  fixture.clock.now += 61000;
+  await clock.advance(0);
+  assert.equal((await publishedPacks(origin)).length, 1);
+});

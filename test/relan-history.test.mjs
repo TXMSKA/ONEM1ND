@@ -8,10 +8,11 @@ import test from 'node:test';
 import { createSettingsOwner, publishMachineSettings } from '../engine/service/settings.mjs';
 import { hashBytes } from '../engine/service/identity.mjs';
 import { readBytes, recoverTransactions } from '../engine/service/store.mjs';
-import { startService, stopService } from '../engine/service/service.mjs';
+import { bootstrapConfig } from '../engine/service/install.mjs';
+import { runConfiguredService, startService, stopService } from '../engine/service/service.mjs';
 import { applyPack } from '../engine/sync/apply.mjs';
-import { encodePack, packFileName } from '../engine/sync/pack.mjs';
-import { openSync } from '../engine/sync/store.mjs';
+import { decodePack, encodePack, packFileName } from '../engine/sync/pack.mjs';
+import { openSync, stageTransaction } from '../engine/sync/store.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 
 test('unchanged service reports do not accumulate transactions across heartbeat intervals', async t => {
@@ -122,4 +123,51 @@ test('incoming publication bypasses the already applied immutable history', asyn
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.equal(handle.runtime.lastError?.code, 'corrupt_resource');
+});
+
+test('a plaintext folder history keeps reading beside its encrypted continuation across a restart', async t => {
+  const fixture = await makeCoreFixture();
+  let handle;
+  t.after(async () => { if (handle) await stopService(handle, { force: true }); await dispose(fixture); });
+  const shared = path.join(fixture.root, 'shared');
+  const at = new Date(fixture.clock.now).toISOString();
+  const bytes = Buffer.from('legacy note');
+  const change = { format: 'hivem1nd-change-v1', id: randomUUID(), machine: 'SCOUT', at, target: { kind: 'mind', path: 'user/legacy-note.txt' },
+    operation: 'put', hash: hashBytes(bytes), size: bytes.length, baseHash: null, messageId: null, transactionId: null };
+  const first = encodePack({ machine: 'SCOUT', sequence: 1, changes: [change], objects: [{ hash: hashBytes(bytes), raw: bytes }], transactions: [] });
+  const directory = path.join(shared, 'machines', 'SCOUT');
+  await mkdir(path.join(directory, 'packs'), { recursive: true });
+  await writeFile(path.join(directory, 'packs', packFileName(1)), first);
+  await writeFile(path.join(directory, 'head.json'), JSON.stringify({ format: 'hivem1nd-head-v1', machine: 'SCOUT', sequence: 1, updatedAt: at,
+    packs: [{ sequence: 1, file: packFileName(1), hash: hashBytes(first), bytes: first.length }] }));
+  await mkdir(fixture.paths.localDirectory, { recursive: true });
+  await writeFile(fixture.paths.configFile, JSON.stringify(bootstrapConfig({ mindPath: fixture.paths.mind, machine: fixture.machine,
+    stagingPath: fixture.paths.staging, origin: { kind: 'folder', path: shared } })));
+  const start = () => runConfiguredService({ platform: fixture.platform, mindPath: fixture.paths.mind, cosmicPath: fixture.paths.cosmic,
+    hostname: fixture.machine, store: fixture.store, env: fixture.env, aclRunner: fixture.store.aclRunner, now: Date.now, userKey: randomUUID(),
+    guardPort: 0, projects: [], clients: [], deferSync: false,
+    relan: { addresses: () => [], port: 0, discovery: { port: 0, targets: [] }, timers: { initialMs: 40, tickMs: 20, announceMs: 50, retryMs: 50, hostLossMs: 400 } } });
+  const publish = async (runtime, name) => {
+    const changes = await stageTransaction(runtime.sync, [{ target: { kind: 'mind', path: `user/${name}.txt` }, bytes: Buffer.from(name) }]);
+    await runtime.pulse.changed(changes.map(item => item.id));
+    assert.equal((await runtime.pulse.flush()).published, true);
+  };
+  const waitFor = async check => { const end = Date.now() + 10000; while (Date.now() < end) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 20)); } assert.fail('timed out'); };
+  handle = await start();
+  await waitFor(() => handle.runtime.relan.status().paired);
+  await waitFor(async () => (await readFile(path.join(fixture.paths.mind, 'user', 'legacy-note.txt'), 'utf8').catch(() => null)) === 'legacy note');
+  await publish(handle.runtime, 'continued-one');
+  const keyId = handle.runtime.relan.status().relanId;
+  await stopService(handle, { force: true });
+  handle = await start();
+  await publish(handle.runtime, 'continued-two');
+  assert.equal(handle.runtime.relan.status().relanId, keyId, 'a restart never rekeys');
+  assert.equal(handle.runtime.lastError, null);
+  const own = JSON.parse(await readFile(path.join(shared, 'machines', fixture.machine, 'head.json'), 'utf8'));
+  assert.ok(own.sequence >= 2);
+  for (const entry of own.packs) {
+    const pack = await readFile(path.join(shared, 'machines', fixture.machine, 'packs', packFileName(entry.sequence)));
+    assert.equal(decodePack(pack, { keyProvider: handle.runtime.relan.keyProvider }).header.encryption.algorithm, 'aes-256-gcm');
+  }
+  assert.deepEqual(await readFile(path.join(directory, 'packs', packFileName(1))), first, 'the old plaintext pack is untouched');
 });

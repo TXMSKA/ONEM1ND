@@ -1,6 +1,7 @@
+import { listDurableDirectory, durableFileFailure } from '../relan/durable-files.mjs';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { readdir, readFile, open as openFile } from 'node:fs/promises';
+import { readFile, open as openFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CoreError, canonicalJson, hashBytes, isUuid, parseUnitId, uuidV8 } from './identity.mjs';
 import { PLAN_ROLES, exactPlanObject, planBytes, planError, planFile, planRevision, publicPlan, readPlanRecord, requirePlanDesktop, resolvePlan } from './plans.mjs';
@@ -19,6 +20,7 @@ import { queueRunAction, deliverRunActions } from './run-supervision.mjs';
 import { FILE_DISPLAY_MAX, requestPlanExtensionApproval, readApproval } from './approvals.mjs';
 import { renewPlanWakeLease, maintainPlanActorWake } from './bridge.mjs';
 import { queueRunPointer } from '../relay/store.mjs';
+import { ensureKeyMasking, maskSavedKeys, maskSavedKeysDeep } from './api-keys.mjs';
 
 const nativeWitnesses = new WeakSet();
 const actors = new WeakMap();
@@ -28,8 +30,7 @@ export const runPrivateFile = (context, id, name) => path.join(context.paths.loc
 const stamp = context => new Date(context.now()).toISOString();
 function runError(code, status = 409) { throw new CoreError(status, code, 'The run operation could not be verified.'); }
 export async function runIds(context) {
-  try { return (await readdir(path.dirname(path.dirname(runFile(context, 'unused'))))).filter(isUuid).sort(); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  return (await listDurableDirectory(path.dirname(path.dirname(runFile(context, 'unused'))))).filter(isUuid).sort();
 }
 export async function readRunRecord(context, id) {
   if (!isUuid(id)) runError('run_not_found', 404);
@@ -53,8 +54,7 @@ function revision(run, expected) { if (run.revision !== expected) runError('plan
 export async function readRunLog(context, id, query = {}) {
   requirePlanDesktop(context); const { record } = await readRunRecord(context, id);
   const root = path.join(path.dirname(runFile(context, id)), 'log');
-  let names; try { names = (await readdir(root)).filter(name => /^\d{12}\.json$/.test(name)).sort(); }
-  catch (error) { if (error.code === 'ENOENT') names = []; else throw error; }
+  const names = (await listDurableDirectory(root)).filter(name => /^\d{12}\.json$/.test(name)).sort();
   const page = paginate(names.map(name => ({ id: name, name })), { ...query, filters: { runId: id }, snapshot: `${id}:${record.sequence}` });
   return { ...page, items: await Promise.all(page.items.map(async item => JSON.parse(await readBytes(context.store, path.join(root, item.name))))) };
 }
@@ -65,7 +65,7 @@ export async function readSessionWork(context, sessionId, query = {}) {
   for (const id of await runIds(context)) {
     const { record } = await readRunRecord(context, id);
     if (record.machine !== context.paths.machine) continue;
-    for (const file of await readdir(runPrivateFile(context, id, 'intents')).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+    for (const file of await listDurableDirectory(runPrivateFile(context, id, 'intents'))) {
       const intent = (await readPrivate(context, id, `intents/${file}`)).record;
       if (intent.sessionId === sessionId) { found = { run: record, attempt: intent.attemptId }; break; }
     }
@@ -132,6 +132,9 @@ function queueLaunch(context, runId, attemptId) {
 }
 export async function drainRunLaunches(context) { await Promise.allSettled([...(context.store.planLaunches?.values() ?? [])]); }
 export async function recordPlanTranscript(context, runId, attemptId, value) {
+  // A saved API key that a line repeats is cut before the line is written, as on the work transcript (QA2-A finding 1).
+  await ensureKeyMasking(context);
+  value = maskSavedKeysDeep(value);
   return withLocalChanges(context.store, async () => {
     const counter = await readPrivate(context, runId, `transcripts/${attemptId}/counter.json`);
     const state = counter.record ?? { sequence: 0, bytes: 0, truncated: false };
@@ -155,7 +158,7 @@ export async function readSessionTranscript(context, sessionId, query = {}) {
   for (const id of await runIds(context)) {
     const run = (await readRunRecord(context, id)).record;
     if (run.machine !== context.paths.machine) continue;
-    for (const name of await readdir(runPrivateFile(context, id, 'intents')).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+    for (const name of await listDurableDirectory(runPrivateFile(context, id, 'intents'))) {
       const intent = (await readPrivate(context, id, `intents/${name}`)).record;
       if (intent?.sessionId === sessionId) { found = { runId: id, attemptId: intent.attemptId }; break; }
     }
@@ -167,7 +170,7 @@ export async function readSessionTranscript(context, sessionId, query = {}) {
   const sanitize = value => {
     if (Array.isArray(value)) return value.map(sanitize);
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([key]) => !/^(?:id|pid|threadId|sessionId|nativeSessionId|executionId|toolCallId|request_id|session_id|environment|env|token|credential|secret|password|authorization)$/i.test(key)).map(([key, child]) => [key, sanitize(child)]));
-    if (typeof value === 'string') return value.replace(/\b(?:Bearer|Bootstrap)\s+\S+/gi, '[redacted]').replace(/((?:token|password|secret|api[_-]?key)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,}\n]+)/gi, '$1[redacted]');
+    if (typeof value === 'string') return maskSavedKeys(value).replace(/\b(?:Bearer|Bootstrap)\s+\S+/gi, '[redacted]').replace(/((?:token|password|secret|api[_-]?key)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,}\n]+)/gi, '$1[redacted]');
     return value;
   };
   return { ...page, truncated: state.truncated, items: await Promise.all(page.items.map(async item => {
@@ -261,12 +264,13 @@ export async function planBindingForSession(context, sessionId) { return actorTa
 export async function readPlanSessionScope(context, sessionId) {
   for (const id of await runIds(context)) {
     let run;
-    try { run = (await readRunRecord(context, id)).record; } catch { continue; }
+    try { run = (await readRunRecord(context, id)).record; } catch (error) { if (durableFileFailure(error)) throw error; continue; }
     const attempt = run.attempts.find(item => item.sessionId === sessionId);
     if (!attempt) continue;
     if (run.machine !== context.paths.machine) return { machine: run.machine, live: false, scope: null, directory: null };
     let scope = null;
-    try { scope = JSON.parse(await readBytes(context.store, runPrivateFile(context, run.id, `scopes/${attempt.id}.json`))).scope; } catch { scope = null; }
+    const bytes = await readBytes(context.store, runPrivateFile(context, run.id, `scopes/${attempt.id}.json`));
+    try { scope = JSON.parse(bytes).scope; } catch { scope = null; }
     return { machine: run.machine, live: ['open', 'stopping'].includes(run.state) && !attempt.resolved,
       scope: scope?.sessionId === sessionId && scope.machine === context.paths.machine && Array.isArray(scope.writeRoots) ? scope : null,
       directory: runPrivateFile(context, run.id, path.join('sessions', sessionId)) };
@@ -344,7 +348,7 @@ export async function settleRunExtension(context, approval) {
     const extension = await readPrivate(context, runId, `extensions/${extensionId}.json`);
     if (!extension.record || extension.record.approvalId !== approval.id || extension.record.count !== count || extension.record.state !== 'pending') return;
     const verified = await readApproval(context, approval.id);
-    if (verified.state !== 'approved' && !['denied', 'expired'].includes(verified.state)) return;
+    if (verified.state !== 'approved' && !['denied', 'expired', 'cancelled'].includes(verified.state)) return;
     const budget = await readPrivate(context, run.id, 'budget.json'); let ledger = budget.record;
     if (verified.state === 'approved') ledger = applyRunBudget(ledger, { id: `person:${approval.id}`, kind: 'extend', extensionId, count,
       reason: extension.record.reason, requester: extension.record.requester, authority: 'person', approvalId: approval.id });
@@ -437,14 +441,44 @@ export async function requestPlanNativeOperation(context, input, boundary) {
   await assertPlanActor(context, binding?.runId, binding?.attemptId);
   if (boundary?.verified !== true || typeof boundary.authorize !== 'function' || input.nativeSessionId !== binding.nativeSessionId) return false;
   const operation = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
+  // A tool of the person's own servers is free to a plan's agent; what leaves its folders asks like its other changes.
+  if (operation.kind === 'tool') {
+    if (operation.escalation !== true) return true;
+    if (typeof operation.display !== 'string' || !operation.display) return false;
+  }
+  if (operation.kind === 'read' && operation.escalation !== true) {
+    // The program's own plugins, skills and tool results, as for any agent; its credentials never.
+    const { programFiles } = await import('./file-access.mjs');
+    const own = await programFiles(boundary, operation.paths ?? [], operation, { nativeSessionId: binding.nativeSessionId });
+    if (own !== null) return own;
+  }
+  // A plan's agent reads inside its folder, as its program does by itself; what leaves it, Git's files and the records of
+  // the M1ND and the service stay closed to it.
+  if (operation.kind === 'read') {
+    if (!Array.isArray(operation.paths) || !operation.paths.length || operation.paths.length > 256 || operation.escalation === true) return false;
+    const { verifiedFilePath } = await import('./file-access.mjs');
+    const scope = (await readPrivate(context, binding.runId, `scopes/${binding.attemptId}.json`)).record.scope;
+    // A plan with no folder of the person works in its session's own, which holds nothing of the service.
+    const own = scope.writeRoots.length ? null : path.join(context.paths.localDirectory, 'runs', binding.runId, 'sessions', binding.sessionId);
+    const folders = [...scope.writeRoots.map(root => root.realPath), own].filter(Boolean);
+    const within = (root, file) => { const relative = path.relative(root, file); return relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative); };
+    for (const candidate of operation.paths) {
+      const target = await verifiedFilePath(candidate).catch(() => null);
+      if (!target || !folders.some(folder => within(folder, target.path)) || within(context.paths.mind, target.path)
+        || within(context.paths.localDirectory, target.path) && !(own && within(own, target.path))
+        || target.path.split(path.sep).some(part => part.toLowerCase() === '.git')) return false;
+    }
+    return true;
+  }
   if (operation.kind === 'process') {
     if (typeof operation.command !== 'string' || !operation.command || operation.command.length > 4096 || typeof operation.cwd !== 'string') return false;
     const executable = operation.command.match(/^\s*(?:"([^"]+)"|'([^']+)'|(\S+))/);
     if (executable && /^git(?:\.exe|\.cmd|\.bat)?$/i.test(path.win32.basename((executable[1] ?? executable[2] ?? executable[3]).replaceAll('/', '\\')))) return false;
-  } else if (operation.kind !== 'write' || binding.role !== 'builder' || !Array.isArray(operation.paths) || !operation.paths.length || operation.paths.length > 256) return false;
+  } else if (operation.kind !== 'tool' && (operation.kind !== 'write' || binding.role !== 'builder' || !Array.isArray(operation.paths) || !operation.paths.length || operation.paths.length > 256)) return false;
   const { verifiedFilePath } = await import('./file-access.mjs');
   const owned = (await readPrivate(context, binding.runId, `scopes/${binding.attemptId}.json`)).record;
-  const paths = operation.kind === 'process' ? [operation.cwd] : operation.paths, verified = [];
+  // A tool names no file: its card is its words alone.
+  const paths = operation.kind === 'process' ? [operation.cwd] : operation.kind === 'tool' ? [] : operation.paths, verified = [];
   const inside = (root, file) => { const relative = path.relative(root, file); return relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative); };
   for (const candidate of paths) {
     const target = await verifiedFilePath(candidate);
@@ -455,15 +489,18 @@ export async function requestPlanNativeOperation(context, input, boundary) {
       modified: String(target.state.mtimeNs), changed: String(target.state.ctimeNs) });
   }
   const { requestApproval, readApproval } = await import('./approvals.mjs');
-  const pattern = { resource: owned.scope.id, path: verified[0].path, operation: 'write', snapshot: hashBytes(Buffer.from(canonicalJson({ operation, verified }))) };
+  const pattern = { resource: owned.scope.id, path: verified[0]?.path ?? 'tool', operation: 'write', snapshot: hashBytes(Buffer.from(canonicalJson({ operation, verified }))) };
   // The person approves what they can read: the exact command, or every exact path. What cannot be shown whole is refused.
-  const display = operation.kind === 'process' ? `Run this exact command in ${verified[0].path}: ${operation.command}`
+  const display = operation.kind === 'tool' ? operation.display : operation.kind === 'process' ? `Run this exact command in ${verified[0].path}: ${operation.command}`
     : `Change these exact files: ${verified.map(item => item.path).join(' | ')}`;
   if (display.length > FILE_DISPLAY_MAX) return false;
   const pending = await requestApproval(context, { action: 'file.write', pattern, display, alwaysAllowed: false, operationId: String(operation.id) });
   const deadline = Date.now() + Math.min(120000, context.nativeApprovalTimeoutMs ?? 120000);
   for (;;) {
-    if (boundary.signal?.aborted || Date.now() >= deadline) return false;
+    if (boundary.signal?.aborted || Date.now() >= deadline) {
+      await import('./approvals.mjs').then(module => module.cancelApproval(context, pending.approval.id)).catch(() => {});
+      return false;
+    }
     const approval = await readApproval(context, pending.approval.id);
     if (Date.parse(approval.expiresAt) <= context.now()) return false;
     if (!['pending', 'answering'].includes(approval.state)) {
@@ -562,7 +599,7 @@ export async function ingestPlanSignal(context, value, witness = null) {
       const approval = (await readPrivate(context, run.id, 'approval.json')).record;
       if (taskState === 'done' && approval.commits) {
         try { await commitPlanTask(context, { ...approval, plan: publicPlan(plan.record) }, attempt.taskId); }
-        catch (error) { taskState = 'cleanup_pending'; state.commitError = error.code ?? 'git_unavailable'; task.state = 'stuck'; }
+        catch (error) { if (durableFileFailure(error)) throw error; taskState = 'cleanup_pending'; state.commitError = error.code ?? 'git_unavailable'; task.state = 'stuck'; }
       }
       if (taskState === 'done' || taskState === 'failed') {
         task.state = taskState;
@@ -584,7 +621,7 @@ export async function ingestPlanSignal(context, value, witness = null) {
         if (checkpoint) {
           if (state.summary) checkpoint.messages = [...(checkpoint.messages ?? []), { role: 'assistant', content: state.summary }];
           const prior = await readPrivate(context, run.id, 'conversations/planner.json');
-          entries.push(entry(runPrivateFile(context, run.id, 'conversations/planner.json'), prior.bytes, { runsIn: plan.record.roles.planner.runsIn, checkpoint }, true));
+          entries.push(entry(runPrivateFile(context, run.id, 'conversations/planner.json'), prior.bytes, { runsIn: plan.record.roles.planner.runsIn, checkpoint: maskSavedKeysDeep(checkpoint) }, true));
         }
       }
     }
@@ -687,8 +724,13 @@ export async function controlRun(context, id, input) {
 async function controlRunOperation(context, id, input) {
   const fields = { stop_step: ['attemptId'], retry_start: ['attemptId'], retry_task: ['attemptId'], replace_role: ['role', 'assignment'], resend: ['messageId', 'recipientId'], stop_run: [] };
   if (!fields[input?.action]) planError(); exactPlanObject(input, ['action', 'expectedRevision', ...fields[input.action]]);
-  const { record: run } = await readRunRecord(context, id); owner(context, run); open(run); revision(run, input.expectedRevision);
+  const { record: run } = await readRunRecord(context, id); owner(context, run);
+  // A task that failed has no open attempt and its run is ending or ended: Retry runs that one task again (board 7-6e draws it on the row as it does for a stalled task).
+  const failedAttempt = input.action === 'retry_task' ? await failedTaskAttempt(context, run, input.attemptId) : null;
+  if (!failedAttempt) open(run);
+  revision(run, input.expectedRevision);
   const requestId = context.receipt?.requestId ?? randomUUID();
+  if (failedAttempt) return retryFailedTask(context, id, run, failedAttempt, requestId);
   if (input.action === 'stop_step') { await stopRunStep(context, id, input.attemptId); return { runId: id, requestId }; }
   if (input.action === 'stop_run') {
     await withLocalChanges(context.store, async () => {
@@ -753,6 +795,43 @@ async function controlRunOperation(context, id, input) {
   });
 }
 
+async function failedTaskAttempt(context, run, attemptId) {
+  const attempt = run.attempts.find(item => item.id === attemptId && item.resolved && item.role === 'builder' && item.taskId);
+  if (!attempt) return null;
+  const task = (await readPlanRecord(context, run.planId)).record.tasks.find(item => item.id === attempt.taskId);
+  return task?.state === 'failed' ? attempt : null;
+}
+async function retryFailedTask(context, id, run, old, requestId) {
+  // The failed attempt is resolved only after its process exited and its cleanup was verified, so nothing is left to close here.
+  const previous = await readPrivate(context, id, `intents/${old.id}.json`);
+  // The failure asked the run to stop: let that stop end first, so it cannot close the run again after it is reopened here (the revision was checked before).
+  await Promise.allSettled([...(context.store.runStops?.values() ?? [])]);
+  return withLocalChanges(context.store, async () => {
+    const latest = (await readRunRecord(context, id)).record;
+    const plan = await readPlanRecord(context, latest.planId), task = plan.record.tasks.find(item => item.id === old.taskId);
+    if (!task || task.state !== 'failed') runError('plan_changed');
+    Object.assign(task, { state: 'todo', step: null, stepAt: null });
+    const attemptId = randomUUID(), intent = { ...previous.record, attemptId, requestId, state: 'prepared', sessionId: null, dispatcherRole: 'coordinator' };
+    delete intent.binding; delete intent.native;
+    Object.assign(latest, { state: 'open', closedAt: null });
+    latest.attempts = latest.attempts.filter(attempt => attempt.id !== old.id); latest.watches = latest.watches.filter(watch => watch.attemptId !== old.id);
+    latest.attempts.push({ ...old, id: attemptId, confirmedAt: null, sentAt: stamp(context), resolved: false, sessionId: null, notifications: [] });
+    const entries = [entry(runPrivateFile(context, id, `intents/${attemptId}.json`), null, intent, true), entry(planFile(context, plan.record.id), plan.bytes, planRevision(plan.record))];
+    // The failure stopped the coordinator with the run; the tasks after this one are dispatched by it (decision 24), so the plan is supervised again: a coordinator is started unless one runs.
+    let coordinatorId = null;
+    if (!latest.attempts.some(attempt => attempt.role === 'coordinator' && !attempt.resolved)) {
+      coordinatorId = randomUUID();
+      const override = (await readPrivate(context, id, 'assignments/coordinator.json')).record;
+      latest.attempts.push({ id: coordinatorId, role: 'coordinator', taskId: null, sentAt: stamp(context), confirmedAt: null, resolved: false, sessionId: null, notifications: [] });
+      entries.push(entry(runPrivateFile(context, id, `intents/${coordinatorId}.json`), null, { requestId: randomUUID(), runId: id, attemptId: coordinatorId, assignment: override?.assignment ?? plan.record.roles.coordinator, role: 'coordinator', taskId: null, state: 'prepared', sessionId: null }, true));
+    }
+    await appendRun(context, latest, { eventId: requestId, kind: 'retry', role: old.role, taskId: old.taskId, values: {} }, entries, { status: 202, body: { runId: id, requestId } });
+    actorTable(context).delete(old.sessionId); if (liveRunProcess(context, id, old.id)) retireRunProcess(context, id, old.id);
+    if (coordinatorId) queueLaunch(context, id, coordinatorId);
+    queueLaunch(context, id, attemptId); return { runId: id, requestId };
+  });
+}
+
 export async function recoverRuns(context) {
   await drainRunLaunches(context); const result = [];
   for (const id of await runIds(context)) {
@@ -780,7 +859,7 @@ export async function recoverRuns(context) {
             if (latest.state === 'stopping') queueStop(context, id);
           });
           continue;
-        } catch { /* Commit uncertainty retains the open task and its original approval. */ }
+        } catch (error) { if (durableFileFailure(error)) throw error; /* Commit uncertainty retains the open task and its original approval. */ }
       }
       const intent = (await readPrivate(context, id, `intents/${attempt.id}.json`)).record;
       if (run.state === 'open' && intent?.state === 'prepared') queueLaunch(context, id, attempt.id);
@@ -817,6 +896,10 @@ export function planToolSchemas() {
   return Object.entries(definitions).map(([name, properties]) => ({ name, description: name.replaceAll('_', ' '), inputSchema: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false } }));
 }
 export async function callPlanTool(context, name, input) {
+  // What a plan actor sends (a report and its summary, a message, a dispatch) is cut of every saved API key before it is checked or
+  // stored: every plan tool comes in here, from the tool server, the local model and a plan session's own tools (package G1 follow-up).
+  await ensureKeyMasking(context);
+  input = maskSavedKeysDeep(input);
   const definition = planToolSchemas().find(tool => tool.name === name);
   if (!definition) planError(); exactPlanObject(input, definition.inputSchema.required);
   await assertPlanActor(context, input.runId, input.attemptId, { report: name === 'plan_report' });
@@ -844,7 +927,15 @@ export async function validatePlanRunBundle(context, entries, machine) {
   const incoming = new Map(selected.map(item => [item.target.path, item.bytes]));
   for (const item of selected) {
     const match = /^user\/gui\/(plans|runs)\/([a-f0-9-]{36})\/(plan\.json|run\.json|log\/\d{12}\.json)$/.exec(item.target.path);
-    if (!match || item.deleted || !item.bytes || item.bytes.length > 16000000) runError('invalid_pack', 422);
+    if (!match) runError('invalid_pack', 422);
+    if (item.deleted) {
+      // Only the computer that made a plan or a run may take it away (Delete for good of a conversation that was its only agent).
+      const ownerPath = match[3].startsWith('log/') ? `user/gui/runs/${match[2]}/run.json` : item.target.path;
+      const ownerBytes = await readBytes(context.store, path.join(context.paths.mind, ownerPath));
+      if (!ownerBytes || JSON.parse(ownerBytes).machine !== machine) runError('invalid_record_owner', 422);
+      continue;
+    }
+    if (!item.bytes || item.bytes.length > 16000000) runError('invalid_pack', 422);
     const record = JSON.parse(item.bytes);
     const currentBytes = await readBytes(context.store, path.join(context.paths.mind, item.target.path));
     const current = currentBytes ? JSON.parse(currentBytes) : null;

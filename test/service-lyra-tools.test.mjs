@@ -3,7 +3,7 @@ import test from 'node:test';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { lyraToolDefinitions, validateLyraInput } from '../engine/service/lyra.mjs';
+import { LYRA_ASKS, lyraToolDefinitions, validateLyraInput } from '../engine/service/lyra.mjs';
 import { bindLocalTools } from '../engine/service/bridge.mjs';
 import { callLocalTool } from '../engine/service/mcp.mjs';
 import { answerApproval, listApprovals, readApproval } from '../engine/service/approvals.mjs';
@@ -46,10 +46,13 @@ async function world(t, options = {}) {
 function event(name, input, permission = 'ask', id = randomUUID()) { return { type: 'tool_call', id, name, input, permission }; }
 const call = (world, value, signal) => callLocalTool(world.context, world.registration, value, signal);
 
-test('C15 catalog uses the actual strict ToolProperty subset and the sixteen fixed bilingual titles', () => {
-  const tools = lyraToolDefinitions(); assert.equal(tools.length, 16); assert.equal(new Set(tools.map(tool => tool.name)).size, 16);
+// B21b item 6 (brief-b21b-sessions.md): the sixteen C15 tools plus the four ask tools (engine/service/lyra.mjs:142-147).
+test('C15 catalog uses the actual strict ToolProperty subset and the twenty fixed bilingual titles', () => {
+  const tools = lyraToolDefinitions(); assert.equal(tools.length, 26); assert.equal(new Set(tools.map(tool => tool.name)).size, 26); // 21 before P21, plus the five browser tools
   for (const tool of tools) {
     assert.deepEqual(Object.keys(tool).sort(), ['description', 'effect', 'inputSchema', 'name', 'private', 'title']);
+    // Lyra refuses the whole registration for any other effect (packages/service/src/tools.ts).
+    assert.equal(['read', 'change', 'send'].includes(tool.effect), true, `${tool.name} ${tool.effect}`);
     assert.equal(tool.private, true); assert.equal(tool.description, tool.title.en);
     assert.equal(/^[a-z][a-z0-9_]{0,47}$/.test(tool.name), true);
     assert.equal(tool.title.en.length <= 60 && tool.title.es.length <= 60, true);
@@ -146,7 +149,11 @@ test('read tools bound excerpts, protect environment/key values and refuse servi
   assert.equal((await call(state, event('m1nd_read', { resourceId: 'unit:root:foreign' }, 'allowed'))).error, 'failed');
   assert.equal((await call(state, event('file_read', { path: state.stateFile, start: 0, end: 8000 }, 'allowed'))).error, 'failed');
   const git = path.join(state.directory, '.git'); await mkdir(git); await writeFile(path.join(git, 'config'), value);
-  assert.equal((await call(state, event('file_read', { path: path.join(git, 'config'), start: 0, end: 8000 }, 'allowed'))).error, 'failed');
+  // Git's own files are read only after the person's card, as with the program's tools (L6).
+  const asked = state.asks.length;
+  assert.equal((await call(state, event('file_read', { path: path.join(git, 'config'), start: 0, end: 8000 }, 'allowed'))).error, undefined);
+  assert.equal(state.asks.length, asked + 1);
+  assert.equal(state.asks.at(-1).pattern.operation, 'read');
 });
 
 test('outside-scope approval is separate, exact and consumed once, without widening the next callback', async t => {
@@ -185,7 +192,10 @@ test('abort during an app ask leaves file bytes unchanged and settles only the o
   while (!state.asks.length && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(state.asks.length, 1); controller.abort();
   assert.deepEqual(await work, { error: 'failed' }); assert.deepEqual(await readdir(state.directory), []);
-  assert.equal((await listApprovals(state.context)).items[0].alwaysAllowed, false);
+  // The card of a stopped call is closed with it.
+  let closed;
+  for (const until = Date.now() + 3000; Date.now() < until && !(closed = (await listApprovals(state.context, { state: 'cancelled' })).items[0]);) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(closed?.alwaysAllowed, false);
 });
 
 test('authored sends and read acknowledgments need person consent and retain their durable identities on replay', async t => {
@@ -266,4 +276,17 @@ test('plan_propose validates a bounded proposal, is offered only to a cluster le
   assert.deepEqual([plan.chatId, plan.approved, plan.tasks.map(task => task.actorId)], [cluster.chatId, false, [state.registration.unitId, state.registration.unitId]]);
   assert.deepEqual((await readCollection(owner, 'tasks', {})).items.map(task => task.toId), [state.registration.unitId, state.registration.unitId]);
   assert.equal((await lead.call(event('plan_propose', { ...proposal, clusterId: randomUUID() }))).error, 'failed'); assert.equal((await listPlans(owner)).items.length, 1);
+});
+
+test('a question to the person is a send and is itself their decision: no approval card comes before it', async t => {
+  const state = await world(t);
+  assert.deepEqual(lyraToolDefinitions().filter(tool => LYRA_ASKS.includes(tool.name)).map(tool => [tool.name, tool.effect]), [['ask_person', 'send'], ['read_request', 'send']]);
+  for (const permission of ['ask', 'allowed']) {
+    const answer = await call(state, event('ask_person', { shape: 'type', title: 'Which pot?', requestId: randomUUID() }, permission));
+    assert.equal(answer.error, undefined, JSON.stringify(answer));
+    assert.equal(answer.decision, permission === 'ask' ? 'once' : undefined);
+    assert.ok(JSON.parse(answer.output).askId ?? JSON.parse(answer.output).id);
+  }
+  assert.equal(state.asks.filter(item => item.action === 'file.write').length, 0, 'no approval of its own');
+  assert.equal((await listApprovals(state.context, { state: 'approved' })).total, 0);
 });

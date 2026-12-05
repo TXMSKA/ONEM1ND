@@ -1,5 +1,5 @@
 import { createOperation, request as apiRequest } from "./api.mjs";
-import { clusterGlyph, icon } from "./components.mjs";
+import { clusterGlyph, icon, pathIcon } from "./components.mjs";
 import { PRESET_ICON, displayName, unitDisplayName } from "./hierarchy.mjs";
 import {
   FRAME_HEAD,
@@ -21,10 +21,17 @@ import {
 } from "./map-geometry.mjs";
 import { isAfterCursor } from "./state.mjs";
 import { clusterCamera, interpolateCamera } from './cluster-geometry.mjs';
-import { buildCanvasModel, canvasSnapshot, createCanvasActivity, liveCanvasActivity, recordCanvasActivity } from './canvas-model.mjs';
-import { text } from './i18n.mjs';
+import { buildCanvasModel, canvasBoxes, canvasSnapshot, createCanvasActivity, liveCanvasActivity, recordCanvasActivity } from './canvas-model.mjs';
+import { createCanvasController, placeSelectionBar } from './canvas-controller.mjs';
+import { clampCanvasZoom } from './map-geometry.mjs';
+import { routeAll } from './router.mjs';
+import { loadResource } from './state.mjs';
+import { text, unitContext } from './i18n.mjs';
 import { clientLabel } from './clusters.mjs';
-import { roleLabel } from './start-copy.mjs';
+import { machineAway, notAnsweringText, runsOnText } from './devices-view.mjs';
+import { roleLabel, startText } from './start-copy.mjs';
+import { liveRowText } from './session-copy.mjs';
+import { roomBoxes } from './canvas-rooms.mjs';
 
 export const NODE_RADIUS = 28;
 
@@ -51,6 +58,7 @@ function layoutRecord(saved) {
 // Below these scales a name, a badge or a mark would be smaller than it can be read, so it is not drawn.
 const LABEL_ZOOM = 0.4, DETAIL_ZOOM = 0.3, GLYPH_ZOOM = 0.5;
 const QUIET_RETRIES = [900, 2500];
+const ARRIVE_MS = 700;
 
 // The size a cluster's name is drawn at, [at a scale of one, smallest, largest]: a folded or empty cluster is a chip, an open one a title.
 const NAME_SIZE = { chip: [11.5, 6.5, 13], title: [12.5, 7, 20] };
@@ -73,6 +81,14 @@ export function nameFit(zone, text, zoom, measure) {
   const side = zoom >= LABEL_ZOOM ? 22 * scale : 0;
   const parts = [caption, badge?.width ?? 0, side].filter(Boolean), chipGap = 4 * scale, chipPad = 4 * scale;
   return { ...fit, badge, side, chipGap, chipPad, width: Math.max(fit.width, parts.reduce((sum, part) => sum + part, 0) + chipGap * (parts.length - 1) + chipPad * 2) };
+}
+
+// The computer an agent's card runs on when it is not this one, and whether that computer stopped answering (B21e).
+function cardPlace(map, card) {
+  const store = map.store, unit = store?.indexes?.units?.get?.(card.id), machine = unit?.machine ?? card.machine ?? null;
+  const here = store?.settings?.service?.machine ?? store?.view?.mind?.machine ?? null;
+  if (!machine || !here || machine === here) return null;
+  return { machine, away: Boolean(machineAway(store?.view?.machines ?? [], machine)) };
 }
 
 export function createMap({ units = [], groups = [], saved = { nodes: {}, groups: {} }, api = null, store = null, snapshot = null } = {}) {
@@ -138,6 +154,8 @@ export function adoptInitialLayout(map, saved) {
   map.origins = placed.origins;
   map.revision = wrapped.revision;
   map.authoritative = { layout: structuredClone(layout), revision: wrapped.revision };
+  // The saved places arrive after the first fit when the page opens: while the view is still the fitted one, it is fitted again.
+  if (map.autoFit) map.refit = true;
   return true;
 }
 
@@ -418,7 +436,7 @@ export function renderMap(document, host, map, labels = {}) {
     message.className = "map-action";
     message.dataset.action = "message-group";
     message.setAttribute("data-action", "message-group");
-    message.textContent = labels.messageGroup ?? "Message as group";
+    message.textContent = labels.messageGroup ?? "Message group";
     message.addEventListener("click", () => requestGroupMessage(map));
     const connect = document.createElement("button");
     connect.type = "button";
@@ -821,7 +839,7 @@ export function wheelZoom(map, event, rect) {
   const client = { x: event.clientX, y: event.clientY };
   const world = toWorld(client, rect, map.view);
   const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
-  map.view.zoom = Math.min(2.5, Math.max(Number.MIN_VALUE, map.view.zoom * factor));
+  map.view.zoom = map.store || map.canvasInput ? clampCanvasZoom(map.view.zoom * factor) : Math.min(2.5, Math.max(Number.MIN_VALUE, map.view.zoom * factor));
   map.view.x = client.x - rect.left - world.x * map.view.zoom;
   map.view.y = client.y - rect.top - world.y * map.view.zoom;
   event.preventDefault?.();
@@ -971,6 +989,11 @@ function nodeExtent(node) {
 }
 
 export function graphBounds(map) {
+  // On the free canvas the graph is the cards as they are drawn and the frames around them, nothing else.
+  if (map.store || map.canvasInput) {
+    const model = canvasForMap(map);
+    return [...canvasBoxes(model), ...roomBoxes(roomsFor(map, model, map.canvasFar?.value > 0.5))].map(box => ({ x: box.x, y: box.y, width: box.w, height: box.h }));
+  }
   return [...personalZones(map).map(({ bounds: b }) => ({ x: b.x, y: b.y, width: b.w, height: b.h })),
     ...paintNodes(map).map(nodeExtent)];
 }
@@ -989,6 +1012,7 @@ export function settlePositions(map) {
 }
 
 export function fitMap(map, rect = hostRect(map.host)) {
+  if (map.store || map.canvasInput) return controllerFor(map).fit(rect);
   map.flight = null;
   map.focusedFolder = null;
   map.view = clusterCamera(graphBounds(map), rect, 48, 1.15);
@@ -1225,7 +1249,9 @@ function refresh(map) {
     const cardRef = active?.getAttribute?.('data-card-ref');
     const canvasGroupId = active?.getAttribute?.('data-canvas-group-id');
     const helping = Boolean(active) && active === map.helpButton;
+    const focusKey = active?.getAttribute?.('data-focus-key');
     renderMap(map.document, map.host, map, map.labels ?? {});
+    if (focusKey) [...(map.host.querySelectorAll?.('[data-focus-key]') ?? [])].find(node => node.getAttribute('data-focus-key') === focusKey)?.focus?.();
     // A node and its Connect handle share the unit id, so focus returns to the same kind of control.
     if (id) [...map.host.querySelectorAll(`[data-unit-id="${id}"]`)].find((node) => (node.getAttribute?.("data-handle") ?? null) === handle)?.focus?.();
     if (groupId) map.host.querySelector(`[data-group-id="${groupId}"]`)?.focus?.();
@@ -1301,7 +1327,12 @@ export function setCanvasSnapshot(map, snapshot) {
     map.revision = snapshot.layoutRevision ?? null;
     for (const card of buildCanvasModel(snapshot).cards) {
       const point = card.kind === 'agent' ? map.saved.nodes[card.id] : map.saved.cards?.[card.ref];
-      if (point && !map.pending.has(card.id) && !map.gesture?.ids?.includes(card.id)) map.positions[card.id] = { ...point };
+      if (point && !map.pending.has(card.id) && !map.gesture?.ids?.includes(card.id)) {
+        // The places the service saved can arrive after the first fit, when the page opens: while the view is still the fitted one, it is fitted again.
+        const before = map.positions[card.id];
+        if (map.autoFit && (before?.x !== point.x || before?.y !== point.y)) map.refit = true;
+        map.positions[card.id] = { ...point };
+      }
     }
   }
   return canvasForMap(map);
@@ -1317,6 +1348,67 @@ function canvasForMap(map) {
   map.positions = model.positions;
   map.canvasModel = model;
   return model;
+}
+
+// The rooms of the canvas: an outline around each room's cards, and a linked copy of an agent in each other room it is in.
+// Before a fit the zoom is not known yet; a far fit lands near this scale.
+const FIT_FAR_ZOOM = 0.64;
+function roomsFor(map, model, far = map.canvasFar?.value > 0.5, zoom = map.view?.zoom ?? 1) {
+  return { outlines: [], copies: [] };
+}
+
+const ROOM_GLYPH = 'M4 4h16v16H4zM9 9h6v6H9z';
+
+// Each room's outline (solid when it is the selected room), its name and count on the edge, its linked copies and their ties.
+function drawRooms(map, dom, rooms, wires, layer) {
+  const document = map.document;
+  dom.rooms = { key: roomKey(rooms), outlines: new Map(), copies: new Map() };
+  for (const outline of rooms.outlines) {
+    const b = outline.bounds;
+    const rect = canvasForElement(document, 'rect', { class: `canvas-room${outline.selected ? ' is-selected' : ''}${outline.far ? ' is-far' : ''}`, x: b.x, y: b.y, width: b.w, height: b.h,
+      'data-room-outline': outline.id, 'data-room-selected': outline.selected });
+    wires.append(rect);
+    const caption = canvasForElement(document, 'div', { class: `canvas-room-cap${outline.selected ? ' is-selected' : ''}`, 'data-room-caption': outline.id });
+    caption.append(pathIcon(document, ROOM_GLYPH, 'icon'), canvasForElement(document, 'b', {}, outline.title), canvasForElement(document, 'span', {}, outline.caption));
+    Object.assign(caption.style, { left: `${b.x + 14}px`, top: `${b.y}px` });
+    layer.append(caption);
+    dom.rooms.outlines.set(outline.id, { rect, caption });
+  }
+  for (const copy of rooms.copies) {
+    const tieLine = canvasForElement(document, 'path', { class: 'canvas-room-tie', d: `M${copy.tie.from.x} ${copy.tie.from.y}L${copy.tie.to.x} ${copy.tie.to.y}`, 'data-room-tie': `${copy.roomId}:${copy.unitId}` });
+    wires.append(tieLine);
+    const far = Boolean(copy.box.round);
+    const node = canvasForElement(document, 'div', { class: 'canvas-room-copy', 'data-room-copy': copy.unitId, 'data-room': copy.roomId, 'data-far': far, role: 'img', 'aria-label': `${copy.title}, ${copy.note}` });
+    const avatar = canvasForElement(document, 'span', { class: 'canvas-avatar' }); avatar.append(icon(document, roleIcon(copy.role)));
+    if (far) node.append(avatar, canvasForElement(document, 'span', { class: 'canvas-far-label' }, copy.title), canvasForElement(document, 'span', { class: 'canvas-far-label canvas-far-note' }, copy.note));
+    else {
+      const words = canvasForElement(document, 'span', { class: 'canvas-title' });
+      words.append(canvasForElement(document, 'strong', {}, copy.title), canvasForElement(document, 'small', {}, copy.note));
+      node.append(avatar, words);
+    }
+    Object.assign(node.style, { left: `${copy.box.x}px`, top: `${copy.box.y}px`, width: `${copy.box.w}px`, height: `${copy.box.h}px` });
+    layer.append(node);
+    dom.rooms.copies.set(`${copy.roomId}:${copy.unitId}`, { node, tie: tieLine });
+  }
+}
+
+const roomKey = rooms => [...rooms.outlines.map(outline => `${outline.id}:${outline.selected}:${outline.far}:${outline.title}:${outline.caption}`), ...rooms.copies.map(copy => `${copy.roomId}:${copy.unitId}:${copy.note}`)].join('|');
+
+// A gesture moves the outlines and copies with the cards, without drawing the canvas again; a room that changed is drawn again.
+function patchRooms(map, dom, model) {
+  const rooms = roomsFor(map, model);
+  if (!dom.rooms || dom.rooms.key !== roomKey(rooms)) return false;
+  for (const outline of rooms.outlines) {
+    const parts = dom.rooms.outlines.get(outline.id), b = outline.bounds;
+    for (const [key, value] of Object.entries({ x: b.x, y: b.y, width: b.w, height: b.h })) parts.rect.setAttribute(key, String(value));
+    Object.assign(parts.caption.style, { left: `${b.x + 14}px`, top: `${b.y}px` });
+  }
+  for (const copy of rooms.copies) {
+    const parts = dom.rooms.copies.get(`${copy.roomId}:${copy.unitId}`);
+    Object.assign(parts.node.style, { left: `${copy.box.x}px`, top: `${copy.box.y}px` });
+    parts.tie.setAttribute('d', `M${copy.tie.from.x} ${copy.tie.from.y}L${copy.tie.to.x} ${copy.tie.to.y}`);
+  }
+  return true;
 }
 
 export function applyCanvasEvent(map, event) {
@@ -1348,6 +1440,19 @@ function animateCanvas(map, moving) {
 
 // The canvas is drawn with the rules of styles.css (.map[data-canvas="free"]): the content policy allows no inline style element.
 
+// The screen width a far name may take without reaching the next name in its row: the gap to the nearest mark whose
+// name sits at about the same height, less a margin, between 56 and 180 pixels.
+function farLabelRoom(cards, card, zoom) {
+  const cx = card.box.x + card.box.w / 2, cy = card.box.y + card.box.h / 2;
+  let nearest = Infinity;
+  for (const other of cards) {
+    if (other === card) continue;
+    const ox = other.box.x + other.box.w / 2, oy = other.box.y + other.box.h / 2;
+    if (Math.abs(oy - cy) * zoom < 24) nearest = Math.min(nearest, Math.abs(ox - cx) * zoom);
+  }
+  return Math.max(56, Math.min(180, Math.floor(nearest - 12)));
+}
+
 function canvasForElement(document, tag, attributes = {}, content = null) {
   const node = tag === 'path' || tag === 'g' || tag === 'circle' || tag === 'rect' || tag === 'svg'
     ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
@@ -1356,45 +1461,355 @@ function canvasForElement(document, tag, attributes = {}, content = null) {
   return node;
 }
 
-// Until the canvas has its own menu, a right click keeps the Map's existing menus: an agent card opens the agent's menu,
-// anywhere else opens New agent, New cluster and Fit, so creation stays reachable without the Hierarchy panel.
-function canvasContextMenu(map, host, event) {
-  if (!map.onContextMenu) return;
-  event.preventDefault?.();
-  const unitId = event.target?.closest?.('[data-unit-id]')?.getAttribute?.('data-unit-id');
-  const box = !event.clientX && !event.clientY ? event.target?.getBoundingClientRect?.() : null;
-  const world = toWorld({ x: event.clientX, y: event.clientY }, hostRect(host), map.view);
-  map.onContextMenu({ ...(unitId ? { kind: 'unit', id: unitId } : { kind: 'map', world }),
-    x: box ? box.left + box.width / 2 : event.clientX, y: box ? box.top + box.height / 2 : event.clientY });
+// The language the canvas speaks: the viewer's own setting, else the page's.
+function canvasLanguage(map) {
+  return map.store?.viewer?.language ?? map.store?.settings?.settings?.language ?? map.store?.view?.settings?.language ?? map.document?.documentElement?.lang ?? 'en';
+}
+
+// The record a write returned, taken into what the canvas draws at once; the stream and the next read confirm it.
+function applyCanvasRecord(map, collection, record) {
+  if (!record?.id) return;
+  const index = { cards: 'canvasCards', groups: 'canvasGroups', connections: 'canvasConnections' }[collection];
+  if (map.store) { map.store.indexes[index].set(record.id, record); return; }
+  const canvas = map.canvasInput.canvas ??= { cards: [], groups: [], connections: [] };
+  const list = canvas[collection] ??= [];
+  const at = list.findIndex(item => item.id === record.id);
+  if (at >= 0) list[at] = record; else list.push(record);
+}
+
+function refreshCanvasData(map) {
+  if (!map.api || !map.store || map.disposed) return Promise.resolve(null);
+  // The canvas records and the layout revision they were written against: a card made at a point changes both.
+  return Promise.all([loadResource(map.store, map.api, '/canvas', 'canvas'), map.inFlight ? null : refreshCurrentLayout(map)])
+    .then(() => { if (!map.disposed) refresh(map); }, () => null);
+}
+
+// The screen position of a card's bottom left corner, where its menu opens from the keyboard.
+function cardScreenBox(map, card) {
+  const rect = hostRect(map.host);
+  return { x: rect.left + map.view.x + card.box.x * map.view.zoom, y: rect.top + map.view.y + (card.box.y + card.box.h) * map.view.zoom + 6 };
+}
+
+function controllerFor(map) {
+  if (map.controller) return map.controller;
+  const controller = createCanvasController(map, {
+    redraw: () => refresh(map),
+    patch: (viewOnly) => schedulePatch(map, viewOnly),
+    model: () => canvasForMap(map),
+    // Fit frames the room outlines too, as they are drawn at that detail.
+    modelAt: (far) => {
+      const snapshot = map.store ? canvasSnapshot(map.store) : map.canvasInput;
+      const model = buildCanvasModel(snapshot, { layout: map.saved, positions: map.positions, far });
+      return { ...model, frames: [...model.frames, ...roomBoxes(roomsFor(map, model, far > 0.5, far > 0.5 ? FIT_FAR_ZOOM : 1)).map((bounds, index) => ({ id: `room:${index}`, bounds }))] };
+    },
+    setDetail: (far) => { Object.assign(map.canvasFar ??= {}, { goal: far, value: far ? 1 : 0, from: far ? 1 : 0, startedAt: clock(map) }); },
+    language: () => canvasLanguage(map),
+    queueLayoutPatch, flushLayout,
+    refreshCanvas: () => refreshCanvasData(map),
+    applyRecord: (collection, record) => { applyCanvasRecord(map, collection, record); },
+    capture: (event) => { try { map.host?.setPointerCapture?.(event.pointerId); } catch { /* the gesture goes on without capture */ } },
+    cardScreenBox: (card) => cardScreenBox(map, card),
+    panMode: (on) => map.host?.setAttribute?.('data-pan', String(on)),
+    focusHost: () => { if (map.host && map.document?.activeElement !== map.host) map.host.focus?.({ preventScroll: true }); },
+  });
+  map.controller = controller;
+  return controller;
+}
+
+// A frame of the gesture is drawn without drawing the canvas again: the elements stay, so a hover, a transition and the focus survive.
+function schedulePatch(map, viewOnly = false) {
+  const view = map.document?.defaultView;
+  if (!view?.requestAnimationFrame) { patchCanvas(map, viewOnly); return; }
+  map.patchViewOnly = map.patchFrame ? Boolean(map.patchViewOnly && viewOnly) : Boolean(viewOnly);
+  if (map.patchFrame) return;
+  map.patchFrame = view.requestAnimationFrame(() => { const only = map.patchViewOnly; map.patchFrame = null; map.patchViewOnly = false; if (!map.disposed) patchCanvas(map, only); });
+}
+
+function cardState(map, card) {
+  const state = map.canvas;
+  if (map.gesture?.dragging && map.gesture.ids?.includes(card.id) && map.gesture.kind !== 'pan') return 'lift';
+  if (state?.pressed === card.id) return 'press';
+  if (state?.settling?.has(card.id)) return 'settle';
+  return null;
+}
+
+function applyCanvasView(map, dom) {
+  const zoom = map.view.zoom;
+  dom.layer.style.transform = `translate(${map.view.x}px,${map.view.y}px) scale(${zoom})`;
+  dom.group.setAttribute('transform', `translate(${map.view.x} ${map.view.y}) scale(${zoom})`);
+  dom.host.style.backgroundSize = `${28 * zoom}px ${28 * zoom}px`;
+  dom.host.style.backgroundPosition = `${map.view.x}px ${map.view.y}px`;
+}
+
+// What a gesture adds on top of the drawing: the dashed place a held card left, the marquee and the wire that follows the pointer.
+function drawOverlay(map, dom, model) {
+  const document = map.document, state = map.canvas ?? {};
+  const layer = [], wires = [];
+  if (map.gesture?.dragging && map.gesture.kind === 'move' && state.ghosts) {
+    for (const [id, point] of Object.entries(state.ghosts)) {
+      const card = model.cards.find(item => item.id === id);
+      if (!card) continue;
+      const ghost = canvasForElement(document, 'div', { class: 'canvas-ghost', 'aria-hidden': true, 'data-ghost': card.ref, 'data-round': Boolean(card.box.round) });
+      Object.assign(ghost.style, { left: `${point.x + (card.box.x - card.x)}px`, top: `${point.y + (card.box.y - card.y)}px`, width: `${card.box.w}px`, height: `${card.box.h}px` });
+      layer.push(ghost);
+    }
+  }
+  if (map.gesture?.kind === 'marquee' && map.gesture.dragging) {
+    const { start, current } = map.gesture;
+    const marquee = canvasForElement(document, 'div', { class: 'canvas-marquee', 'aria-hidden': true, 'data-marquee': 'true' });
+    Object.assign(marquee.style, { left: `${Math.min(start.x, current.x)}px`, top: `${Math.min(start.y, current.y)}px`, width: `${Math.abs(current.x - start.x)}px`, height: `${Math.abs(current.y - start.y)}px` });
+    layer.push(marquee);
+  }
+  const pending = map.pendingConnect;
+  const source = pending?.source ? model.byRef.get(pending.source) : null;
+  if (source && pending.point) {
+    const target = pending.target ? model.byRef.get(pending.target) : null;
+    const end = target ? target.box : { x: pending.point.x - 1, y: pending.point.y - 1, w: 2, h: 2 };
+    const others = model.cards.filter(card => card.ref !== source.ref && card.ref !== target?.ref).map(card => ({ key: card.ref, box: card.box }));
+    const route = routeAll([{ a: source.box, b: end, ka: source.ref, kb: target?.ref ?? 'pointer' }], others)[0];
+    wires.push(canvasForElement(document, 'path', { class: 'canvas-wire canvas-live', d: route.d, 'data-valid': Boolean(target), 'data-connection-live': `${source.ref}:${target?.ref ?? ''}` }),
+      canvasForElement(document, 'path', { class: 'canvas-arrow canvas-live', d: route.arrow }));
+  }
+  dom.overlayLayer.replaceChildren(...layer);
+  dom.overlayWires.replaceChildren(...wires);
+}
+
+// The marks the card tools draw that the shared icon set does not: the open mark and the three dots of More (the approved frames).
+export const TOOL_PATHS = Object.freeze({
+  open: 'M14 4h6v6M20 4l-9 9M18 13v7H4V6h7',
+  more: 'M5 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M17 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0',
+});
+
+// The bar of a pick goes above everything the pick spans (its cards and the frames that hold them), clear of every card, every frame
+// name and the zoom bar, and below only when there is no room above. Measured on screen, then set in world units.
+function placeSelectionBarOn(map, host, rect, bar, box) {
+  const view = map.view, zoom = view.zoom, model = map.canvasModel;
+  if (!model) return;
+  const screen = b => ({ left: rect.left + view.x + b.x * zoom, top: rect.top + view.y + b.y * zoom, right: rect.left + view.x + (b.x + b.w) * zoom, bottom: rect.top + view.y + (b.y + b.h) * zoom });
+  const picked = model.cards.filter(card => map.selection.has(card.id)), refs = new Set(picked.map(card => card.ref));
+  // The bar goes above the cards of the pick and above the projects that hold them, so it never covers a project's name or its folder.
+  const holders = (model.projects ?? []).filter(project => project.members.some(id => map.selection.has(id))).map(project => project.bounds);
+  const spans = [...picked.map(card => card.box), ...holders, ...model.frames.filter(frame => (frame.members ?? []).some(ref => refs.has(ref))).map(frame => frame.bounds)].map(screen);
+  if (!spans.length) return;
+  const anchor = { left: Math.min(...spans.map(b => b.left)), top: Math.min(...spans.map(b => b.top)), right: Math.max(...spans.map(b => b.right)), bottom: Math.max(...spans.map(b => b.bottom)) };
+  const obstacles = [...host.querySelectorAll('.canvas-card, .canvas-frame-title, .canvas-project-folder, .map-zoom')].map(node => node.getBoundingClientRect()).filter(b => b.width > 0 && b.height > 0)
+    .map(b => ({ left: b.left, top: b.top, right: b.right, bottom: b.bottom }));
+  const spot = placeSelectionBar({ size: { w: box.width, h: box.height }, anchor, obstacles, stage: { left: rect.left, top: rect.top, right: rect.right ?? rect.left + rect.width, bottom: rect.bottom ?? rect.top + rect.height } });
+  bar.style.left = `${(spot.left - rect.left - view.x) / zoom}px`;
+  bar.style.top = `${(spot.top - rect.top - view.y) / zoom}px`;
+  bar.setAttribute('data-placed', 'true');
+  if (spot.below) bar.setAttribute('data-below', 'true');
+}
+
+// The tools of a card keep inside the stage: shifted sideways when they would cross an edge, and below the card when there is no room
+// above it. They are measured on screen, so this runs after the drawing is in the page.
+function placeFloating(map, host) {
+  const rect = host.getBoundingClientRect?.();
+  if (!rect?.width) return;
+  for (const element of host.querySelectorAll?.('.canvas-tools, .canvas-selbar') ?? []) {
+    const box = element.getBoundingClientRect?.();
+    if (!box?.width) continue;
+    if (element.getAttribute('data-selection-count') !== null) { placeSelectionBarOn(map, host, rect, element, box); continue; }
+    if (box.top < rect.top + 8) {
+      element.setAttribute('data-below', 'true');
+      const card = map.canvasDom?.cards.get(element.getAttribute('data-tools-for'));
+      const name = card?.querySelector?.('.canvas-far-label')?.getBoundingClientRect?.();
+      const bottom = Number(element.getAttribute('data-anchor-bottom'));
+      element.style.top = `${name?.height ? Math.max(bottom, (name.bottom - rect.top - map.view.y) / map.view.zoom) : bottom}px`;
+    }
+    const shift = box.left < rect.left + 8 ? rect.left + 8 - box.left : box.right > rect.right - 8 ? rect.right - 8 - box.right : 0;
+    if (shift) element.style.setProperty?.('--canvas-tools-shift', `${shift / map.view.zoom}px`);
+  }
+}
+
+export { placeFloating as placeCanvasFloating };
+
+function patchCanvas(map, viewOnly = false) {
+  const dom = map.canvasDom;
+  if (!dom || dom.host !== map.host || !map.host) { refresh(map); return; }
+  if (viewOnly && dom.zoom === map.view.zoom) { applyCanvasView(map, dom); return; }
+  if (dom.zoom !== map.view.zoom) { refresh(map); return; }
+  const model = canvasForMap(map);
+  const same = model.cards.length === dom.cards.size && model.cards.every(card => dom.cards.has(card.ref))
+    && model.connections.length === dom.edges.size && model.connections.every(edge => dom.edges.has(edge.id))
+    && model.frames.length === dom.frames.size && model.frames.every(frame => dom.frames.has(frame.id))
+    && (model.projects ?? []).length === (dom.projects?.size ?? 0) && (model.projects ?? []).every(project => dom.projects?.get(project.id)?.sig === projectSignature(map, project));
+  if (!same || map.canvasFar?.value !== dom.far) { refresh(map); return; }
+  applyCanvasView(map, dom);
+  const drop = (element, name) => { if (element.hasAttribute?.(name) ?? element.getAttribute(name) !== null) element.removeAttribute(name); };
+  for (const card of model.cards) {
+    const element = dom.cards.get(card.ref), b = card.box;
+    Object.assign(element.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` });
+    const mode = cardState(map, card);
+    if (mode) element.setAttribute('data-state', mode); else drop(element, 'data-state');
+    element.setAttribute('aria-pressed', String(map.selection.has(card.id)));
+    const pending = map.pendingConnect;
+    if (pending?.source === card.ref) element.setAttribute('data-source', 'true'); else drop(element, 'data-source');
+    if (pending?.target === card.ref) element.setAttribute('data-target', 'valid');
+    else if (pending?.invalid === card.ref) element.setAttribute('data-target', 'invalid');
+    else drop(element, 'data-target');
+  }
+  for (const edge of model.connections) {
+    const parts = dom.edges.get(edge.id);
+    parts.line.setAttribute('d', edge.route.d); parts.arrow.setAttribute('d', edge.route.arrow); parts.dot.setAttribute('d', edge.route.dot);
+    placeWireLabel(parts.tag, edge.route);
+  }
+  for (const frame of model.frames) {
+    const parts = dom.frames.get(frame.id), b = frame.bounds;
+    for (const [key, value] of Object.entries({ x: b.x, y: b.y, width: b.w, height: b.h })) parts.rect.setAttribute(key, String(value));
+    Object.assign(parts.title.style, { left: `${b.x + 12}px`, top: `${b.y + 8}px`, maxWidth: `${b.w - 24}px` });
+  }
+  for (const project of model.projects ?? []) placeProject(dom.projects.get(project.id), project.bounds, map.view.zoom);
+  if (!patchRooms(map, dom, model)) { refresh(map); return; }
+  drawOverlay(map, dom, model);
+}
+
+// What a wire says (board 6-06a): "Lead" on the wire from a lead to the agent it leads, "Reports to" on the one back to the lead.
+function wireLabel(model, edge, language) {
+  const from = model.byRef.get(edge.from), to = model.byRef.get(edge.to);
+  if (from?.kind !== 'agent' || to?.kind !== 'agent') return '';
+  if (edge.kind === 'lead' || to.unit?.leadId === from.id) return startText(language, 'mapLead');
+  return from.unit?.leadId === to.id ? startText(language, 'mapReportsTo') : '';
+}
+
+function placeWireLabel(tag, route) {
+  if (!tag || !/[0-9]/.test(route?.d ?? '')) return;
+  const [x, y] = canvasRoutePoint(route, 0.5);
+  Object.assign(tag.style, { left: `${x}px`, top: `${y}px` });
+}
+
+// A wire that was just removed stays as a dashed trace for the length of the Undo (board 6-06b).
+const GHOST_MS = 10000;
+function liveGhosts(map, model) {
+  const now = Date.now();
+  map.ghostWires = (map.ghostWires ?? []).filter(ghost => now - ghost.at < GHOST_MS && !model.connections.some(edge => edge.id === ghost.id));
+  return map.ghostWires;
+}
+
+// The folder a project is linked to, as far as the records say; the service keeps the path of a link with the device that owns it.
+function projectFolder(map, project) {
+  const link = project.link ?? {}, record = project.record ?? {};
+  const direct = link.path ?? link.localPath ?? record.path ?? record.localPath ?? map.projectPath?.(record);
+  if (direct) return String(direct);
+  const known = (map.store?.view?.projects ?? map.canvasInput?.projects ?? []).find(item => link.projectId && (item.id === link.projectId || item.name === link.projectId));
+  return known?.localPath ? String(known.localPath) : '';
+}
+
+// What decides whether a drawn project is still right: its name, its folder, whether it is folded, how many agents it holds and whether it is picked.
+function projectSignature(map, project) {
+  return [project.title, projectFolder(map, project), project.folded, project.count, map.selectedGroupId === project.id, project.kind ?? '', project.repos ?? ''].join('\u0000');
+}
+
+function placeProject(parts, bounds, zoom = 1) {
+  if (!parts) return;
+  // Zoomed out, the name of a project keeps a readable size: it is drawn larger than the world and shortened to the frame.
+  const scale = zoom < 1 ? 1 / zoom : 1;
+  parts.head.style.transform = scale === 1 ? '' : `scale(${scale})`;
+  parts.head.style.transformOrigin = '0 0';
+  for (const [key, value] of Object.entries({ x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h })) parts.rect.setAttribute(key, String(value));
+  Object.assign(parts.head.style, { left: `${bounds.x + 11}px`, top: `${bounds.y + 9}px`, width: `${(bounds.w - 22) / scale}px` });
+  if (parts.add) Object.assign(parts.add.style, { left: `${bounds.x}px`, top: `${bounds.y + 74}px`, width: `${bounds.w}px` });
+}
+
+function drawProject(map, dom, project, wires, layer, language, controller) {
+  const document = map.document, bounds = project.bounds, folder = projectFolder(map, project);
+  const picked = map.selectedGroupId === project.id;
+  const rect = canvasForElement(document, 'rect', { class: 'canvas-frame canvas-project', x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h, rx: 14,
+    'data-project-frame': project.id, 'data-selected': String(picked), 'data-folded': String(project.folded), ...(project.kind ? { 'data-project-kind': project.kind } : {}) });
+  wires.append(rect);
+  const head = canvasForElement(document, 'div', { class: 'canvas-project-head', 'data-canvas-ui': 'project', 'data-project-id': project.id });
+  const title = canvasForElement(document, 'button', { type: 'button', class: 'canvas-frame-title canvas-project-title', 'data-project-title': project.id, 'aria-label': project.title,
+    'aria-pressed': String(picked) });
+  title.append(canvasForElement(document, 'span', { class: 'canvas-project-name' }, project.title));
+  // An environment says how many repositories it holds (open or folded); a lone repository and a tile say nothing; a folded project says how many agents.
+  if (project.kind === 'environment') title.append(canvasForElement(document, 'span', { class: 'canvas-project-count' }, startText(language, project.repos === 1 ? 'mapProjectRepositoryOne' : 'mapProjectRepositories', { count: project.repos })));
+  else if (project.folded && !project.kind) title.append(canvasForElement(document, 'span', { class: 'canvas-project-count' }, startText(language, project.count === 1 ? 'mapProjectAgentOne' : 'mapProjectAgents', { count: project.count })));
+  title.addEventListener('click', () => { if (!map.dragEndedAt || Date.now() - map.dragEndedAt > 250) map.onPersonalGroup?.(project.id); });
+  head.append(title);
+  if (folder && project.kind !== 'tile') {
+    const place = canvasForElement(document, 'span', { class: 'canvas-project-folder', title: folder });
+    place.append(icon(document, 'folder'), canvasForElement(document, 'span', { class: 'canvas-project-path' }, folder));
+    head.append(place);
+  }
+  layer.append(head);
+  const parts = { rect, head, sig: projectSignature(map, project) };
+  // A project with no agent offers the first one in its middle; the app opens its own menu of the project when it has no handler for it.
+  if (!project.folded && project.count === 0 && !project.kind) {
+    const row = canvasForElement(document, 'div', { class: 'canvas-project-empty', 'data-canvas-ui': 'project', 'data-project-id': project.id });
+    const add = canvasForElement(document, 'button', { type: 'button', class: 'canvas-project-add', 'data-action': 'project-add-agent', 'data-project-add': project.id });
+    add.append(icon(document, 'plus'), canvasForElement(document, 'span', {}, startText(language, 'mapAddAgent')));
+    add.addEventListener('click', event => {
+      const box = add.getBoundingClientRect?.();
+      if (map.onAddAgent) map.onAddAgent(project.id); else map.onContextMenu?.({ kind: 'cluster', id: project.id, x: box?.left ?? event.clientX, y: box ? box.bottom + 6 : event.clientY });
+    });
+    row.append(add);
+    layer.append(row);
+    parts.add = row;
+  }
+  placeProject(parts, bounds, map.view.zoom);
+  dom.projects.set(project.id, parts);
 }
 
 function renderCanvas(document, host, map, labels) {
+  const controller = controllerFor(map), state = controller.state;
+  // A new stage has no pointer over any card yet: hover tools wait for the pointer to move, while the keyboard's tools stay.
+  if (map.canvasDom && map.canvasDom.host !== host && !state.toolsKeyboard) { state.toolsRef = null; state.hoverRef = null; }
   const morphing = updateCanvasDetail(map), model = canvasForMap(map), zoom = map.view.zoom;
-  const language = map.store?.settings?.settings?.language ?? map.store?.view?.settings?.language ?? document.documentElement?.lang ?? 'en';
+  const language = canvasLanguage(map);
   const t = (key, variables) => text(language, key, variables);
+  const dom = { host, zoom, far: map.canvasFar.value, cards: new Map(), edges: new Map(), frames: new Map() };
   host.setAttribute('data-canvas', 'free');
+  host.setAttribute('data-motion', map.reducedMotion || document.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ? 'reduced' : 'full');
   host.style.backgroundSize = `${28 * zoom}px ${28 * zoom}px`;
   host.style.backgroundPosition = `${map.view.x}px ${map.view.y}px`;
   const svg = canvasForElement(document, 'svg', { class: 'map-edges', 'aria-hidden': true });
   const wires = canvasForElement(document, 'g', { transform: `translate(${map.view.x} ${map.view.y}) scale(${zoom})` });
   const layer = canvasForElement(document, 'div', { class: 'canvas-world', 'data-detail': map.canvasFar.goal ? 'far' : 'near' });
+  dom.layer = layer; dom.group = wires;
   layer.style.transform = `translate(${map.view.x}px,${map.view.y}px) scale(${zoom})`;
   layer.style.setProperty?.('--canvas-inverse-zoom', String(1 / zoom));
+  const editing = state.editing;
+  // The rooms lie under everything else: their outlines first, then the canvas's own groups, the wires and the cards.
+  drawRooms(map, dom, roomsFor(map, model), wires, layer);
   for (const frame of model.frames) {
     const b = frame.bounds;
-    wires.append(canvasForElement(document, 'rect', { class: 'canvas-frame', x: b.x, y: b.y, width: b.w, height: b.h, 'data-canvas-group': frame.id }));
-    const title = canvasForElement(document, 'button', { type: 'button', class: 'canvas-frame-title', 'data-canvas-group-id': frame.id }, frame.title);
+    const rect = canvasForElement(document, 'rect', { class: 'canvas-frame', x: b.x, y: b.y, width: b.w, height: b.h, 'data-canvas-group': frame.id });
+    wires.append(rect);
+    let title;
+    if (editing?.ref === `group:${frame.id}`) {
+      title = canvasForElement(document, 'input', { type: 'text', class: 'canvas-frame-title canvas-frame-input', 'data-canvas-ui': 'group', 'data-canvas-editor': editing.ref,
+        'aria-label': t('canvasGroupRename'), maxlength: 240 });
+      title.value = editing.text;
+      title.addEventListener('input', () => controller.typeEdit(title.value));
+      title.addEventListener('blur', () => { if (!state.rendering) controller.commitEdit(title.value); });
+      title.addEventListener('keydown', event => {
+        event.stopPropagation?.();
+        if (event.key === 'Enter') { event.preventDefault?.(); if (title.blur) title.blur(); else controller.commitEdit(title.value); }
+        else if (event.key === 'Escape') { event.preventDefault?.(); controller.cancelEdit(); }
+      });
+    } else {
+      title = canvasForElement(document, 'button', { type: 'button', class: 'canvas-frame-title', 'data-canvas-group-id': frame.id, 'aria-label': frame.title }, frame.title);
+      title.addEventListener('click', () => { if (!map.dragEndedAt || Date.now() - map.dragEndedAt > 250) map.onCanvasGroupSelect?.(frame.id); });
+    }
     Object.assign(title.style, { left: `${b.x + 12}px`, top: `${b.y + 8}px`, maxWidth: `${b.w - 24}px` });
-    title.addEventListener('click', () => map.onCanvasGroupSelect?.(frame.id));
+    dom.frames.set(frame.id, { rect, title });
     layer.append(title);
   }
+  dom.projects = new Map();
+  for (const project of model.projects ?? []) drawProject(map, dom, project, wires, layer, language, controller);
   const pulses = liveCanvasActivity(map.canvasActivity, clock(map));
+  for (const ghost of liveGhosts(map, model)) wires.append(canvasForElement(document, 'path', { class: 'canvas-wire canvas-ghost', 'data-kind': ghost.kind, 'data-ghost': ghost.id, d: ghost.d }));
   for (const edge of model.connections) {
     const live = pulses.filter(pulse => pulse.edgeId === edge.id);
     const attributes = { 'data-kind': edge.kind, 'data-live': live.length > 0, 'data-connection-id': edge.id };
-    wires.append(canvasForElement(document, 'path', { ...attributes, class: 'canvas-wire', d: edge.route.d }),
-      canvasForElement(document, 'path', { ...attributes, class: 'canvas-arrow', d: edge.route.arrow }),
-      canvasForElement(document, 'path', { ...attributes, class: 'canvas-arrow', d: edge.route.dot }));
+    const line = canvasForElement(document, 'path', { ...attributes, class: 'canvas-wire', d: edge.route.d });
+    const arrow = canvasForElement(document, 'path', { ...attributes, class: 'canvas-arrow', d: edge.route.arrow });
+    const dot = canvasForElement(document, 'path', { ...attributes, class: 'canvas-arrow', d: edge.route.dot });
+    wires.append(line, arrow, dot);
+    const words = map.canvasFar.value > 0.5 || map.canvasFar.goal ? '' : wireLabel(model, edge, language);
+    const tag = words ? canvasForElement(document, 'span', { class: 'canvas-wire-label', 'data-connection-label': edge.id, 'data-canvas-ui': 'wire' }, words) : null;
+    if (tag) { placeWireLabel(tag, edge.route); layer.append(tag); }
+    dom.edges.set(edge.id, { line, arrow, dot, tag });
     for (const pulse of live) {
       const fraction = canvasMotion(map) ? (clock(map) - pulse.startedAt) / 900 : 0.5;
       const [x, y] = canvasRoutePoint(edge.route, pulse.reverse ? 1 - fraction : fraction);
@@ -1402,49 +1817,156 @@ function renderCanvas(document, host, map, labels) {
         'data-motion': canvasMotion(map) ? 'travelling' : 'static', 'data-delivery': map.canvasActivity.notices.get(`${pulse.messageId}\0${edge.id}`) ?? 'stored' }));
     }
   }
+  dom.overlayWires = canvasForElement(document, 'g', { class: 'canvas-overlay-wires' });
+  wires.append(dom.overlayWires);
   svg.append(wires);
+  // The tools of the card under the pointer, or of the card the keyboard is on. They sit right after their card, so Tab reaches them next.
+  const toolsCard = state.toolsRef && !map.gesture?.dragging && !editing ? model.byRef.get(state.toolsRef) : null;
+  const buildTools = () => {
+    const tools = canvasForElement(document, 'div', { class: 'canvas-tools', role: 'toolbar', 'data-canvas-ui': 'tools', 'data-tools-for': toolsCard.ref,
+      'aria-label': t('canvasCardActions', { name: toolsCard.title || t('canvasNewNote') }) });
+    Object.assign(tools.style, { left: `${toolsCard.box.x + toolsCard.box.w / 2}px`, top: `${toolsCard.box.y}px` });
+    tools.setAttribute('data-anchor-bottom', String(toolsCard.box.y + toolsCard.box.h));
+    // Open carries the open mark, Message the chat mark, and More is the three dots alone, named for the keyboard and for hover.
+    const wanted = toolsCard.kind === 'agent' ? [['open', t('cardOpen'), 'open'], ['message', t('cardMessage'), 'chats'], ['more', t('cardMore'), 'more']]
+      : toolsCard.kind === 'note' ? [['more', t('cardMore'), 'more']] : [['open', t('cardOpen'), 'open'], ['more', t('cardMore'), 'more']];
+    for (const [action, label, glyph] of wanted) {
+      const tool = canvasForElement(document, 'button', { type: 'button', class: 'canvas-tool', 'data-tool': action, 'data-focus-key': `tool:${toolsCard.ref}:${action}`,
+        'aria-label': `${label}, ${toolsCard.title}`, ...(action === 'more' ? { title: label } : {}) });
+      tool.append(TOOL_PATHS[glyph] ? pathIcon(document, TOOL_PATHS[glyph]) : icon(document, glyph));
+      if (action !== 'more') tool.append(canvasForElement(document, 'span', {}, label));
+      tool.addEventListener('click', event => {
+        const box = tool.getBoundingClientRect?.();
+        controller.toolAction(action, toolsCard.ref, box ? { x: box.left, y: box.bottom + 6 } : cardScreenBox(map, toolsCard));
+        event?.stopPropagation?.();
+      });
+      tools.append(tool);
+    }
+    tools.addEventListener('pointerenter', () => controller.hover(toolsCard.ref));
+    return tools;
+  };
+  // A card that was not there at the last drawing arrives: it settles in from 104 percent in 220 ms and reads "Arriving" while it does (board 6-07b).
+  const now = Date.now(), seen = map.seenCards;
+  map.seenCards = new Set(model.cards.map(card => card.ref));
+  map.arrivals ??= new Map();
+  if (seen) for (const card of model.cards) if (card.kind === 'agent' && !seen.has(card.ref)) map.arrivals.set(card.ref, now);
+  for (const [ref, at] of map.arrivals) if (now - at >= ARRIVE_MS) map.arrivals.delete(ref);
+  const arriving = new Set(map.arrivals.keys());
+  if (arriving.size && !map.arrivalTimer) map.arrivalTimer = (document.defaultView?.setTimeout ?? setTimeout)(() => { map.arrivalTimer = null; if (!map.disposed) refresh(map); }, ARRIVE_MS + 20);
   for (const card of model.cards) {
     const far = map.canvasFar.value > 0.5;
-    const button = canvasForElement(document, 'button', { type: 'button', class: 'canvas-card', 'data-card-ref': card.ref, 'data-kind': card.kind,
-      'data-far': far, 'aria-label': card.title || t('canvasNewNote'), 'aria-pressed': map.selection.has(card.id) });
+    const editor = editing?.ref === card.ref && card.kind === 'note';
+    const attributes = { class: 'canvas-card', 'data-card-ref': card.ref, 'data-kind': card.kind, 'data-far': far, 'aria-label': card.title || t('canvasNewNote') };
+    const mode = cardState(map, card);
+    if (mode) attributes['data-state'] = mode;
+    if (card.kind === 'agent') attributes['data-status'] = card.status;
+    if (arriving.has(card.ref)) attributes['data-arriving'] = 'true';
+    if (map.pendingConnect?.source === card.ref) attributes['data-source'] = 'true';
+    if (map.pendingConnect?.target === card.ref) attributes['data-target'] = 'valid';
+    else if (map.pendingConnect?.invalid === card.ref) attributes['data-target'] = 'invalid';
+    // A note being edited is not a button: a text field cannot live inside one.
+    const button = editor ? canvasForElement(document, 'div', { ...attributes, role: 'group' })
+      : canvasForElement(document, 'button', { type: 'button', ...attributes, 'aria-pressed': map.selection.has(card.id) });
     if (card.kind === 'agent') button.setAttribute('data-unit-id', card.id);
     const b = card.box;
     Object.assign(button.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` });
     const glyph = card.kind === 'agent' ? roleIcon(card.role) : card.kind === 'repository' ? 'folder' : card.kind === 'board' ? 'blueprint' : 'document';
     if (far) {
-      button.append(icon(document, glyph), canvasForElement(document, 'span', { class: 'canvas-far-label' }, card.title));
+      // A far name keeps its size, so it gets only the room its row leaves: half the distance to the nearest mark beside it.
+      const label = canvasForElement(document, 'span', { class: 'canvas-far-label' }, card.title);
+      const room = farLabelRoom(model.cards, card, zoom);
+      if (room < 180) Object.assign(label.style, { width: `${room}px`, marginLeft: `${-room / 2}px` });
+      button.append(icon(document, glyph), label);
       if (card.kind === 'agent') button.append(canvasForElement(document, 'i', { class: 'canvas-mark canvas-far-mark', 'data-status': card.status, 'aria-hidden': true }));
     } else if (card.kind === 'agent') {
       const avatar = canvasForElement(document, 'span', { class: 'canvas-avatar' }); avatar.append(icon(document, glyph));
       const title = canvasForElement(document, 'span', { class: 'canvas-title' });
       const runtime = [roleLabel(language, card.role, card.roleName), card.client ? clientLabel(card.client, language) : '', card.account, card.model].filter(Boolean).join(', ');
-      title.append(canvasForElement(document, 'strong', {}, card.title), canvasForElement(document, 'small', { title: runtime }, runtime));
+      const provider = card.client ? clientLabel(card.client, language) : roleLabel(language, card.role, card.roleName);
+      title.append(canvasForElement(document, 'strong', {}, card.title), canvasForElement(document, 'small', { title: runtime }, provider));
       const activity = canvasForElement(document, 'span', { class: 'canvas-activity' });
-      const status = ['working', 'waiting', 'idle', 'out', 'quota'].includes(card.status) ? card.status : 'unknown';
-      const label = card.permission ? t('waitingForPermission') : card.activity || t(`status${status[0].toUpperCase()}${status.slice(1)}`);
-      activity.append(canvasForElement(document, 'i', { class: 'canvas-mark', 'data-status': card.permission ? 'waiting' : card.status, 'aria-hidden': true }),
+      const status = ['working', 'waiting', 'idle', 'out', 'quota', 'stopped', 'failed', 'signedout', 'limit'].includes(card.status) ? card.status : 'unknown';
+      // A lasting state of the session names itself on the card, as on its row (B21b).
+      const lasting = liveRowText(card.live, language, id => id === 'lyra' ? 'Local' : clientLabel(id, language));
+      // An agent on a computer that stopped answering says so on its card, as on its row (B21e).
+      const place = cardPlace(map, card);
+      const label = arriving.has(card.ref) ? startText(language, 'mapArriving') : place?.away ? notAnsweringText(language, place.machine) : card.permission ? t('waitingForPermission') : lasting || unitContext(language, card.activity) || (['stopped', 'failed', 'signedout', 'limit'].includes(status) ? '' : t(`status${status[0].toUpperCase()}${status.slice(1)}`));
+      activity.append(canvasForElement(document, 'i', { class: 'canvas-mark', 'data-status': place?.away ? 'idle' : card.permission ? 'waiting' : card.status, 'aria-hidden': true }),
         canvasForElement(document, 'span', { title: label }, label));
       button.append(avatar, title, activity);
-    } else if (card.kind === 'note') button.append(canvasForElement(document, 'span', { class: 'canvas-note-text' }, card.text));
-    else button.append(icon(document, glyph), canvasForElement(document, 'span', { class: 'canvas-resource-name' }, card.title));
+    } else if (card.kind === 'note') {
+      if (editor) {
+        const field = canvasForElement(document, 'textarea', { class: 'canvas-note-editor', 'data-canvas-ui': 'note', 'data-canvas-editor': card.ref, 'aria-label': t('canvasNoteLabel'), rows: 3 });
+        field.value = editing.text;
+        field.addEventListener('input', () => controller.typeEdit(field.value));
+        field.addEventListener('blur', () => { if (!state.rendering) controller.commitEdit(field.value); });
+        field.addEventListener('keydown', event => {
+          event.stopPropagation?.();
+          if (event.key === 'Escape') { event.preventDefault?.(); controller.cancelEdit(); }
+          else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault?.(); if (field.blur) field.blur(); else controller.commitEdit(field.value); }
+        });
+        button.append(field);
+      } else button.append(canvasForElement(document, 'span', { class: 'canvas-note-text' }, card.text));
+    } else button.append(icon(document, glyph), canvasForElement(document, 'span', { class: 'canvas-resource-name' }, card.title));
     if (card.kind === 'agent') {
       const badges = canvasForElement(document, 'span', { class: 'canvas-badges' });
-      for (const [kind, count] of [['pending', card.pending], ['unread', card.unread]]) if (count > 0) badges.append(canvasForElement(document, 'span',
+      // The badge counts the asks that wait on the person, not unread messages (B21b).
+      for (const [kind, count] of [['pending', card.pending]]) if (count > 0) badges.append(canvasForElement(document, 'span',
         { class: 'canvas-badge', 'data-badge': kind, 'aria-label': kind === 'unread' ? labels.unread?.(count) ?? String(count)
           : t(count === 1 ? 'waitingCountOne' : 'waitingCountOther', { count }) }, count));
       button.append(badges);
+      // The computer it runs on, when it is not this one (B21e, board frame 15.13).
+      const place = far ? null : cardPlace(map, card);
+      if (place) {
+        const tag = canvasForElement(document, 'span', { class: 'canvas-machine', 'data-runs-on': place.machine, title: runsOnText(language, place.machine) });
+        tag.append(icon(document, 'devices'), document.createTextNode(place.machine));
+        button.append(tag);
+      }
     }
-    for (const side of ['R', 'L', 'T', 'B']) button.append(canvasForElement(document, 'i', { class: 'canvas-ring', 'data-side': side, 'aria-hidden': true }));
+    for (const side of ['R', 'L', 'T', 'B']) button.append(canvasForElement(document, 'i', { class: 'canvas-ring', 'data-side': side, 'data-ring': side, 'aria-hidden': true }));
+    // A pointer is handled by the controller; a click with no pointer behind it, from the keyboard or an assistive tool, opens the card.
     button.addEventListener('click', event => {
-      if (map.gesture?.dragging || map.dragEndedAt && Date.now() - map.dragEndedAt < 250) return;
+      if (event?.detail > 0 || map.gesture?.dragging || map.dragEndedAt && Date.now() - map.dragEndedAt < 250) return;
       selectOne(map, card.id, event?.shiftKey);
       refresh(map);
       if (card.kind === 'agent') map.onSelect?.(card.id);
       else map.onOpenCard?.(card.ref);
     });
+    dom.cards.set(card.ref, button);
     layer.append(button);
+    if (toolsCard?.ref === card.ref) layer.append(buildTools());
   }
-  const controls = canvasForElement(document, 'div', { class: 'map-zoom', role: 'group', 'aria-label': labels.zoom ?? t('finalZoom') });
+  if (map.refit) {
+    map.refit = false;
+    (document.defaultView?.setTimeout ?? setTimeout)(() => { if (!map.disposed && map.autoFit && map.host?.isConnected !== false && !map.gesture) controller.fit(hostRect(map.host)); }, 0);
+  }
+  dom.overlayLayer = canvasForElement(document, 'div', { class: 'canvas-overlay', 'aria-hidden': true });
+  layer.append(dom.overlayLayer);
+  // Several cards picked: how many, and what can be done with all of them.
+  const picked = model.cards.filter(card => map.selection.has(card.id));
+  if (picked.length > 1 && !map.gesture?.dragging && !editing) {
+    const x1 = Math.min(...picked.map(card => card.box.x)), x2 = Math.max(...picked.map(card => card.box.x + card.box.w)), y1 = Math.min(...picked.map(card => card.box.y));
+    const bar = canvasForElement(document, 'div', { class: 'canvas-selbar', role: 'toolbar', 'data-canvas-ui': 'selection', 'data-selection-count': picked.length,
+      'aria-label': startText(language, 'mapSelected', { count: picked.length }) });
+    Object.assign(bar.style, { left: `${(x1 + x2) / 2}px`, top: `${y1}px` });
+    bar.setAttribute('data-anchor-bottom', String(Math.max(...picked.map(card => card.box.y + card.box.h))));
+    bar.append(canvasForElement(document, 'span', {}, startText(language, 'mapSelected', { count: picked.length })));
+    const tool = (action, glyph, label, run) => {
+      const button = canvasForElement(document, 'button', { type: 'button', class: 'canvas-tool', 'data-action': action, 'data-focus-key': `selection:${action}` });
+      button.append(icon(document, glyph), canvasForElement(document, 'span', {}, label));
+      button.addEventListener('click', event => run(event, button));
+      bar.append(button);
+    };
+    const words = key => startText(language, key);
+    if (picked.some(card => card.kind === 'agent')) tool('canvas-message', 'chats', words('mapMessage'), () => controller.messageSelection());
+    if (picked.some(card => card.kind === 'agent')) tool('canvas-move', 'move', words('mapMove'), (_event, button) => {
+      const box = button.getBoundingClientRect?.();
+      controller.moveSelection(box ? { x: box.left, y: box.bottom + 6 } : null);
+    });
+    tool('canvas-delete', 'close', words('mapDelete'), () => controller.deleteSelection());
+    layer.append(bar);
+  }
+  const controls = canvasForElement(document, 'div', { class: 'map-zoom', role: 'group', 'aria-label': labels.zoom ?? t('finalZoom'), 'data-canvas-ui': 'zoom' });
   const rect = hostRect(host), center = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
   for (const [action, label, run] of [
     ['zoom-out', labels.zoomOut ?? t('finalZoomOut'), () => wheelZoom(map, { ...center, deltaY: 1 }, rect)],
@@ -1463,23 +1985,40 @@ function renderCanvas(document, host, map, labels) {
   const empty = canvasForElement(document, 'div', { class: 'canvas-empty' });
   if (!model.cards.length) {
     const mark = canvasForElement(document, 'span', { class: 'canvas-empty-mark', 'aria-hidden': true }); mark.append(icon(document, 'map'));
-    empty.append(mark, canvasForElement(document, 'p', {}, t('canvasEmpty')), canvasForElement(document, 'p', {}, t('canvasEmptyHint')));
+    // The Map says its one line only (board 3-1): "Projects appear here."; the hint about the right click is not drawn.
+    empty.append(mark, canvasForElement(document, 'p', {}, t('canvasEmpty')));
   }
-  host.replaceChildren(svg, layer, empty, controls);
+  const chrome = [svg, layer, empty, controls];
+  if (state.notice) chrome.push(canvasForElement(document, 'p', { class: 'canvas-notice', role: 'status', 'data-canvas-ui': 'notice', 'data-canvas-notice': state.notice.key }, state.notice.message));
+  // Taking the old drawing away, and giving the focus to the new field, must not look like the person leaving the field.
+  state.rendering = true;
+  try { host.replaceChildren(...chrome); } finally { if (!editing) state.rendering = false; }
+  map.canvasDom = dom;
+  drawOverlay(map, dom, model);
+  placeFloating(map, host);
   if (!host.boundCanvas) {
     host.boundCanvas = true;
-    host.addEventListener('wheel', event => { wheelZoom(map, event, hostRect(host)); refresh(map); });
-    for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'keydown', 'contextmenu'])
-      host.addEventListener(type, event => map.onCanvasInput ? map.onCanvasInput(type, event) : type === 'contextmenu' && canvasContextMenu(map, host, event));
+    // The canvas takes the focus itself, so Space, Fit and the arrow keys reach it after a click on empty ground.
+    host.setAttribute('tabindex', '0');
+    for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'pointerleave', 'keydown', 'keyup', 'contextmenu', 'dblclick', 'wheel', 'focusin', 'focusout'])
+      host.addEventListener(type, event => { if (map.onCanvasInput) map.onCanvasInput(type, event); else map.controller.input(type, event); });
   }
+  const field = host.querySelector?.('[data-canvas-editor]');
+  if (field && editing) {
+    try { field.focus?.(); if (editing.fresh) field.select?.(); else field.setSelectionRange?.(field.value.length, field.value.length); } finally { state.rendering = false; }
+  } else state.rendering = false;
   animateCanvas(map, morphing || pulses.length > 0);
   return model.cards.map(card => card.id);
 }
 
+// A card that is not an agent is placed under `cards`, by its typed reference; an agent under `nodes`, by its unit id.
+const CARD_REF = /^(?:repository|board|note):/;
+const slotOf = (id) => CARD_REF.test(id) ? 'cards' : 'nodes';
+
 export function queueLayoutPatch(map, id, position) {
   const previous = map.pending.get(id);
   map.editGeneration += 1;
-  const saved = map.authoritative?.layout?.nodes?.[id] ?? map.positions[id] ?? position;
+  const saved = map.authoritative?.layout?.[slotOf(id)]?.[id] ?? map.positions[id] ?? position;
   map.pending.set(id, {
     position: { x: position.x, y: position.y },
     generation: map.editGeneration,
@@ -1530,7 +2069,9 @@ export async function flushLayout(map, retry = false) {
   let operation = map.retryOperation;
   if (!again) {
     const body = { expectedRevision: map.authoritative.revision };
-    if (batch.size) body.nodes = Object.fromEntries([...batch].map(([id, edit]) => [id, edit.position]));
+    const agents = [...batch].filter(([id]) => slotOf(id) === 'nodes'), cards = [...batch].filter(([id]) => slotOf(id) === 'cards');
+    if (agents.length) body.nodes = Object.fromEntries(agents.map(([id, edit]) => [id, edit.position]));
+    if (cards.length) body.cards = Object.fromEntries(cards.map(([id, edit]) => [id, edit.position]));
     if (groupBatch.size) body.groups = Object.fromEntries([...groupBatch].map(([key, edit]) => [key, edit.position]));
     operation = makeOperation(map, "PATCH", "/layout", body);
   }
@@ -1633,7 +2174,7 @@ export function keepLocalPosition(map, id) {
 }
 
 export function useIncomingPosition(map, id) {
-  const incoming = map.authoritative?.layout?.nodes?.[id];
+  const incoming = map.authoritative?.layout?.[slotOf(id)]?.[id];
   if (incoming) map.positions[id] = { x: incoming.x, y: incoming.y };
   map.pending.delete(id);
   if (map.layoutConflict?.ids) map.layoutConflict.ids = map.layoutConflict.ids.filter((item) => item !== id);
@@ -1652,7 +2193,7 @@ async function reconcileLayoutConflict(map, batch) {
   map.authoritative = remote;
   const conflicts = [];
   for (const [id, edit] of batch) {
-    const incoming = remote.layout?.nodes?.[id];
+    const incoming = remote.layout?.[slotOf(id)]?.[id];
     const same = incoming && incoming.x === edit.base.x && incoming.y === edit.base.y;
     const current = map.pending.get(id);
     if (incoming && incoming.x === edit.position.x && incoming.y === edit.position.y) {
@@ -1674,9 +2215,9 @@ async function reconcileLayoutConflict(map, batch) {
   map.layoutConflict = conflicts.length ? { ids: conflicts, remote } : null;
 }
 
-function overlay(nodes, pending) {
+function overlay(nodes, pending, slot = null) {
   const next = { ...(nodes ?? {}) };
-  for (const [id, edit] of pending) next[id] = { ...edit.position };
+  for (const [id, edit] of pending) if (!slot || slotOf(id) === slot) next[id] = { ...edit.position };
   return next;
 }
 
@@ -1687,12 +2228,18 @@ function overlayGroups(groups, pending) {
 }
 
 function renderPositions(map, nodes) {
-  for (const [id, point] of Object.entries(nodes ?? {})) {
+  const agents = Object.fromEntries(Object.entries(nodes ?? {}).filter(([id]) => slotOf(id) === 'nodes'));
+  const cards = overlay(map.authoritative?.layout?.cards ?? map.saved?.cards, map.pending, 'cards');
+  // A card the person is holding stays under the pointer: what arrives from elsewhere waits for the drop.
+  const held = new Set(map.gesture?.dragging ? map.gesture.ids ?? [] : []);
+  for (const [id, point] of Object.entries({ ...agents, ...cards })) {
+    if (held.has(id)) continue;
     if (map.pending.has(id)) map.positions[id] = { ...map.pending.get(id).position };
     else map.positions[id] = { x: point.x, y: point.y };
   }
   // The places and frames the person chose are what the layout is settled from.
-  map.saved = { ...map.saved, nodes: { ...nodes }, groups: overlayGroups(map.authoritative?.layout?.groups ?? map.saved?.groups, map.pendingGroups) };
+  const frames = map.gesture?.kind === 'frame' && map.gesture.dragging ? map.saved?.frames : map.authoritative?.layout?.frames ?? map.saved?.frames;
+  map.saved = { ...map.saved, nodes: agents, cards, ...(frames ? { frames } : {}), groups: overlayGroups(map.authoritative?.layout?.groups ?? map.saved?.groups, map.pendingGroups) };
   settlePositions(map);
   refresh(map);
 }

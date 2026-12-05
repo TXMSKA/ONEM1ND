@@ -88,7 +88,7 @@ test('R-01: a message whose bytes are still arriving is neither listed nor archi
   assert.deepEqual(await readFile(path.join(betaArchive(mind), name)), complete);
 });
 
-test('R-01: the complete file wins over an archived copy that is only its head', async (context) => {
+test('R-01: a truncated archive stays untouched until a complete copy is available', async (context) => {
   const { mind } = await fixture(context);
   const alice = await bind(mind, 'executor-alpha', 'chat-alpha');
   const bob = await bind(mind, 'executor-beta', 'chat-beta');
@@ -97,16 +97,20 @@ test('R-01: the complete file wins over an archived copy that is only its head',
   const complete = await readFile(path.join(betaInbox(mind), name));
   // An earlier read archived the copy that had arrived so far; the whole file landed afterwards.
   await mkdir(betaArchive(mind), { recursive: true });
-  await writeFile(path.join(betaArchive(mind), name), complete.subarray(0, complete.indexOf('\n\n') + 2 + 700));
+  const partial = complete.subarray(0, complete.indexOf('\n\n') + 2 + 700);
+  const archive = path.join(betaArchive(mind), name);
+  await writeFile(archive, partial);
   const history = await alice.history({});
   assert.equal(history.messages.length, 1, 'history no longer reports the same id with different bytes');
   assert.equal(history.messages[0].body.length, 2000);
   assert.equal((await alice.threads()).threads.length, 1);
   assert.equal((await alice.events()).events.length, 1);
-  const read = await bob.read();
-  assert.equal(read.messages.length, 1, 'read_inbox no longer fails with an archive collision');
-  assert.equal(read.messages[0].body.length, 2000);
-  assert.deepEqual(await readFile(path.join(betaArchive(mind), name)), complete, 'the archive holds the complete file');
+  assert.equal((await bob.read()).messages.length, 0, 'a truncated archive defers delivery');
+  assert.deepEqual(await readFile(archive), partial);
+  assert.deepEqual(await readFile(path.join(betaInbox(mind), name)), complete);
+  await writeFile(archive, complete);
+  assert.equal((await bob.read()).messages.length, 0, 'the completed archive has already been delivered');
+  assert.deepEqual(await readFile(archive), complete);
   assert.deepEqual(await names(betaInbox(mind)), []);
 });
 
@@ -347,8 +351,17 @@ test('R-11: policies of chats that are gone do not reach the record limit', asyn
   const sent = await alice.send({ to: 'executor-beta', subject: 'Urgent', body: 'urgent', priority: 'urgent' });
   await mkdir(policiesOf(mind), { recursive: true });
   const keyOf = (index) => createHash('sha256').update(`old-chat-${index}`).digest('hex');
+  const now = Date.now(), startedAt = new Date(now).toISOString();
+  const deadlineAt = new Date(now + 4 * 3600000).toISOString();
   for (let index = 0; index < 520; index += 1) {
-    await writeFile(path.join(policiesOf(mind), `${keyOf(index)}.json`), JSON.stringify(wakePolicy({ enabled: false, disabledAt: new Date().toISOString(), disabledReason: 'revoked', key: keyOf(index) }, { nativeSessionId: `old-chat-${index}`, client: 'claude' })));
+    const key = keyOf(index);
+    const policy = wakePolicy({
+      key, enabled: false, disabledAt: startedAt, disabledReason: 'revoked', generation: randomUUID(),
+      startedAt, deadlineAt, durationHours: 4, extended: false, unlimited: false, manualConsent: false,
+      wakeCount: 0, maxHandoffs: 20, consecutiveErrors: 0, lastError: null,
+      activity: { value: null, observedAt: null },
+    }, { nativeSessionId: `old-chat-${index}`, client: 'claude' });
+    await writeFile(path.join(policiesOf(mind), `${key}.json`), JSON.stringify(policy));
   }
   const live = createHash('sha256').update('live-chat').digest('hex');
   await writePolicy(mind, wakePolicy({ worker: runningNote(1000), key: live }, { nativeSessionId: 'bob-native', client: 'claude' }), live);
@@ -369,7 +382,7 @@ test('R-16: a conflict copy of a state file is not a unit', async (context) => {
   assert.deepEqual(units.filter((unit) => unit.scope === 'project:beta').map((unit) => unit.unit).sort(), ['executor-beta', 'executor-beta-2']);
 });
 
-test('R-17: a wake lock older than the bound is stale even when its process id is alive', async (context) => {
+test('R-17: a live process keeps its wake lock regardless of age', async (context) => {
   const { mind } = await fixture(context);
   const relay = await createRelay({ mindPath: mind, hostname: 'TESTBOX', client: 'claude' });
   const folder = path.join(relayLocalStatePath(await realpath(mind)), 'wake', 'locks');
@@ -377,7 +390,7 @@ test('R-17: a wake lock older than the bound is stale even when its process id i
   const lockKey = createHash('sha256').update('policy-abc').digest('hex');
   const lock = (createdAt) => writeFile(path.join(folder, `${lockKey}.json`), `${JSON.stringify({ kind: 'wake-lock', pid: process.pid, token: randomUUID(), createdAt })}\n`);
   await lock(new Date(Date.now() - 86_400_000).toISOString());
-  assert.equal(await relay.wakePersistence.withLock('policy-abc', async () => 'ran'), 'ran');
+  await assert.rejects(relay.wakePersistence.withLock('policy-abc', async () => 'ran'), { code: 'WAKE_STORE_BUSY' }, 'a lock of a live process that is old is still respected');
   await lock(new Date().toISOString());
   await assert.rejects(relay.wakePersistence.withLock('policy-abc', async () => 'ran'), { code: 'WAKE_STORE_BUSY' }, 'a lock of a live process that is fresh is still respected');
 });

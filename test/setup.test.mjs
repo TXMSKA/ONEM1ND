@@ -220,9 +220,9 @@ test('setup exposes four descriptors and preserves unreviewed client files', asy
  const first=await session.getStep();
  assert.deepEqual({id:first.id,number:first.number,total:first.total,back:first.back,busy:first.busy,done:first.done,title:first.title,description:first.description,fields:first.fields,values:first.values,action:first.action}, {id:'install',number:1,total:4,back:false,busy:false,done:false,title:'Install ONEM1ND',description:'Setup takes about a minute.',fields:[],values:{},action:'Start setup'});
  assert.deepEqual(first.bullets,['Control the Swarm from the Map','Organize agents to reach objectives faster and better','Relay is used for inter-session communication']);
- const location=await session.answer({}); assert.equal(location.id,'location');assert.equal(location.number,2);assert.equal(location.back,true);assert.deepEqual(location.fields.map(field=>field.id),['mindPath']);assert.equal(location.values.mindPath,fixture.mindPath);assert.equal(location.relayPlus.disabled,true);
+ const location=await session.answer({}); assert.equal(location.id,'location');assert.equal(location.number,2);assert.equal(location.back,true);assert.deepEqual(location.fields.map(field=>field.id),['mindPath']);assert.equal(location.values.mindPath,fixture.mindPath);assert.equal(location.relayPlusNotice,text('en','relayPlusNotice'));
  const service=await session.answer({mindPath:fixture.mindPath}); assert.equal(service.id,'service');assert.equal(service.number,3);assert.equal(service.back,false);assert.deepEqual(service.progress.map(row=>row.state),['todo','todo','todo','todo']);
- await session.answer({confirm:true});await session.install();const ready=await session.getStep();assert.equal(ready.id,'ready');assert.equal(ready.number,4);assert.equal(ready.done,true);assert.equal(ready.back,false);assert.equal(ready.action,'Open the Map');assert.deepEqual(ready.summary.map(row=>row.id),['mind','service','agents','projects']);assert.equal(ready.summary.find(row=>row.id==='agents').count,1);
+ await session.answer({confirm:true});await session.install();const ready=await session.getStep();assert.equal(ready.id,'ready');assert.equal(ready.number,4);assert.equal(ready.done,true);assert.equal(ready.back,false);assert.equal(ready.action,'Open Map');assert.deepEqual(ready.summary.map(row=>row.id),['mind','service','agents','projects']);assert.equal(ready.summary.find(row=>row.id==='agents').count,1);
  assert.equal(await readFile(path.join(fixture.homeDir,'.codex','AGENTS.md'),'utf8'),'Existing agent preference stays first.\n');assert.equal(await pathExists(path.join(fixture.homeDir,'.agents','skills')),false);
  const resumed=await createSetupSession({kitPath:KIT_PATH,...fixture,hostname:'TESTBOX',env:{PATH:''},resume:true});assert.equal((await resumed.getStep()).id,'ready');
 });
@@ -459,8 +459,13 @@ test('the default mind path is the user home, never the kit tree or a QA fixture
   assert.ok(!step.values.mindPath.startsWith(path.join(KIT_PATH, 'user')));
 });
 
-test('location has Folder and disabled Relay+ without mode, sync or origin controls',async context=>{
- const fixture=await makeFixture(context);const session=await createSetupSession({kitPath:KIT_PATH,...fixture,hostname:'TESTBOX',env:{PATH:''},language:'en'});const step=await session.answer({});assert.deepEqual(step.fields,[{id:'mindPath',type:'text',label:'Folder',required:true}]);for(const key of ['presets','originKind','sync','installMode','agents','categories','groups'])assert.equal(step[key],undefined);assert.deepEqual(step.relayPlus,{title:'Use Relay+',badge:'Coming soon',body:'Sync your preferences on any device, phones included, through the same service as Nebula+.',disabled:true});
+test('location has Folder and a Relay+ notice without mode, sync or origin controls', async context => {
+  const fixture = await makeFixture(context);
+  const session = await createSetupSession({ kitPath: KIT_PATH, ...fixture, hostname: 'TESTBOX', env: { PATH: '' }, language: 'en' });
+  const step = await session.answer({});
+  assert.deepEqual(step.fields, [{ id: 'mindPath', type: 'text', label: 'Folder', required: true }]);
+  for (const key of ['presets', 'originKind', 'sync', 'installMode', 'agents', 'categories', 'groups', 'relayPlus']) assert.equal(step[key], undefined);
+  assert.equal(step.relayPlusNotice, 'Relay+ is turned on later in Settings, under Account.');
 });
 
 test('Relay+ selection stops on acceptance and sign-in before entitlement', async context => {
@@ -472,7 +477,8 @@ test('Relay+ selection stops on acceptance and sign-in before entitlement', asyn
   session.relayPlusControl = async () => ({ state: 'authentication-required', reason: 'session-expired', entitled: true, sync: { state: 'ready' } });
   await assert.rejects(session.selectRelayPlus(), { code: 'sign_in_required' });
   const step = await session.answer({});
-  assert.equal(step.relayPlus.disabled, true);
+  assert.equal(step.relayPlus, undefined);
+  assert.equal(step.relayPlusNotice, text('en', 'relayPlusNotice'));
 });
 
 test('Change reviews a folder without leaving location',async context=>{
@@ -799,7 +805,7 @@ test('running setup again keeps the evidence folder recorded in the machine path
 });
 
 test('Join preserves an existing 3.0 M1ND',async context=>{
- const fixture=await makeFixture(context);await makeInstalledMind(fixture,'3.0.0');const session=await createSetupSession({kitPath:KIT_PATH,...fixture,hostname:'SECOND',env:{PATH:''},language:'en',resume:false});const step=await session.answer({});assert.equal(step.values.attach,true);assert.equal(step.join.title,'Join this M1ND');assert.equal(step.legacy,undefined);assert.equal(step.action,'Join');await session.answer({mindPath:fixture.mindPath,attach:true});assert.deepEqual((await session.preview()).files.map(file=>file.path),[path.join(fixture.mindPath,'user','machines','SECOND.md')]);await session.answer({confirm:true});assert.equal((await session.install()).mode,'join');assert.equal(await readFile(path.join(fixture.mindPath,'rules.md'),'utf8'),'Older rules kept.\n');
+ const fixture=await makeFixture(context);await makeInstalledMind(fixture,'3.0.0');const session=await createSetupSession({kitPath:KIT_PATH,...fixture,hostname:'SECOND',env:{PATH:''},language:'en',resume:false});const step=await session.answer({});assert.equal(step.values.attach,true);assert.equal(step.join.title,'Join');assert.equal(step.legacy,undefined);assert.equal(step.action,'Join');await session.answer({mindPath:fixture.mindPath,attach:true});assert.deepEqual((await session.preview()).files.map(file=>file.path),[path.join(fixture.mindPath,'user','machines','SECOND.md')]);await session.answer({confirm:true});assert.equal((await session.install()).mode,'join');assert.equal(await readFile(path.join(fixture.mindPath,'rules.md'),'utf8'),'Older rules kept.\n');
 });
 
 test('Change to an existing M1ND presents Join before installation',async context=>{
@@ -1231,7 +1237,7 @@ test('a stopped migration names its cause in the chosen language and a new M1ND 
   unsaved.save = async binding => ({ binding, saved: false });
   const stopped = await confirmedSetup({ ...closure.options, language: 'es', legacyControl: unsaved }, { closeLegacy: true });
   await assert.rejects(stopped.install(), { code: 'legacy_closure_required' });
-  assert.equal(stopped.checkpoint.error.message, 'La migración se detuvo: no se pudieron cerrar las sesiones de ONEM1ND 2.x de esta máquina (1). No se cerró ninguna y no se copió nada.');
+  assert.equal(stopped.checkpoint.error.message, 'La migración se detuvo: no se pudieron cerrar las sesiones de ONEM1ND 2.x de este dispositivo (1). No se cerró ninguna y no se copió nada.');
   const linked = await checkpointFixture(context);
   const outside = path.join(linked.root, 'outside');
   await mkdir(outside, { recursive: true });

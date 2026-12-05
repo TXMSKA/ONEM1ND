@@ -33,6 +33,13 @@ Every implementation file below is new. This is the complete GUI write boundary.
 | `gui/app/blueprint.mjs` | Blueprint Lite presentation and editing | 10 |
 | `gui/app/void.mjs` | Document, text editing, proposals and Focus | 11 |
 | `gui/app/markup.mjs` | Safe rich-text tokens and offset mapping | 11 |
+| `gui/app/widgets.mjs` | Widget frame, message channel and the inline widget of a message | 074 |
+| `gui/app/widget-chrome.mjs` | Container, title bar, controls and tooltip shared by the floating and the detached widget | 074 |
+| `gui/app/widget-windows.mjs` | Floating widgets over the app window | 074 |
+| `gui/app/widget-access.mjs` | Request for the internet, right-click menu, Permissions dialog and export of a widget | 074 |
+| `gui/app/widget-queue.mjs` | One line of operations per widget, run one at a time | 074 |
+| `gui/app/widget-window.html` | Page of a widget detached to the desktop | 074 |
+| `gui/app/widget-window.mjs` | Script of the page of a detached widget | 074 |
 | `test/gui-fixture.mjs` | Standalone contract fixture and test controls | 1 |
 | `test/gui-data.mjs` | Contract records, temporary disk seed and scenarios | 1 |
 | `test/gui-fixture.test.mjs` | Fixture contract and isolation checks | 1 |

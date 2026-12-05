@@ -1,9 +1,10 @@
-import { lstat, readdir, readFile, unlink } from 'node:fs/promises';
+import { unlink } from 'node:fs/promises';
+import { listDurableDirectory, lstatDurableFile, readDurableFile, readRequiredDurableFile, removeDurableFile, retryDurableOperation } from '../relan/durable-files.mjs';
 import path from 'node:path';
 import { CoreError, canonicalJson, hashBytes, hashText, isUuid, uuidV8 } from '../service/identity.mjs';
 import { resolveTarget } from '../service/paths.mjs';
 import { atomicWrite, exclusiveRecord, readBytes, withLocalChanges, withLocks } from '../service/store.mjs';
-import { MAX_AGGREGATE_BYTES, MAX_INDEX_ITEMS, compressObjectAsync, countLogicalMessages, decompressObject, isTemporaryName, normalizeTarget, resolveDependencies, sanitizeSessionRecord, sessionVerdict, validateChange } from './pack.mjs';
+import { MAX_AGGREGATE_BYTES, MAX_INDEX_ITEMS, compressObjectAsync, countLogicalMessages, decodeIncomingPack, decompressObject, isTemporaryName, normalizeTarget, resolveDecodedDependencies, sanitizeSessionRecord, sessionVerdict, validateChange } from './pack.mjs';
 
 const LOCK = 'sync-stage';
 const STAGED_READS = 32;
@@ -114,7 +115,7 @@ export async function stageCommittedGroup(sync, group) {
 
 export async function listCommittedGroups(sync) {
   const directory = path.join(sync.paths.localDirectory, 'staging', 'transactions');
-  const names = await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const names = await listDurableDirectory(directory);
   const groups = [];
   const ids = new Set();
   for (const name of names.sort()) {
@@ -155,7 +156,7 @@ export async function settleAppliedMarker(sync, target) {
 export async function observationSnapshot(sync) {
   const versions = (await readVersions(sync)).targets;
   const directory = path.join(sync.paths.localDirectory, 'staging', 'applied');
-  const names = await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const names = await listDurableDirectory(directory);
   const markers = new Set(names.filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => name.slice(0, -5)));
   let pending = null;
   return {
@@ -207,24 +208,44 @@ async function completedMarker(sync, key) {
   return { marker, winner };
 }
 
+function retainedEdit(marker) {
+  const pending = marker.pendingLocal;
+  if (pending == null) return null;
+  const validTime = typeof pending.at === 'string' && TIME.test(pending.at) && Number.isFinite(Date.parse(pending.at))
+    && new Date(pending.at).toISOString() === pending.at;
+  const bytes = pending.deleted === false && typeof pending.bytes === 'string' ? Buffer.from(pending.bytes, 'base64') : null;
+  const validBody = pending.deleted === true ? pending.hash === null && pending.bytes == null
+    : bytes !== null && bytes.toString('base64') === pending.bytes && hashBytes(bytes) === pending.hash;
+  if (!validTime || !validBody) throw new CoreError(422, 'corrupt_resource', 'The retained local edit is not valid.');
+  return { hash: pending.hash, at: pending.at, deleted: pending.deleted, bytes };
+}
+
 async function settleMarkerUnlocked(sync, target, key) {
   const completed = await completedMarker(sync, key);
   if (!completed) return { settled: false };
   const { marker, winner } = completed;
+  const pending = retainedEdit(marker);
   let change = null;
-  if (marker.pendingLocal && marker.pendingLocal.hash !== marker.hash) {
-    const pending = marker.pendingLocal;
-    change = (await stagedChanges(sync)).find(item => targetKey(item.target) === key && item.hash === pending.hash
-      && item.at === pending.at && item.operation === (pending.deleted === true ? 'delete' : 'put')) ?? null;
+  if (pending && pending.hash !== marker.hash) {
+    const matches = item => item?.hash === pending.hash && item.at === pending.at
+      && item.operation === (pending.deleted ? 'delete' : 'put') && targetKey(item.target) === key;
+    const candidate = (await stagedChanges(sync)).find(matches);
+    if (isUuid(candidate?.id)) {
+      const staged = await readJson(sync, changePath(sync, candidate.id));
+      if (staged?.id === candidate.id && matches(staged)) change = staged;
+    }
     if (!change) {
       [change] = await stageUnlocked(sync, [{
         target,
-        bytes: pending.deleted === true ? null : Buffer.from(pending.bytes, 'base64'),
-        deleted: pending.deleted === true,
+        bytes: pending.bytes,
+        deleted: pending.deleted,
         at: pending.at,
         baseHash: marker.deleted === true ? null : marker.hash,
       }], {}, winner);
-    } else await writeVersion(sync, key, { ...winner, retainedLocalId: change.id });
+    } else {
+      if (!pending.deleted) await readObject(sync, pending.hash);
+      await writeVersion(sync, key, { ...winner, retainedLocalId: change.id });
+    }
   }
   await removeFile(sync, markerPath(sync, key));
   return { settled: true, winner, change };
@@ -252,14 +273,15 @@ export async function recordSyncFailure(sync, error) {
 }
 
 export async function clearSyncFailure(sync) {
-  await unlink(failurePath(sync)).catch((error) => {
-    if (error?.code !== 'ENOENT') throw error;
-  });
+  await removeDurableFile(failurePath(sync), { store: sync.store });
 }
 
 export async function readSyncFailure(sync) {
   const bytes = await readBytes(sync.store, failurePath(sync));
-  if (!bytes) return null;
+  if (!bytes) {
+    const issues = await readJson(sync, publicationIssuesPath(sync));
+    return issues?.revisionConflicts?.length ? { code: 'revision_conflict', message: 'A staged change differs from its published revision.', retryAt: null } : null;
+  }
   try {
     const parsed = JSON.parse(bytes.toString('utf8'));
     if (parsed?.format !== 'hivem1nd-sync-failure-v1' || typeof parsed.code !== 'string') return null; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -271,6 +293,10 @@ export async function readSyncFailure(sync) {
 
 function failurePath(sync) {
   return path.join(sync.paths.localDirectory, 'outgoing', 'failure.json');
+}
+
+export function publicationIssuesPath(sync) {
+  return path.join(sync.paths.localDirectory, 'outgoing', 'issues.json');
 }
 
 export async function recordInboundFailure(sync, error) {
@@ -288,9 +314,7 @@ export async function recordInboundFailure(sync, error) {
 }
 
 export async function clearInboundFailure(sync) {
-  await unlink(inboundFailurePath(sync)).catch((error) => {
-    if (error?.code !== 'ENOENT') throw error;
-  });
+  await removeDurableFile(inboundFailurePath(sync), { store: sync.store });
 }
 
 export async function readInboundFailure(sync) {
@@ -346,7 +370,7 @@ export async function readStagedObject(sync, hash) {
   return { raw, compressed };
 }
 
-export async function ackPublished(sync, ids) {
+export async function ackPublished(sync, ids, publishedChanges = null) {
   if (!Array.isArray(ids) || ids.some((id) => typeof id !== 'string')) throw new CoreError(422, 'invalid_body', 'Published ids must be a list.');
   return withLocks(sync.store, [LOCK], async () => {
     if (sync.domain) {
@@ -362,27 +386,70 @@ export async function ackPublished(sync, ids) {
       }
       return { acked: [...selected] };
     }
+    if (publishedChanges !== null && !Array.isArray(publishedChanges)) {
+      throw new CoreError(422, 'invalid_body', 'Published changes must be a list.');
+    }
+    const published = publishedChanges === null ? null : new Map(publishedChanges.map(change => {
+      const normalized = validateChange(change, sync.machine);
+      return [normalized.id, canonicalJson(normalized)];
+    }));
+    if (published && ids.some(id => !published.has(id))) {
+      throw new CoreError(422, 'invalid_body', 'A published change is missing from the acknowledgment.');
+    }
     const acked = [];
     for (const id of ids) {
       const source = changePath(sync, id);
       const destination = ackedPath(sync, id);
       const bytes = await readBytes(sync.store, source);
       if (!bytes) {
-        const done = await readBytes(sync.store, destination);
-        if (done) acked.push(id);
+        const done = acknowledgedChange(sync, id, await readBytes(sync.store, destination));
+        if (done && (!published || published.get(id) === canonicalJson(done))) acked.push(id);
         continue;
+      }
+      if (published && published.get(id) !== canonicalJson(acknowledgedChange(sync, id, bytes))) {
+        sync.stagedCache?.delete(`${id}.json`);
+        throw new CoreError(409, 'revision_conflict', 'The staged change differs from the published change.', { id });
       }
       await exclusiveRecord(sync.store, destination, bytes).catch(async (error) => {
         if (error?.code !== 'EEXIST') throw error;
         const existing = await readBytes(sync.store, destination);
-        if (!existing || !existing.equals(bytes)) throw new CoreError(409, 'revision_conflict', 'The published change does not match the staged bytes.');
+        if (!existing || !existing.equals(bytes)) {
+          sync.stagedCache?.delete(`${id}.json`);
+          throw new CoreError(409, 'revision_conflict', 'The published change does not match the staged bytes.', { id });
+        }
       });
-      // The acknowledgment is recorded by now, so a staged file another pass already removed is not an error.
-      await unlink(source).catch((error) => { if (error?.code !== 'ENOENT') throw error; });
+      // ACK: Archive and remove only the staged revision included in the committed pack, even on retry.
+      if (!await removeSyncRevision(sync, source, hashBytes(bytes))) {
+        sync.stagedCache?.delete(`${id}.json`);
+        throw new CoreError(409, 'revision_conflict', 'The staged change differs from the archived revision.', { id });
+      }
       acked.push(id);
     }
     return { acked };
   });
+}
+
+export function removeSyncRevision(sync, file, priorHash) {
+  return retryDurableOperation(async () => {
+    // libuv's Windows exclusive-sharing flag prevents replacement through the hash check.
+    const matches = await readDurableFile(file, { store: sync.store, flags: process.platform === 'win32' ? 0x10000000 : undefined, validate(info) {
+      if (!info.isFile()) throw new CoreError(422, 'unsafe_path', 'The revision must be a regular file.');
+    }, read: async handle => hashBytes(await handle.readFile()) === priorHash });
+    if (matches === null) return true;
+    if (!matches) return false;
+    await unlink(file);
+    return true;
+  });
+}
+
+function acknowledgedChange(sync, id, bytes) {
+  if (!bytes?.length) return null;
+  try {
+    const change = validateChange(JSON.parse(bytes.toString('utf8')), sync.machine);
+    return change.id === id ? change : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function listStaged(sync) {
@@ -390,8 +457,8 @@ export async function listStaged(sync) {
   return stagedChanges(sync);
 }
 
-export async function resolveIncoming(sync, packBytes, provider) {
-  const result = await resolveDependencies(packBytes, provider);
+export async function resolveIncoming(sync, packBytes, provider, decoded = null) {
+  const result = await resolveDecodedDependencies(decoded ?? await decodeIncomingPack(packBytes, provider), provider);
   if (result.status !== 'pending' && !sync.domain) {
     const { validatePlanRunBundle } = await import('../service/runs.mjs');
     await validatePlanRunBundle(sync, result.decoded.changes.map(change => ({ target: change.target, bytes: result.objects.get(change.hash), deleted: change.operation === 'delete' })), result.decoded.header.machine);
@@ -477,25 +544,8 @@ async function observeUnlocked(sync, target, options) {
       id: marker.id,
       deleted: marker.deleted === true,
     });
-    await removeFile(sync, markerPath(sync, key));
-    if (marker.pendingLocal && marker.pendingLocal.hash !== marker.hash) {
-      const pending = marker.pendingLocal;
-      const winner = {
-        hash: marker.hash,
-        at: marker.at,
-        machine: marker.machine,
-        id: marker.id,
-        deleted: marker.deleted === true,
-      };
-      const [change] = await stageUnlocked(sync, [{
-        target: normalized,
-        bytes: pending.deleted === true ? null : Buffer.from(pending.bytes, 'base64'),
-        deleted: pending.deleted === true,
-        at: pending.at,
-        baseHash: marker.deleted === true ? null : marker.hash,
-      }], {}, winner);
-      return { staged: true, cleared: true, change };
-    }
+    const { change } = await settleMarkerUnlocked(sync, normalized, key);
+    if (change) return { staged: true, cleared: true, change };
     return { staged: false, cleared: true };
   }
   const current = (await readVersions(sync)).targets[key] ?? null;
@@ -569,7 +619,7 @@ async function stageUnlocked(sync, entries, options = {}, retainedVersion = null
     const key = targetKey(item.change.target);
     const completed = await completedMarker(sync, key);
     if (!completed) continue;
-    const pending = completed.marker.pendingLocal;
+    const pending = retainedEdit(completed.marker);
     const replacesPending = pending && prepared.some(entry => targetKey(entry.change.target) === key && entry.change.hash === pending.hash
       && entry.change.operation === (pending.deleted === true ? 'delete' : 'put'));
     if (pending && pending.hash !== completed.marker.hash && !replacesPending) {
@@ -606,7 +656,41 @@ async function stageUnlocked(sync, entries, options = {}, retainedVersion = null
   // A marker goes only after the version that replaces it is on disk.
   if (settledKeys.length) await flushVersions(sync);
   for (const key of settledKeys) await removeFile(sync, markerPath(sync, key));
+  if (!retainedVersion) noteOwnStaged(sync, prepared.map((item) => item.change));
   return prepared.map((item) => item.change);
+}
+
+// The M1ND files this service staged itself, with the bytes it staged (package F6b). The file watcher reads it to tell the
+// events of its own writes from everyone else's: a file that still holds what was staged here is nothing new for a pass.
+const OWN_STAGED_LIMIT = 4096;
+function ownKey(file) {
+  const resolved = path.resolve(file);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function noteOwnStaged(sync, changes) {
+  const store = sync.store;
+  if (!store || typeof store !== 'object') return;
+  const own = store.ownStaged ??= { files: new Map(), folders: new Set() };
+  for (const change of changes) {
+    if (change.target?.kind !== 'mind') continue;
+    const file = ownKey(path.join(sync.paths.mind, ...change.target.path.split('/')));
+    own.files.delete(file);
+    own.files.set(file, { key: targetKey(change.target), target: change.target, hash: change.hash ?? null });
+    own.folders.add(path.dirname(file));
+  }
+  while (own.files.size > OWN_STAGED_LIMIT) own.files.delete(own.files.keys().next().value);
+  if (own.folders.size > OWN_STAGED_LIMIT) own.folders.clear();
+}
+
+// What this service last staged for the M1ND file at `file`, or null.
+export function ownStagedWrite(store, file) {
+  return store?.ownStaged?.files.get(ownKey(file)) ?? null;
+}
+
+// Whether this service staged a file directly inside the folder `directory`.
+export function ownStagedFolder(store, directory) {
+  return store?.ownStaged?.folders.has(ownKey(directory)) === true;
 }
 
 async function publishObject(sync, hash, raw) {
@@ -642,7 +726,7 @@ async function prepareTarget(sync, target, authorizedTargets = []) {
   const normalized = normalizeTarget(target);
   if (normalized.kind === 'project') {
     const project = sync.projects.find((item) => item.name === normalized.project && item.localPath && item.eligible !== false);
-    if (!project) throw new CoreError(409, 'project_unavailable', 'The project is not registered on this machine.');
+    if (!project) throw new CoreError(409, 'project_unavailable', 'The project is not registered on this device.');
     const allowed = await projectPathSet(project, { mind: sync.paths.mind });
     if (!allowed.has(normalized.path) && !authorizedTargets.some((item) => item.kind === 'project' && item.project === normalized.project && item.path === normalized.path)) throw new CoreError(422, 'invalid_pack', 'The target is not an eligible record.');
   }
@@ -659,11 +743,11 @@ async function walkMind(sync, targets) {
     if (settingsOwner && (settingsOwner[1] ?? settingsOwner[2]) !== sync.machine) return;
     if (isInside(sync.paths.origin, absolute) || isInside(sync.paths.localDirectory, absolute) || isInside(sync.paths.staging, absolute)) return;
     if (!await additionSyncEligible(sync, relative, memo)) return;
+    if (relative.startsWith('user/relay/sessions/')) {
+      const bytes = await readDurableFile(absolute, { regularOnly: true });
+      if (bytes === null || sessionVerdict(bytes) === 'excluded') return;
+    }
     try {
-      if (relative.startsWith('user/relay/sessions/')) {
-        const bytes = await readFile(absolute);
-        if (sessionVerdict(bytes) === 'excluded') return;
-      }
       targets.push(normalizeTarget({ kind: 'mind', path: relative }));
     } catch {
       return;
@@ -672,20 +756,14 @@ async function walkMind(sync, targets) {
 }
 
 async function walkDirectory(root, relative, visit) {
-  let entries;
-  try {
-    entries = await readdir(path.join(root, ...relative.split('/').filter(Boolean)), { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
+  const entries = await listDurableDirectory(path.join(root, ...relative.split('/').filter(Boolean)), { withFileTypes: true });
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const next = relative ? `${relative}/${entry.name}` : entry.name;
     const full = path.join(root, ...next.split('/'));
     if (entry.isDirectory()) {
-      const stats = await lstat(full);
-      if (stats.isSymbolicLink()) continue;
+      const stats = await lstatDurableFile(full);
+      if (!stats || stats.isSymbolicLink()) continue;
       if (entry.name === '.git' || entry.name === 'node_modules') continue;
       if (next === 'user/relay/leases' || next === 'user/relay/credentials' || next === 'user/relay/endpoints') continue;
       await walkDirectory(root, next, visit);
@@ -730,17 +808,17 @@ export async function projectPathSet(project, options = {}) {
     for (const sidecar of sidecars(resource)) add(sidecar);
     const history = path.join(project.localPath, 'docs', 'flows', 'history', resource.id ?? '');
     if (isUuid(resource.id)) {
-      for (const name of await readdir(history).catch((error) => { if (error.code === 'ENOENT') return []; throw error; })) {
+      for (const name of await listDurableDirectory(history)) {
         if (/^[0-9a-f-]{36}\.(json|document\.json|comments\.json)$/.test(name) && isUuid(name.replace(/\.(document\.|comments\.)?json$/, ''))) {
           add(`docs/flows/history/${resource.id}/${name}`);
           const snapshot = path.join(history, name);
-          if (name.endsWith('.document.json') && await isRegular(snapshot)) for (const asset of referencedAssets(await readFile(snapshot))) add(asset);
+          if (name.endsWith('.document.json') && await isRegular(snapshot)) for (const asset of referencedAssets(await readRequiredDurableFile(snapshot))) add(asset);
         }
       }
     }
     const absolute = path.join(project.localPath, ...String(resource.path).split('/'));
     if (await isRegular(absolute)) {
-      for (const asset of referencedAssets(await readFile(absolute))) add(asset);
+      for (const asset of referencedAssets(await readRequiredDurableFile(absolute))) add(asset);
     }
   }
   for (const relative of options.historyPaths ?? []) {
@@ -767,18 +845,14 @@ async function addRegisteredAssets(mind, resources, add) {
   if (!mind) return;
   const ids = new Set(resources.map((item) => item?.id).filter((id) => typeof id === 'string'));
   const directory = path.join(mind, 'user', 'relay', 'editors');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   for (const name of names) {
     if (!name.endsWith('.assets.json')) continue;
+    const bytes = await readDurableFile(path.join(directory, name), { regularOnly: true });
+    if (!bytes) continue;
     let parsed;
     try {
-      parsed = JSON.parse((await readFile(path.join(directory, name))).toString('utf8'));
+      parsed = JSON.parse(bytes);
     } catch {
       continue;
     }
@@ -824,9 +898,10 @@ function referencedAssets(bytes) {
 async function readCatalog(mind, projectName) {
   if (!mind) return [];
   const file = path.join(mind, 'user', 'gui', 'resources.json');
-  if (!(await isRegular(file))) return [];
+  const bytes = await readDurableFile(file, { regularOnly: true });
+  if (!bytes) return [];
   try {
-    const parsed = JSON.parse((await readFile(file)).toString('utf8'));
+    const parsed = JSON.parse(bytes);
     const resources = parsed?.format === 'hivem1nd-resources-v1' && Array.isArray(parsed.resources) ? parsed.resources : []; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     return resources.filter((item) => item?.project === projectName);
   } catch {
@@ -836,13 +911,7 @@ async function readCatalog(mind, projectName) {
 
 async function stagedChanges(sync) {
   const directory = path.join(sync.paths.localDirectory, 'staging', 'changes');
-  let names;
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   // A staged change file is written once under its id and never rewritten, so each one is parsed once. Reading every
   // staged change again for every new file made the first start of a large M1ND take hours.
   const cache = sync.stagedCache ??= new Map();
@@ -931,13 +1000,7 @@ async function completeMarker(sync, key, marker) {
 async function machineFromMarkerId(sync, key, marker) {
   if (typeof marker.id !== 'string' || typeof marker.hash !== 'string' || typeof marker.at !== 'string') return null;
   const directory = path.join(sync.paths.localDirectory, 'received');
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   const matches = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
@@ -963,20 +1026,12 @@ async function readJson(sync, file) {
 }
 
 async function isRegular(file) {
-  try {
-    const stats = await lstat(file);
-    return stats.isFile() && !stats.isSymbolicLink();
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false;
-    throw error;
-  }
+  return Boolean((await lstatDurableFile(file))?.isFile());
 }
 
 async function removeFile(sync, file) {
   if (!isInside(sync.paths.localDirectory, file)) throw new CoreError(422, 'unsafe_path', 'Refusing to write outside the local service directory.');
-  await unlink(file).catch((error) => {
-    if (error?.code !== 'ENOENT') throw error;
-  });
+  await removeDurableFile(file, { store: sync.store });
 }
 
 function pendingPath(sync, machine, sequence) {

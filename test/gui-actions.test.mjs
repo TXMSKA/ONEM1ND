@@ -787,3 +787,150 @@ async function call(fixture, method, route, body) {
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }
+
+// ---- B08: a permission request is a card in the conversation.
+
+const permissionNodes = card => { const found = []; const walk = node => { found.push(node); for (const child of node.children ?? []) if (child?.nodeType) walk(child); }; walk(card); return found; };
+const permissionBy = (card, name, value) => permissionNodes(card).filter(node => (name === "class" ? node.className : node.attributes?.[name]) === value);
+const permissionAsk = extra => ({ id: "ask", state: "pending", action: "process.run", display: "npm run build", alwaysAllowed: true, revision: "r", ...extra });
+
+test("B08 a permission request is a card: what is asked, Deny and Approve, and the Always box only when the grant is allowed", async () => {
+  const { document } = await import("./add-dom-fixture.mjs");
+  const { renderApproval } = await import("../gui/app/inspector.mjs");
+  const { text } = await import("../gui/app/i18n.mjs");
+  const { sessionText } = await import("../gui/app/session-copy.mjs");
+  for (const language of ["en", "es"]) {
+    const t = (key) => text(language, key), decisions = [];
+    const card = renderApproval(document, permissionAsk(), t, (item, decision) => decisions.push([item.id, decision]), false, true, null, { language });
+    assert.equal(permissionBy(card, "class", "o-perm-t")[0].textContent, t("permissionRunCommand"));
+    assert.equal(permissionBy(card, "class", "o-code")[0].textContent, "npm run build");
+    assert.equal(card.attributes["data-approval"], "ask"); assert.equal(card.attributes["data-approval-state"], "pending");
+    assert.deepEqual(permissionNodes(card).filter((node) => node.tagName === "BUTTON").map((node) => node.attributes["data-action"]), ["deny", "approve-always", "approve"]);
+    // Board 5-1a: Always is a button between Deny and Approve; the checkbox is gone.
+    const always = permissionBy(card, "data-action", "approve-always")[0];
+    assert.equal(always.attributes.role, undefined); assert.equal(always.attributes["aria-checked"], undefined); assert.equal(always.textContent, sessionText(language, "always"));
+    permissionBy(card, "data-action", "approve")[0].listeners.click();
+    permissionBy(card, "data-action", "deny")[0].listeners.click();
+    always.listeners.click();
+    assert.deepEqual(decisions, [["ask", "approve"], ["ask", "deny"], ["ask", "approve-always"]]);
+    const single = renderApproval(document, permissionAsk({ alwaysAllowed: false }), t, () => {});
+    assert.deepEqual(permissionNodes(single).filter((node) => node.tagName === "BUTTON").map((node) => node.attributes["data-action"]), ["deny", "approve"]);
+    const phone = renderApproval(document, permissionAsk(), t, () => {}, false, false);
+    assert.deepEqual(permissionNodes(phone).filter((node) => node.tagName === "BUTTON").map((node) => node.attributes["data-action"]), ["deny", "approve"]);
+    assert.equal(permissionBy(phone, "data-computer-required", "true")[0].textContent, t("phoneComputerRequired"));
+  }
+});
+
+test("B08 a permission card names each kind of ask, and an expired, answered or queued one says so and offers no button", async () => {
+  const { document } = await import("./add-dom-fixture.mjs");
+  const { renderApproval } = await import("../gui/app/inspector.mjs");
+  const { text } = await import("../gui/app/i18n.mjs");
+  for (const language of ["en", "es"]) {
+    const t = (key) => text(language, key);
+    const titles = Object.entries({ "process.run": "permissionRunCommand", "file.write": "permissionWrite", "network.request": "permissionNetwork", "git.commit": "permissionCommit", "git.push": "permissionPush", "plan.message.extend": "permissionExtend", unknown: "permissionAsk" });
+    for (const [action, key] of titles) assert.equal(permissionBy(renderApproval(document, permissionAsk({ action }), t, () => {}), "class", "o-perm-t")[0].textContent, t(key), action);
+    const session = renderApproval(document, permissionAsk({ action: "session.open", pattern: { client: "codex", machine: "DESKTOP" }, display: undefined, alwaysAllowed: false }), t, () => {});
+    assert.equal(permissionBy(session, "class", "o-perm-t")[0].textContent, t("permissionSession")); assert.equal(permissionBy(session, "class", "o-code")[0].textContent, "codex CLI · DESKTOP");
+    for (const [state, key] of [["expired", "approvalExpired"], ["approved", "approved"], ["denied", "denied"], ["answering", "answerQueued"]]) {
+      const card = renderApproval(document, permissionAsk({ state }), t, () => assert.fail("An answered request offers no action."));
+      assert.equal(card.attributes["data-approval-state"], state);
+      assert.equal(permissionBy(card, "data-approval-status", state)[0].textContent, t(key));
+      assert.equal(permissionNodes(card).filter((node) => node.tagName === "BUTTON").length, 0, state);
+    }
+    const busy = renderApproval(document, permissionAsk(), t, () => {}, true);
+    assert.equal(permissionBy(busy, "data-approval-progress", "ask").length, 1);
+  }
+});
+
+test("B08 Deny, Approve and Approve always are the three answers of the existing route; Always is refused when the request does not allow it", async (context) => {
+  const fixture = await createGuiFixture();
+  context.after(() => fixture.close());
+  const api = fixtureApi(fixture);
+  const pending = (await request(api, "GET", "/approvals/e80a0bf9-8fb4-4d64-9527-04524c9a2ecf")).data;
+  assert.equal(pending.alwaysAllowed, true);
+  const denied = await answerApproval(api, pending, "deny");
+  assert.equal(denied.status, 202); assert.equal(denied.operation.body.decision, "deny"); assert.equal(denied.operation.body.expectedRevision, pending.revision);
+  await fixture.control.settleAnswer(denied.data.answerId, "applied");
+  assert.equal((await request(api, "GET", "/approvals/e80a0bf9-8fb4-4d64-9527-04524c9a2ecf")).data.state, "denied");
+  const again = await createGuiFixture();
+  context.after(() => again.close());
+  const second = fixtureApi(again), fresh = (await request(second, "GET", "/approvals/e80a0bf9-8fb4-4d64-9527-04524c9a2ecf")).data;
+  const always = await answerApproval(second, fresh, "approve-always");
+  assert.equal(always.status, 202); assert.equal(always.operation.body.decision, "approve-always");
+  await assert.rejects(answerApproval(second, { ...fresh, alwaysAllowed: false }, "approve-always"), (error) => error.code === "always_unavailable");
+  const expired = (await request(second, "GET", "/approvals/e80a0bf9-8fb4-4d64-9527-04524c9a2ec4")).data;
+  assert.equal(expired.state, "expired");
+  await assert.rejects(answerApproval(second, expired, "approve"), (error) => error.code === "approval_expired");
+});
+
+// ---- B10: the canvas operations. Each one is a single request built from the revisions the canvas holds, and a retry is the same request.
+import * as canvasActions from "../gui/app/actions.mjs";
+
+function recordingApi(handler = () => ({ id: "made" })) {
+  const calls = [];
+  const api = createApi({ location: { origin: "http://127.0.0.1", hash: "" }, fetch: async (url, init = {}) => {
+    const path = new URL(url).pathname.replace("/api/v1", "");
+    const call = { method: init.method ?? "GET", path, body: init.body ? JSON.parse(init.body) : undefined, key: init.headers?.["Idempotency-Key"] ?? null };
+    calls.push(call);
+    const outcome = await handler(call, calls.length);
+    if (outcome instanceof Response) return outcome;
+    return new Response(JSON.stringify({ contract: "hivem1nd-gui-v3", data: outcome, meta: { requestId: "fixture", readAt: "2026-11-11T10:00:00.000Z", eventCursor: "fixture:1", sync: "local" } }),
+      { status: call.method === "POST" ? 201 : 200, headers: { "content-type": "application/json" } });
+  } });
+  api.token = "fixture";
+  return { api, calls };
+}
+
+test("canvas card, group and connection operations name their route, their body and the revision they were read at", async () => {
+  const { api, calls } = recordingApi();
+  const note = { id: "note:n1", recordId: "n1", revision: "note-r3" }, group = { id: "g1", revision: "group-r2" };
+  await canvasActions.createCanvasCard(api, { kind: "note", title: "Note", text: "Hello", position: { x: 1, y: 2 }, expectedLayoutRevision: "layout-r1", ignored: "never sent" });
+  await canvasActions.createCanvasCard(api, { kind: "repository", resourceId: "shop" });
+  await canvasActions.patchCanvasNote(api, note, { text: "Changed", ignored: true });
+  await canvasActions.removeCanvasCard(api, note, "layout-r2");
+  await canvasActions.createCanvasGroup(api, { title: "Team", members: ["agent:root:a", "note:n1"], position: { x: 5, y: 6 }, expectedLayoutRevision: "layout-r3" });
+  await canvasActions.moveCanvasGroup(api, group, { x: 12.5, y: -4 }, "layout-r4");
+  await canvasActions.renameCanvasGroup(api, group, "Renamed");
+  await canvasActions.removeCanvasGroup(api, group, null);
+  await canvasActions.createCanvasConnection(api, { from: "agent:root:a", to: "repository:r1", kind: "works-in", expectedRevision: "unit-r1", expectedClusterRevision: "cluster-r1", confirmed: true, extra: 1 });
+  await canvasActions.removeCanvasConnection(api, { id: "w1", revision: "wire-r1" });
+  await canvasActions.removeCanvasConnection(api, { id: "w2", revision: "wire-r2" }, { expectedRevision: "attachments-r9", confirmed: true });
+  assert.deepEqual(calls.map(call => [call.method, call.path, call.body]), [
+    ["POST", "/canvas/cards", { kind: "note", title: "Note", text: "Hello", position: { x: 1, y: 2 }, expectedLayoutRevision: "layout-r1" }],
+    ["POST", "/canvas/cards", { kind: "repository", resourceId: "shop" }],
+    ["PATCH", "/canvas/cards/n1", { expectedRevision: "note-r3", text: "Changed" }],
+    ["DELETE", "/canvas/cards/n1", { expectedRevision: "note-r3", expectedLayoutRevision: "layout-r2" }],
+    ["POST", "/canvas/groups", { title: "Team", members: ["agent:root:a", "note:n1"], position: { x: 5, y: 6 }, expectedLayoutRevision: "layout-r3" }],
+    ["PATCH", "/canvas/groups/g1", { move: { x: 12.5, y: -4 }, expectedRevision: "group-r2", expectedLayoutRevision: "layout-r4" }],
+    ["PATCH", "/canvas/groups/g1", { title: "Renamed", expectedRevision: "group-r2" }],
+    ["DELETE", "/canvas/groups/g1", { expectedRevision: "group-r2", expectedLayoutRevision: null }],
+    ["POST", "/canvas/connections", { from: "agent:root:a", to: "repository:r1", kind: "works-in", expectedRevision: "unit-r1", expectedClusterRevision: "cluster-r1", confirmed: true }],
+    ["DELETE", "/canvas/connections/w1", { expectedRevision: "wire-r1" }],
+    ["DELETE", "/canvas/connections/w2", { expectedRevision: "attachments-r9", confirmed: true }],
+  ]);
+  assert.equal(new Set(calls.map(call => call.key)).size, calls.length, "every operation has a key of its own");
+});
+
+test("a board is deleted with the revisions of its document, comments, attachments and library, and a board context reads its attachments first", async () => {
+  const { api, calls } = recordingApi(call => call.method === "GET" ? { attached: [], revision: "attachments-r4" } : { changeId: "undo-1" });
+  assert.equal(await canvasActions.boardAttachmentsRevision(api, "board-1"), "attachments-r4");
+  const result = await canvasActions.deleteBoard(api, "board-1", { revision: "doc-r1", commentsRevision: "comments-r2", attachmentRevision: "attachments-r4", libraryRevision: "library-r5" });
+  assert.deepEqual(result.data, { changeId: "undo-1" });
+  assert.deepEqual(calls.map(call => [call.method, call.path]), [["GET", "/editors/board-1/attachments"], ["DELETE", "/editors/board-1"]]);
+  assert.deepEqual(calls[1].body, { confirmed: true, expectedRevision: "doc-r1", expectedCommentsRevision: "comments-r2", expectedAttachmentRevision: "attachments-r4", expectedLibraryRevision: "library-r5" });
+});
+
+test("a canvas write whose answer was lost is sent again as the same operation, and a refusal names the operation that failed", async () => {
+  let attempt = 0;
+  const { api, calls } = recordingApi(() => { attempt += 1; if (attempt === 1) throw new TypeError("network down"); return { id: "made" }; });
+  let lost = null;
+  try { await canvasActions.createCanvasGroup(api, { title: "Team", members: [] }); } catch (error) { lost = error; }
+  assert.ok(lost?.operation, "the failure carries its operation");
+  const again = await canvasActions.createCanvasGroup(api, { title: "Team", members: [] }, lost.operation);
+  assert.deepEqual(again.data, { id: "made" });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].key, calls[0].key);
+  assert.deepEqual(calls[1].body, calls[0].body);
+  const refused = recordingApi(() => new Response(JSON.stringify({ contract: "hivem1nd-gui-v3", error: { code: "revision_conflict", message: "The record changed since it was read." } }), { status: 409, headers: { "content-type": "application/json" } }));
+  await assert.rejects(canvasActions.removeCanvasCard(refused.api, { id: "note:n1", recordId: "n1", revision: "old" }, "layout-r1"), error => error.code === "revision_conflict" && error.operation.method === "DELETE");
+});

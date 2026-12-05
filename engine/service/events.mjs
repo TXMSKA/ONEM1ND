@@ -1,15 +1,15 @@
+import { readDurableFileSync } from '../relan/durable-files.mjs';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { CoreError, isUuid } from './identity.mjs';
 import { DESKTOP } from './security.mjs';
 
 export const EVENT_NAMES = [
   'app.bridge',
-  'plan.changed', 'run.changed', 'run.log', 'run.alert', 'run.closed', 'session.work',
+  'plan.changed', 'run.changed', 'run.log', 'run.alert', 'run.closed', 'session.work', 'check.changed',
   'stream.ready', 'stream.reset', 'service.changed', 'unit.changed', 'view.changed',
   'session.changed', 'session.request.changed', 'session.context', 'chat.changed', 'cluster.changed', 'group.changed', 'message.created', 'message.read',
-  'notification.changed', 'approval.requested', 'approval.answered', 'approval.grant.changed',
+  'notification.changed', 'approval.requested', 'approval.answered', 'approval.grant.changed', 'widget.access.changed', 'ask.changed', 'ask.recorded', 'room.changed',
   'task.changed', 'layout.changed', 'settings.changed', 'home.changed', 'blueprint.changed',
   'void.changed', 'editor.attachments.changed', 'comment.changed', 'void.proposal.changed',
   'editor.asset.created', 'viewer.changed', 'editor.activity', 'watch.changed', 'sync.changed',
@@ -241,11 +241,7 @@ function liveChatMember(root, chatId, unitId) {
 }
 
 function readText(file) {
-  try {
-    return readFileSync(file, 'utf8');
-  } catch {
-    return '';
-  }
+  return readDurableFileSync(file)?.toString('utf8') ?? '';
 }
 
 function liveAttached(root, resourceId) {
@@ -258,8 +254,9 @@ function liveAttached(root, resourceId) {
 }
 
 function readJsonFile(file) {
+  const bytes = readDurableFileSync(file);
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    return JSON.parse(bytes);
   } catch {
     return null;
   }
@@ -281,7 +278,7 @@ function stripSecrets(value) {
 }
 
 function capabilitiesFor(principal) {
-  if (principal.audience === 'phone') return ['read', 'chat.post', 'master.read', 'approval.answer', 'task.accept', 'task.send-back'];
+  if (principal.audience === 'phone') return ['read', 'chat.post', 'master.read', 'approval.answer', 'task.accept', 'task.send-back', 'session.stop', 'session.start'];
   if (principal.audience === 'agent') return [];
   return [...DESKTOP];
 }

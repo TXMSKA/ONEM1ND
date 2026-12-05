@@ -131,11 +131,21 @@ test('tailnet unicast with injected 100.x interfaces elects, replicates, restart
     runtimes.set(machine, await createRelan(options));
   }
   assert.equal(mapping.packets.length, 0);
+  const a = runtimes.get('MACHINE-A');
+  await a.host();
   for (const [machine, runtime] of runtimes) for (const [other, peer] of runtimes) {
     if (machine !== other) await runtime.addPeer(`${peer.status().discovery[0].address}:${peer.status().discovery[0].port}`);
   }
   const follows = machine => [...runtimes.values()].every(runtime => runtime.status().host === machine);
-  await eventually(() => follows('MACHINE-A'), 'Tailnet members did not elect A.');
+  for (const name of ['MACHINE-B', 'MACHINE-C']) {
+    const member = runtimes.get(name);
+    await member.requestJoin({ host: `100.64.0.1:${a.status().listeners[0].port}`, relanId: material.relanId });
+    await eventually(() => a.enrollments().some(item => item.machine === name), 'The tailnet host did not receive the named join request.');
+    const ask = a.enrollments().find(item => item.machine === name);
+    await a.approveEnrollment({ id: ask.id, binding: ask.binding });
+    await eventually(() => member.status().join?.phase === 'complete' && member.status().lease?.state === 'current', 'The approved tailnet member did not finish importing and receive its lease.');
+  }
+  await eventually(() => follows('MACHINE-A'), 'Approved tailnet members did not follow A.');
   const c = runtimes.get('MACHINE-C'), origin = origins.get('MACHINE-C');
   const folder = openFolderTransport({ directory: origin.paths.origin, store: origin.store, keyProvider: c.keyProvider });
   const bytes = encodePack({ machine: 'MACHINE-C', sequence: 1, changes: [], objects: [], encryption: c.encryption(), keyProvider: c.keyProvider });
@@ -154,8 +164,13 @@ test('tailnet unicast with injected 100.x interfaces elects, replicates, restart
   runtimes.delete('MACHINE-A');
   await eventually(() => follows('MACHINE-B') && b.status().hosting, 'Tailnet host loss did not migrate to B.');
   assert.equal(b.status().epoch, epoch + 1);
-  await c.host();
-  await eventually(() => follows('MACHINE-C') && !b.status().hosting, 'Tailnet Overtake did not settle on C.');
+  await b.host();
+  await eventually(() => c.status().takeover?.machine === 'MACHINE-B', 'The tailnet member did not receive the takeover for approval.');
+  assert.equal(c.status().roster.host, 'MACHINE-A', 'The election alone cannot replace the approved host.');
+  await c.acceptHost('MACHINE-B');
+  await eventually(() => c.status().roster.host === 'MACHINE-B' && c.status().lease?.state === 'current', 'The approved tailnet takeover did not restore its lease.');
+  await b.handoffHost('MACHINE-C');
+  await eventually(() => follows('MACHINE-C') && !b.status().hosting && b.status().roster?.host === 'MACHINE-C', 'The current host handoff did not settle on C.', 20000);
   assert.ok(mapping.packets.length > 0);
   for (const packet of mapping.packets) {
     assert.equal(isRelanAddress(packet.host), true);
@@ -182,7 +197,12 @@ test('join --host pairs without discovery and an unknown unicast member becomes 
   assert.equal(mapping.packets.length, 0);
   const grant = await host.showCode();
   for (const address of ['0.0.0.0', '8.8.8.8']) await assert.rejects(member.join(grant.code, { host: address }), { code: 'invalid_relan_address' });
-  assert.equal((await member.join(grant.code, { host: '100.64.0.1' })).paired, true);
+  // B21e security: the code join is a join ask the person of the host approves; only then is the key released.
+  assert.equal((await member.join(grant.code, { host: '100.64.0.1' })).paired, false);
+  await eventually(() => host.status().enrollments.length === 1, 'The code join did not become a join ask.');
+  const ask = host.status().enrollments[0];
+  await host.approveEnrollment({ id: ask.id, binding: ask.binding });
+  await eventually(() => member.status().paired, 'The approved join did not release the key.');
   await eventually(() => host.status().members.some(peer => peer.machine === 'MEMBER') && member.status().host === 'HOST', 'The direct join did not reach the host over unicast.');
   await eventually(() => host.status().peers.some(peer => peer.address === '100.64.0.2'), 'The paired unknown sender was not remembered.');
   const saved = JSON.parse(await readFile(path.join(fixtures[0].paths.localDirectory, 'relan-peers.json'), 'utf8'));

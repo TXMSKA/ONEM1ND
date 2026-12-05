@@ -1,16 +1,18 @@
-import { lstat, readFile, readdir, rm, rmdir, unlink } from 'node:fs/promises';
+import { readDurableFile, readRequiredDurableFile, lstatDurableFile, listDurableDirectory, retryDurableOperation } from './relan/durable-files.mjs';
+import { readdir, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { loadAdapters, resolveAdapterPaths } from './discovery.mjs';
 import { OWNED_RULE_MODES, autoRuleLine } from './install.mjs';
-import { atomicWriteFile, hashContent, machineManagedPath, machineReportPath, readMachineRecord } from './records.mjs';
+import { atomicWriteFile, hashContent, machineManagedPath, machineRecordPath, machineReportPath, readMachineRecord, removeFileIfHash, withMachineRecordLock } from './records.mjs';
 import { removeOwnedRegistration } from './service/install.mjs';
 import { defaultMind, mindKeyFor } from './service/paths.mjs';
 
 const MANAGED_FILE_MODIFIED_REASON = 'The ONEM1ND-managed file was modified after installation.';
 const SYMLINK_REASON = 'The path is a symbolic link and is not managed by ONEM1ND.';
+const REPLACED_REASON = 'The installation changed during uninstall.';
 // Setup keeps its checkpoint, proof and draft for one M1ND in this machine's local service folder.
-const SETUP_STATE_FILES = ['setup.json', 'setup-proof.json', 'setup-draft.json'];
+const SETUP_STATE_FILES = ['setup.json', 'setup-proof.json', 'setup-draft.json', 'additionals.json'];
 // A migrated copy records the 2.x M1ND it came from; that M1ND is never written, so nothing inside it is removed.
 const LEGACY_CLOSURE = path.join('.migration', 'legacy-closure.json');
 
@@ -28,7 +30,14 @@ export async function uninstall(options = {}) {
   const kept = [];
   const warnings = [];
 
-  const { filePath: machinePath, record } = await readMachineRecord(mindPath, hostname);
+  const machinePath = machineRecordPath(mindPath, hostname);
+  const { record, machineFiles, setupFiles } = await withMachineRecordLock(machinePath, async () => {
+    const machineFiles = await snapshotFiles([machineReportPath(mindPath, hostname), machineManagedPath(mindPath, hostname), machinePath]);
+    const { record } = await readMachineRecord(mindPath, hostname);
+    if (!record) return { record };
+    const setupFiles = await snapshotFiles(setupStatePaths({ mindPath, hostname, env, homeDir, cosmicPath: options.cosmicPath }));
+    return { record, machineFiles, setupFiles };
+  });
   if (!record) {
     warnings.push(`No machine record exists for ${hostname} at ${mindPath}.`);
     return { action: 'uninstall', removed, kept, relay: [], warnings };
@@ -52,130 +61,144 @@ export async function uninstall(options = {}) {
     const stop = options.stopService ?? (await import('./service/service.mjs')).stopConfiguredService;
     await stop({ ...options, mindPath, hostname, env, homeDir });
   }
-  // A checkpoint left behind would reopen a later setup of this M1ND at Ready with nothing installed.
-  const setupState = await removeSetupState({ mindPath, hostname, env, homeDir, cosmicPath: options.cosmicPath, dryRun });
-  removed.push(...setupState.removed);
-  kept.push(...setupState.kept);
-
-  const managedFiles = record.managedFiles ?? {};
-  const cleanupDirectories = new Set();
-  const startMenuRoots = new Set();
-  const legacySource = await migrationSource(mindPath);
-  let legacyKept = 0;
-
-  for (const [filePath, expectedHash] of Object.entries(managedFiles)) {
-    const resolved = path.resolve(filePath);
-    if (isWithin(mindPath, resolved) || normalizePath(resolved) === normalizePath(machinePath)) continue;
-    if (legacySource && isWithin(legacySource, resolved)) {
-      legacyKept += 1;
-      continue;
+  return withMachineRecordLock(machinePath, async () => {
+    if (!(await sameRevisions(machineFiles))) {
+      kept.push({ path: machinePath, reason: REPLACED_REASON });
+      return { action: 'uninstall', dryRun, removed, updated, kept, relay: [], warnings };
     }
-    const folder = path.dirname(resolved), parent = path.dirname(folder);
-    const startMenuShortcut = path.basename(resolved).toLowerCase() === 'onem1nd.lnk' && path.basename(folder).toLowerCase() === 'cosmic'
-      && path.basename(parent).toLowerCase() === 'programs';
-    if (startMenuShortcut) startMenuRoots.add(normalizePath(parent));
-    const outcome = await planFileRemoval(resolved, expectedHash);
-    if (outcome === 'missing') {
-      if (startMenuShortcut) cleanupDirectories.add(folder);
-      continue;
-    }
-    if (outcome === 'symlink') {
-      kept.push({ path: resolved, reason: SYMLINK_REASON });
-      continue;
-    }
-    if (outcome === 'modified') {
-      kept.push({ path: resolved, reason: MANAGED_FILE_MODIFIED_REASON });
-      continue;
-    }
-    if (!dryRun) await removeFile(resolved);
-    removed.push(resolved);
-    cleanupDirectories.add(path.dirname(resolved));
-  }
+    // A checkpoint left behind would reopen a later setup of this M1ND at Ready with nothing installed.
+    await removeSnapshots(setupFiles, dryRun, removed, kept);
 
-  const adapters = await loadAdapters({});
-  const adaptersById = new Map(adapters.map((adapter) => [adapter.id, adapter]));
-  const bases = new Set([normalizePath(homeDir), ...startMenuRoots]);
-  for (const agent of record.agents ?? []) {
-    const adapter = adaptersById.get(agent.name);
-    if (!adapter) continue;
-    const resolvedPaths = resolveAdapterPaths(adapter, { homeDir, env });
-    bases.add(normalizePath(resolvedPaths.skillsBase));
-    if (resolvedPaths.rulesBase) bases.add(normalizePath(resolvedPaths.rulesBase));
-  }
+    const managedFiles = record.managedFiles ?? {};
+    const cleanupDirectories = new Set();
+    const startMenuRoots = new Set();
+    const legacySource = await migrationSource(mindPath);
+    let legacyKept = 0;
 
-  const ruleLine = autoRuleLine(mindPath);
-  for (const agent of record.agents ?? []) {
-    if (agent.mode !== 'auto') continue;
-    const adapter = adaptersById.get(agent.name);
-    if (!adapter?.rules || OWNED_RULE_MODES.has(adapter.rules.mode)) continue;
-    const { rulesPath, rulesBase } = resolveAdapterPaths(adapter, { homeDir, env });
-    const outcome = await removeRuleLine(rulesPath, rulesBase, ruleLine, dryRun);
-    if (outcome === 'symlink') kept.push({ path: rulesPath, reason: SYMLINK_REASON });
-    else if (outcome === 'removed') updated.push(rulesPath);
-  }
-
-  if (legacyKept > 0) warnings.push(`${legacyKept} files inside the previous M1ND at ${legacySource} were left untouched.`);
-  const relay = await removeRelayEntries({ homeDir, env, mindPath, dryRun });
-  if (!dryRun) await removeEmptyDirectories(cleanupDirectories, bases, startMenuRoots);
-
-  const eligibility = removeMindRequested ? await checkMindRemovable(mindPath, hostname, record) : null;
-  if (eligibility?.removable) {
-    if (!dryRun) await removeMindFolder(mindPath);
-    removed.push(mindPath);
-  } else {
-    if (!dryRun) await removeFile(machinePath);
-    removed.push(machinePath);
-    // The install report belongs to this machine and goes with its record.
-    const reportPath = machineReportPath(mindPath, hostname);
-    if (await lstatIfPresent(reportPath)) {
-      if (!dryRun) await removeFile(reportPath);
-      removed.push(reportPath);
+    for (const [filePath, expectedHash] of Object.entries(managedFiles)) {
+      const resolved = path.resolve(filePath);
+      if (isWithin(mindPath, resolved) || normalizePath(resolved) === normalizePath(machinePath)) continue;
+      if (legacySource && isWithin(legacySource, resolved)) {
+        legacyKept += 1;
+        continue;
+      }
+      const folder = path.dirname(resolved), parent = path.dirname(folder);
+      const startMenuShortcut = path.basename(resolved).toLowerCase() === 'onem1nd.lnk' && path.basename(folder).toLowerCase() === 'cosmic'
+        && path.basename(parent).toLowerCase() === 'programs';
+      if (startMenuShortcut) startMenuRoots.add(normalizePath(parent));
+      const outcome = await removeManagedFile(resolved, expectedHash, dryRun);
+      if (outcome === 'missing') {
+        if (startMenuShortcut) cleanupDirectories.add(folder);
+        continue;
+      }
+      if (outcome === 'symlink') {
+        kept.push({ path: resolved, reason: SYMLINK_REASON });
+        continue;
+      }
+      if (outcome === 'modified') {
+        kept.push({ path: resolved, reason: MANAGED_FILE_MODIFIED_REASON });
+        continue;
+      }
+      removed.push(resolved);
+      cleanupDirectories.add(path.dirname(resolved));
     }
-    // The managed map belongs to this machine as well and goes with its record.
-    const managedPath = machineManagedPath(mindPath, hostname);
-    if (await lstatIfPresent(managedPath)) {
-      if (!dryRun) await removeFile(managedPath);
-      removed.push(managedPath);
-    }
-    if (eligibility) kept.push({ path: mindPath, reason: eligibility.reason });
-  }
 
-  return { action: 'uninstall', dryRun, removed, updated, kept, relay, warnings };
+    const adapters = await loadAdapters({});
+    const adaptersById = new Map(adapters.map((adapter) => [adapter.id, adapter]));
+    const bases = new Set([normalizePath(homeDir), ...startMenuRoots]);
+    for (const agent of record.agents ?? []) {
+      const adapter = adaptersById.get(agent.name);
+      if (!adapter) continue;
+      const resolvedPaths = resolveAdapterPaths(adapter, { homeDir, env });
+      bases.add(normalizePath(resolvedPaths.skillsBase));
+      if (resolvedPaths.rulesBase) bases.add(normalizePath(resolvedPaths.rulesBase));
+    }
+
+    const ruleLine = autoRuleLine(mindPath);
+    for (const agent of record.agents ?? []) {
+      if (agent.mode !== 'auto') continue;
+      const adapter = adaptersById.get(agent.name);
+      if (!adapter?.rules || OWNED_RULE_MODES.has(adapter.rules.mode)) continue;
+      const { rulesPath, rulesBase } = resolveAdapterPaths(adapter, { homeDir, env });
+      const outcome = await removeRuleLine(rulesPath, rulesBase, ruleLine, dryRun);
+      if (outcome === 'symlink') kept.push({ path: rulesPath, reason: SYMLINK_REASON });
+      else if (outcome === 'modified') kept.push({ path: rulesPath, reason: MANAGED_FILE_MODIFIED_REASON });
+      else if (outcome === 'removed') updated.push(rulesPath);
+    }
+
+    if (legacyKept > 0) warnings.push(`${legacyKept} files inside the previous M1ND at ${legacySource} were left untouched.`);
+    const relay = await removeRelayEntries({ homeDir, env, mindPath, dryRun });
+    if (!dryRun) await removeEmptyDirectories(cleanupDirectories, bases, startMenuRoots);
+
+    const eligibility = removeMindRequested ? await checkMindRemovable(mindPath, hostname, record, machineFiles) : null;
+    if (!(await sameRevisions(machineFiles))) {
+      kept.push({ path: machinePath, reason: REPLACED_REASON });
+      return { action: 'uninstall', dryRun, removed, updated, kept, relay, warnings };
+    }
+    if (eligibility?.removable) {
+      if (dryRun || await removeMindFolder(eligibility, machineFiles)) removed.push(mindPath);
+      else kept.push({ path: mindPath, reason: 'Files changed during uninstall.' });
+    } else {
+      await removeSnapshots(machineFiles, dryRun, removed, kept);
+      if (eligibility) kept.push({ path: mindPath, reason: eligibility.reason });
+    }
+
+    return { action: 'uninstall', dryRun, removed, updated, kept, relay, warnings };
+  });
 }
 
 async function migrationSource(mindPath) {
-  const bytes = await readFile(path.join(mindPath, LEGACY_CLOSURE), 'utf8').catch((error) => {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  });
+  const bytes = await readDurableFile(path.join(mindPath, LEGACY_CLOSURE));
   if (bytes === null) return null;
   const sourcePath = JSON.parse(bytes)?.sourcePath;
   return typeof sourcePath === 'string' && path.isAbsolute(sourcePath) ? path.resolve(sourcePath) : null;
 }
 
 // The folder is the one setup writes: an explicit Cosmic root, or the parent of the default M1ND.
-async function removeSetupState({ mindPath, hostname, env, homeDir, cosmicPath, dryRun }) {
-  const result = { removed: [], kept: [] };
+function setupStatePaths({ mindPath, hostname, env, homeDir, cosmicPath }) {
   let cosmic;
   try {
     cosmic = cosmicPath ? path.resolve(cosmicPath) : path.dirname(defaultMind({ platform: process.platform, env, home: homeDir }));
   } catch (error) {
-    if (error?.code === 'invalid_path') return result;
+    if (error?.code === 'invalid_path') return [];
     throw error;
   }
   const directory = path.join(cosmic, 'onem1nd-service', mindKeyFor(mindPath, process.platform), hostname);
-  for (const name of SETUP_STATE_FILES) {
-    const file = path.join(directory, name);
-    if (await findSymlinkAncestor(file)) {
-      if (await lstatIfPresent(file)) result.kept.push({ path: file, reason: SYMLINK_REASON });
-      continue;
-    }
-    const state = await lstatIfPresent(file);
-    if (!state?.isFile()) continue;
-    if (!dryRun) await removeFile(file);
-    result.removed.push(file);
+  return SETUP_STATE_FILES.map(name => path.join(directory, name));
+}
+
+async function snapshotFiles(paths) {
+  const files = new Map();
+  for (const file of paths) {
+    const state = await lstatDurableFile(file);
+    const unsafe = state && (!state.isFile() || await findSymlinkAncestor(file));
+    const bytes = state && !unsafe ? await readDurableFile(file) : null;
+    files.set(file, { state, unsafe, hash: bytes === null ? null : hashContent(bytes) });
   }
-  return result;
+  return files;
+}
+
+async function sameRevisions(files) {
+  for (const [file, { state }] of files) {
+    const current = await lstatDurableFile(file);
+    if (!sameRevision(current, state)) return false;
+  }
+  return true;
+}
+
+function sameRevision(current, expected) {
+  return current?.dev === expected?.dev && current?.ino === expected?.ino &&
+    current?.ctimeMs === expected?.ctimeMs && current?.mtimeMs === expected?.mtimeMs && current?.size === expected?.size;
+}
+
+async function removeSnapshots(files, dryRun, removed, kept) {
+  for (const [file, { state, unsafe, hash }] of files) {
+    if (unsafe) kept.push({ path: file, reason: SYMLINK_REASON });
+    else if (hash !== null) {
+      if (sameRevision(await lstatDurableFile(file), state) && (dryRun || await removeFileIfHash(file, hash))) removed.push(file);
+      else kept.push({ path: file, reason: REPLACED_REASON });
+    }
+  }
 }
 
 // A stable kit or legacy mind copy is owned only when its explicit mind argument matches this mind.
@@ -197,24 +220,29 @@ async function removeRelayEntries({ homeDir, env, mindPath, dryRun }) {
   return results;
 }
 
-async function planFileRemoval(filePath, expectedHash) {
+async function removeManagedFile(filePath, expectedHash, dryRun) {
   if (await findSymlinkAncestor(filePath)) return 'symlink';
-  const state = await lstatIfPresent(filePath);
+  const state = await lstatDurableFile(filePath);
   if (!state) return 'missing';
   if (state.isSymbolicLink() || !state.isFile()) return 'symlink';
-  const content = await readFile(filePath);
-  return hashContent(content) === expectedHash ? 'clean' : 'modified';
+  if (!dryRun) return await removeFileIfHash(filePath, expectedHash) ? 'clean' : 'modified';
+  const content = await readDurableFile(filePath);
+  return content !== null && hashContent(content) === expectedHash ? 'clean' : 'modified';
 }
 
 async function removeRuleLine(rulesPath, rulesBase, line, dryRun) {
   if (await findSymlinkAncestor(rulesPath)) return 'symlink';
-  const state = await lstatIfPresent(rulesPath);
+  const state = await lstatDurableFile(rulesPath);
   if (!state) return 'missing';
   if (state.isSymbolicLink() || !state.isFile()) return 'symlink';
-  const content = await readFile(rulesPath, 'utf8');
+  const bytes = await readRequiredDurableFile(rulesPath);
+  const content = bytes.toString('utf8');
   const withoutLine = removeExactLine(content, line);
   if (withoutLine === content) return 'absent';
-  if (!dryRun) await atomicWriteFile(rulesPath, withoutLine, { root: rulesBase });
+  if (!dryRun) {
+    try { await atomicWriteFile(rulesPath, withoutLine, { root: rulesBase, expectedHash: hashContent(bytes) }); }
+    catch (error) { if (error?.code === 'ESTALE') return 'modified'; throw error; }
+  }
   return 'removed';
 }
 
@@ -239,7 +267,7 @@ async function removeEmptyDirectories(directories, bases, stopAt) {
     if (stopAt.has(key)) continue;
     const withinBase = [...bases].some((base) => key !== base && isWithin(base, directory));
     if (!withinBase) continue;
-    const state = await lstatIfPresent(directory);
+    const state = await lstatDurableFile(directory);
     if (!state || state.isSymbolicLink() || !state.isDirectory()) continue;
     const entries = await readdir(directory).catch(() => null);
     if (!entries || entries.length > 0) continue;
@@ -250,12 +278,9 @@ async function removeEmptyDirectories(directories, bases, stopAt) {
   }
 }
 
-async function checkMindRemovable(mindPath, hostname, record) {
+async function checkMindRemovable(mindPath, hostname, record, machineFiles) {
   const machinesDir = path.join(mindPath, 'user', 'machines');
-  const machineEntries = await readdir(machinesDir, { withFileTypes: true }).catch((error) => {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  });
+  const machineEntries = await listDurableDirectory(machinesDir, { withFileTypes: true });
   const ownRecordName = normalizePath(`${hostname}.md`);
   const otherMachines = machineEntries
     .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.md') && !entry.name.toLowerCase().endsWith('.report.md'))
@@ -266,20 +291,24 @@ async function checkMindRemovable(mindPath, hostname, record) {
   }
 
   const managedByNormalizedPath = new Map(Object.entries(record.managedFiles ?? {}).map(([entryPath, hash]) => [normalizePath(entryPath), hash]));
-  const ownRecordPath = path.join(machinesDir, `${hostname}.md`);
-  const ownReportPath = path.join(machinesDir, `${hostname}.report.md`);
-  const ownManagedPath = path.join(machinesDir, `${hostname}.managed.json`);
-  const migrationsPath = path.join(mindPath, 'user', 'MIGRATIONS');
+  const machineHashes = new Map([...machineFiles].map(([file, { hash }]) => [normalizePath(file), hash]));
+  const migrationsPath = normalizePath(path.join(mindPath, 'user', 'MIGRATIONS'));
   const extras = [];
+  const files = new Map();
+  const directories = [];
   await walk(mindPath);
   if (extras.length > 0) {
     const shown = extras.slice(0, 5).join(', ');
     return { removable: false, reason: `User data exists beyond what the installer created: ${shown}${extras.length > 5 ? ', ...' : ''}.` };
   }
-  return { removable: true };
+  return { removable: true, files, directories };
 
   async function walk(directory) {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (await findSymlinkAncestor(directory)) {
+      extras.push(directory);
+      return;
+    }
+    for (const entry of await listDurableDirectory(directory, { withFileTypes: true })) {
       const entryPath = path.join(directory, entry.name);
       if (entry.isSymbolicLink()) {
         extras.push(entryPath);
@@ -289,51 +318,51 @@ async function checkMindRemovable(mindPath, hostname, record) {
         await walk(entryPath);
         continue;
       }
-      if (!entry.isFile()) continue;
-      if (normalizePath(entryPath) === normalizePath(ownRecordPath)) continue;
-      if (normalizePath(entryPath) === normalizePath(ownReportPath)) continue;
-      if (normalizePath(entryPath) === normalizePath(ownManagedPath)) continue;
-      if (normalizePath(entryPath) === normalizePath(migrationsPath)) continue;
-      const managedHash = managedByNormalizedPath.get(normalizePath(entryPath));
-      if (managedHash === undefined) {
+      const key = normalizePath(entryPath);
+      const managedHash = machineHashes.has(key) ? machineHashes.get(key) : managedByNormalizedPath.get(key);
+      if (!entry.isFile() || (key !== migrationsPath && !managedHash)) {
         extras.push(entryPath);
         continue;
       }
-      const actualHash = hashContent(await readFile(entryPath));
-      if (actualHash !== managedHash) extras.push(entryPath);
+      const bytes = await readDurableFile(entryPath, { regularOnly: true });
+      if (bytes === null) continue;
+      const hash = hashContent(bytes);
+      if (key !== migrationsPath && hash !== managedHash) extras.push(entryPath);
+      else if (!machineHashes.has(key)) files.set(entryPath, hash);
     }
+    directories.push(directory);
   }
 }
 
-async function removeMindFolder(mindPath) {
-  const state = await lstat(mindPath);
-  if (state.isSymbolicLink()) throw new Error(`Refusing to remove a symbolic mind path: ${mindPath}`);
-  await rm(mindPath, { recursive: true });
-}
-
-async function removeFile(filePath) {
-  await unlink(filePath).catch((error) => {
-    if (error?.code !== 'ENOENT') throw error;
-  });
+async function removeMindFolder({ files, directories }, machineFiles) {
+  for (const [file, hash] of files) {
+    if (!(await removeFileIfHash(file, hash)) && await lstatDurableFile(file)) return false;
+  }
+  // Keep the ownership record available for a retry until the inventoried files have been retired.
+  if (!(await sameRevisions(machineFiles))) return false;
+  for (const [file, { hash }] of machineFiles) {
+    if (hash !== null && !(await removeFileIfHash(file, hash))) return false;
+  }
+  for (const directory of directories) {
+    if (await findSymlinkAncestor(directory)) return false;
+    try { await retryDurableOperation(() => rmdir(directory)); }
+    catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      if (error?.code === 'ENOTEMPTY' || error?.code === 'EEXIST' || error?.code === 'ENOTDIR') return false;
+      throw error;
+    }
+  }
+  return true;
 }
 
 async function findSymlinkAncestor(filePath) {
   let current = path.resolve(filePath);
   while (true) {
-    const state = await lstatIfPresent(current);
+    const state = await lstatDurableFile(current);
     if (state?.isSymbolicLink()) return current;
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;
-  }
-}
-
-async function lstatIfPresent(target) {
-  try {
-    return await lstat(target);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
   }
 }
 

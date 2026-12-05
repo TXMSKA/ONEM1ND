@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { CLUSTER_ROLES, CoreError, canonicalJson, isUuid, parseTaskId, parseUnitId, replaceHeader, uuidV8, validateName } from './identity.mjs';
-import { prepareUnitCreation } from './units.mjs';
+import { prepareUnitCreation, validateFolders } from './units.mjs';
 import { prepareDirectChat } from './chats.mjs';
 import { prepareWorkspaceMembership, rawClusters, resolveClusterLink } from './clusters.mjs';
 import { readRepositoryIdentity } from './cluster-git.mjs';
@@ -10,13 +10,14 @@ import { readUnitStates, stateHeader, stateRunsIn } from './state.mjs';
 import { checkRevision, commitChange, readBytes, revisionOf, withLocalChanges, withLocks, withReceipt } from './store.mjs';
 import { connectedClients } from './settings.mjs';
 import { launchBoundary, validateRunsIn } from './runs-in.mjs';
+import { validInstructions } from './sessions.mjs';
 import { verifiedSessionScope } from './file-access.mjs';
 import { readSessions } from './projection.mjs';
 import { loadTask } from './tasks.mjs';
 import { adaptCanvasLayout, canvasFrame, parseCanvasRef, projectCanvasRecord, readCanvasRecords, validateCanvasBundle } from './canvas.mjs';
 import { locateEditor } from './editors.mjs';
 
-const FIELDS = ['templateId', 'templateRevision', 'repositoryId', 'agentChoice', 'leadId', 'position', 'requestId', 'expectedLayoutRevision', 'expectedRepositoryRevision'];
+const FIELDS = ['templateId', 'templateRevision', 'repositoryId', 'agentChoice', 'leadId', 'position', 'requestId', 'expectedLayoutRevision', 'expectedRepositoryRevision', 'instructions', 'folders', 'alias'];
 
 export async function createConversation(context, input) {
   const actor = await creationActor(context);
@@ -25,6 +26,11 @@ export async function createConversation(context, input) {
   }
   if (input.requestId !== undefined && !isUuid(input.requestId)) throw new CoreError(422, 'invalid_body', 'The request id must be a UUID.');
   if (Object.hasOwn(input, 'position')) validatePosition(input.position);
+  if (!validInstructions(input.instructions)) throw new CoreError(422, 'invalid_body', 'The instructions must be plain text of at most 4000 characters.');
+  if (input.alias !== undefined && (typeof input.alias !== 'string' || input.alias.length > 128 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(input.alias))) throw new CoreError(422, 'invalid_alias', 'The name must be a single line of at most 128 characters.');
+  // The folders the session works in (4-02): the first is the working folder.
+  const folders = Object.hasOwn(input, 'folders') ? await validateFolders(input.folders) : null;
+  if (input.templateId === 'overseer' && input.instructions != null) throw new CoreError(422, 'invalid_body', 'The Overseer keeps its fixed instructions.');
   if (actor) {
     if (input.templateId === 'overseer') throw new CoreError(403, 'forbidden', 'An agent cannot create another Overseer.');
     assertRepositoryScope(actor, input.repositoryId ?? null);
@@ -32,14 +38,14 @@ export async function createConversation(context, input) {
   const requestId = context.receipt?.key ?? input.requestId;
   if (!isUuid(requestId)) throw new CoreError(422, 'invalid_body', 'Conversation creation needs a stable request id.');
   const run = receipt => withLocks(context.store, ['overseer:create'], () => withLocalChanges(context.store,
-    () => createLocked({ ...context, receipt }, input, requestId, actor)));
+    () => createLocked({ ...context, receipt }, input, requestId, actor, folders)));
   if (context.receipt) return run(context.receipt);
   const result = await withReceipt(context.store, { principal: context.principal.unitId ?? 'root:master', key: requestId,
     requestId, method: 'POST', path: '/conversations', body: input }, run);
   return result.replayed ? result.body : result;
 }
 
-async function createLocked(context, input, requestId, actor) {
+async function createLocked(context, input, requestId, actor, folders = null) {
   if (actor) { actor = await creationActor(context); assertRepositoryScope(actor, input.repositoryId ?? null); }
   const template = await resolveRoleTemplate(context, input.templateId, input.templateRevision);
   const states = (await readUnitStates(context)).filter(record => stateHeader(record.bytes, 'removed') !== 'true');
@@ -74,7 +80,7 @@ async function createLocked(context, input, requestId, actor) {
   if (actor && leadId && leadId !== actor.unitId) {
     const lead = states.find(record => record.id === parseUnitId(leadId).id);
     if (stateHeader(lead.bytes, 'machine') !== context.paths.machine || parseUnitId(leadId).scope.id !== (repositoryId ? `project:${repositoryId}` : 'root')) {
-      throw new CoreError(403, 'outside_scope', 'The lead must belong to this repository on this machine.');
+      throw new CoreError(403, 'outside_scope', 'The lead must belong to this repository on this device.');
     }
   }
   const suffix = uuidV8(['conversation', context.principal.unitId ?? 'root:master', requestId]).replaceAll('-', '');
@@ -93,6 +99,10 @@ async function createLocked(context, input, requestId, actor) {
   const direct = await prepareDirectChat(context, prepared.id, template.title);
   const state = entries.find(entry => entry.resource.endsWith(`/state/${unitName}.md`));
   state.afterBytes = replaceHeader(state.afterBytes, 'runs-in', canonicalJson(runsIn));
+  // The instructions the person wrote in the session setup; without them the preset's own text applies.
+  if (typeof input.instructions === 'string' && input.instructions.trim()) state.afterBytes = replaceHeader(state.afterBytes, 'instructions', canonicalJson(input.instructions.trim()));
+  if (folders) state.afterBytes = replaceHeader(state.afterBytes, 'folders', canonicalJson(folders));
+  if (typeof input.alias === 'string' && input.alias.trim()) state.afterBytes = replaceHeader(state.afterBytes, 'alias', input.alias.trim());
   if (cluster) {
     state.afterBytes = replaceHeader(state.afterBytes, 'cluster-id', cluster.cluster.id);
     const membership = await prepareWorkspaceMembership(context, prepared.id, cluster.cluster.id);
@@ -100,7 +110,7 @@ async function createLocked(context, input, requestId, actor) {
   }
   const result = { unitId: prepared.id, chatId: direct.chat.id, unitRevision: revisionOf(state.afterBytes), chatRevision: direct.chat.revision,
     layoutRevision: revisionOf(layout.afterBytes), templateId: template.id, templateRevision: template.revision, repositoryId,
-    machine: context.paths.machine, runsIn: stateRunsIn(state.afterBytes), position: JSON.parse(layout.afterBytes).nodes[prepared.id], requestId, status: 'ready' };
+    machine: context.paths.machine, runsIn: stateRunsIn(state.afterBytes), ...(folders ? { folders } : {}), position: JSON.parse(layout.afterBytes).nodes[prepared.id], requestId, status: 'ready' };
   return commitChange(context, { id: randomUUID(), entries: [...entries, ...direct.entries], events: [...prepared.events.filter(event => event.name !== 'unit.changed'),
     { name: 'chat.changed', chatId: direct.chat.id, data: { chat: direct.chat } },
     { name: 'view.changed', data: { revision: result.unitRevision, collections: ['units', 'chats', 'canvas'] } }],
@@ -216,7 +226,7 @@ async function assertGroupScope(context, actor, members) {
     const member = parseCanvasRef(ref);
     if (member.kind === 'agent') {
       const state = states.find(record => record.id === member.id);
-      if (!state || stateHeader(state.bytes, 'machine') !== context.paths.machine) throw new CoreError(403, 'outside_scope', 'Group agents must belong to this machine.');
+      if (!state || stateHeader(state.bytes, 'machine') !== context.paths.machine) throw new CoreError(403, 'outside_scope', 'Group agents must belong to this device.');
       const scope = parseUnitId(member.id).scope;
       assertRepositoryScope(actor, scope.kind === 'project' ? scope.name : null);
     } else if (actor.repositoryId !== undefined) {

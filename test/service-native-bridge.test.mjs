@@ -50,6 +50,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line); if (message.id == null) continue;
   let result = {};
   if (message.method === 'account/read') result = { account: { type: 'chatgpt', email: 'fixture@example.com' }, requiresOpenaiAuth: true };
+  if (message.method === 'config/read') result = { config: { mcp_servers: {} } };
   if (message.method === 'thread/start') result = { thread: { id: '${NATIVE}' }, model: message.params.model, reasoningEffort: message.params.config?.model_reasoning_effort, sandbox: { type: 'readOnly' } };
   if (message.method === 'turn/start') result = { turn: { id: 'owned-fixture-turn' } };
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
@@ -194,7 +195,7 @@ test('ordinary configured startup loads exact machine project paths for native l
     started = await request(desktop, { method: 'GET', path: `/api/v1/session-requests/${started.json.data.requestId}` });
   }
   assert.equal(started.json.data.state, 'started', JSON.stringify(started.json));
-  assert.equal(path.dirname(await readFile(path.join(fixture.root, 'native-cwd.txt'), 'utf8')), path.join(fixture.paths.localDirectory, 'sessions'));
+  assert.equal(path.dirname(path.dirname(await readFile(path.join(fixture.root, 'native-cwd.txt'), 'utf8'))), path.join(fixture.paths.localDirectory, 'sessions'));
   const created = await request(desktop, { path: '/api/v1/void/texts', headers: { 'idempotency-key': randomUUID() }, body: { project: 'shop', path: 'docs/configured.json', document: { title: 'Configured', rev: 0, pages: [{ k: 'body', en: 'Registered repository' }] }, attached: [UNIT] } });
   assert.equal(created.status, 201, JSON.stringify(created.json));
   const lines = await stdio({ ...process.env, ...fixture.env, ...state.launch.env }, fixture.paths.mind, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'void_open', arguments: { resourceId: created.json.data.id } } }]);

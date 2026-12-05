@@ -1,4 +1,4 @@
-import { createSocket } from 'node:dgram';
+import dgram, { createSocket } from 'node:dgram';
 import fs from 'node:fs/promises';
 import { readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -14,10 +14,14 @@ import { encodePack, packFileName } from '../engine/sync/pack.mjs';
 import { openFolderTransport } from '../engine/sync/replicate.mjs';
 import { openSync } from '../engine/sync/store.mjs';
 import { openDiscovery, parseDiscovery } from '../engine/relan/discovery.mjs';
+import { createEnrollmentHost } from '../engine/relan/enrollment.mjs';
 import { openRelanListener } from '../engine/relan/http.mjs';
-import { createRelanKey, saveRelanKey } from '../engine/relan/keys.mjs';
+import { createRelanKey, loadRelanKey, saveRelanKey } from '../engine/relan/keys.mjs';
 import { pairRelan } from '../engine/relan/pairing.mjs';
+import { openMemberIdentity } from '../engine/relan/rekey.mjs';
+import { createRoster, memberOf, nextRoster, readLeaseRequest, signerOf, signHead, signLease } from '../engine/relan/roster.mjs';
 import { createRelan } from '../engine/relan/runtime.mjs';
+import { randomBytes } from 'node:crypto';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 
 const TIMERS = { initialMs: 800, announceMs: 75, hostLossMs: 1200, tickMs: 25, retryMs: 300 };
@@ -48,10 +52,10 @@ async function udpPorts(count) {
   }
 }
 
-async function cluster(t, { names = ['MACHINE-A', 'MACHINE-B', 'MACHINE-C'], preferred = null, started = {}, clocks = {}, isolated = false, keyMaterial = null, online = null } = {}) {
+async function cluster(t, { names = ['MACHINE-A', 'MACHINE-B', 'MACHINE-C'], preferred = null, started = {}, clocks = {}, isolated = false, keyMaterial = null, online = null, approve = true, instances: shared = null } = {}) {
   const ports = await udpPorts(names.length);
   const fixtures = [];
-  const instances = new Map();
+  const instances = shared ?? new Map();
   const origins = new Map();
   const wire = [];
   t.after(async () => {
@@ -85,7 +89,34 @@ async function cluster(t, { names = ['MACHINE-A', 'MACHINE-B', 'MACHINE-C'], pre
   // Election time starts once every fixture has finished constructing its service.
   await Promise.all(names.map(start));
   readyAt = Date.now();
-  return { names, fixtures, instances, origins, material, wire, start };
+  let approvedMaterial = material;
+  if (!isolated) {
+    const connected = [...instances.values()].filter(runtime => runtime.status().listeners.length > 0);
+    // The machines share a key from before rosters. The host retires that key when it makes the first roster, so a machine that had
+    // not seen it host by then cannot reach it until it is approved: one host is what the election settles here; following comes
+    // with approval below.
+    await eventually(() => connected.filter(runtime => runtime.status().hosting).length === 1, 'The fixture did not elect one host.');
+    if (!approve) return { names, fixtures, instances, origins, material, initialMaterial: material, wire, start };
+    const host = connected.find(runtime => runtime.status().hosting);
+    for (const member of connected.filter(runtime => runtime !== host)) await approveMember(host, member);
+    const fixture = fixtures.find(item => item.machine === host.status().machine);
+    approvedMaterial = await loadRelanKey({ localDirectory: fixture.paths.localDirectory, store: fixture.store });
+  }
+  return { names, fixtures, instances, origins, material: approvedMaterial, initialMaterial: material, wire, start };
+}
+
+async function approveMember(host, member) {
+  const name = member.status().machine;
+  await member.requestJoin({ host: `127.0.0.1:${host.status().listeners[0].port}`, relanId: host.status().relanId });
+  await eventually(() => host.enrollments().some(item => item.machine === name), 'The host did not receive the named request.');
+  const ask = host.enrollments().find(item => item.machine === name);
+  await host.approveEnrollment({ id: ask.id, binding: ask.binding });
+  try {
+    await eventually(() => member.status().lease?.state === 'current' && member.status().join?.phase === 'complete', 'The approved member did not finish its initial import and receive its roster lease.', 12000);
+  } catch (error) {
+    console.log(JSON.stringify({ host: host.status(), member: member.status() }));
+    throw error;
+  }
 }
 
 function allFollow(group, name) {
@@ -135,6 +166,22 @@ async function announceTo(sender, target) {
   } finally {
     socket.close();
   }
+}
+
+function observeAnnouncements(t) {
+  const received = [];
+  const open = dgram.createSocket;
+  t.mock.method(dgram, 'createSocket', (...args) => {
+    const socket = open(...args);
+    socket.on('message', bytes => {
+      const packet = parseDiscovery(bytes);
+      if (packet) received.push({ port: socket.address().port, packet });
+    });
+    return socket;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return (target, sender) => received.some(({ port, packet }) => port === target.status().discovery[0].port && packet.host === sender.status().machine);
 }
 
 test('ReLAN discovery accepts exactly its five clear fields and refuses wildcard bindings', async () => {
@@ -222,6 +269,8 @@ test('ReLAN opens and closes network bindings as interfaces return and catches u
   assert.deepEqual(await readFile(path.join(fixture.paths.mind, target)), raw);
   await eventually(() => a.status().hosting, 'The connected machine did not host.');
   online['MACHINE-B'] = true;
+  await eventually(() => b.status().listeners.length === 1, 'The returning interface did not open.');
+  await approveMember(a, b);
   const remote = openFolderTransport({ directory: group.origins.get('MACHINE-A').paths.origin, keyProvider: a.keyProvider });
   await eventually(async () => b.status().listeners.length === 1 && (await remote.listHeads()).length === 1, 'The returning interface did not open and replicate its offline publication.');
   assert.deepEqual(await remote.readPack(fixture.machine, 1), bytes);
@@ -261,6 +310,7 @@ test('ReLAN election and state probes continue while discovered peers wait for d
   const group = await cluster(t, { preferred: 'MACHINE-C' });
   await eventually(() => writes > 0, 'No discovered peer reached durable storage.');
   await eventually(() => allFollow(group, 'MACHINE-C'), 'Peer persistence blocked the preferred host election.');
+  await eventually(() => [...group.instances.values()].every(runtime => runtime.status().members.length === 2), 'The approved members did not finish meeting.');
   for (const runtime of group.instances.values()) {
     assert.equal(runtime.status().members.length, 2);
     assert.equal(runtime.status().epoch, 1);
@@ -270,7 +320,8 @@ test('ReLAN election and state probes continue while discovered peers wait for d
   const { code } = await host.showCode();
   const paired = await pairRelan({ ...host.status().listeners[0], code, timeoutMs: TIMERS.hostLossMs });
   assert.equal(paired.relanId, group.material.relanId);
-  assert.equal(paired.key.equals(group.material.key), true);
+  // B21e security: the code names the network and releases no key.
+  assert.equal(paired.key.equals(group.material.key), false);
 });
 
 test('ReLAN election chooses longest service uptime before name', async (t) => {
@@ -283,12 +334,83 @@ test('ReLAN service uptime ranking is independent of machine wall-clock offsets'
   await eventually(() => allFollow(group, 'MACHINE-B'), 'Clock offsets changed the service uptime ordering.');
 });
 
+test('machines that share a key from before rosters do not elect a second host once the host retires that key', async (t) => {
+  // The interleaving that blinds them: no machine reaches the host between its election and the roster that retires the shared key.
+  const instances = new Map();
+  const createServer = http.createServer;
+  t.mock.method(http, 'createServer', (...args) => {
+    const server = createServer(...args);
+    server.on('request', (request, response) => {
+      const owner = [...instances.values()].find(runtime => runtime.status().listeners.some(item => item.port === server.address()?.port));
+      if (owner?.status().hosting && !owner.status().roster) response.destroy();
+    });
+    return server;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const group = await cluster(t, { approve: false, instances });
+  const host = group.instances.get('MACHINE-A');
+  await eventually(() => host.status().roster?.host === 'MACHINE-A', 'The host did not make the first roster.');
+  await new Promise(resolve => setTimeout(resolve, TIMERS.initialMs + TIMERS.hostLossMs * 2));
+  for (const name of ['MACHINE-B', 'MACHINE-C']) {
+    const runtime = group.instances.get(name);
+    assert.equal(runtime.status().hosting, false, `${name} elected itself while the host it cannot reach is up`);
+    assert.equal(runtime.status().roster, null, `${name} made a second roster of the same network`);
+  }
+  for (const name of ['MACHINE-B', 'MACHINE-C']) await approveMember(host, group.instances.get(name));
+  await eventually(() => allFollow(group, 'MACHINE-A'), 'The approved machines did not follow the host.');
+  for (const runtime of group.instances.values()) assert.equal(runtime.status().epoch, 1);
+});
+
+test('a member that takes the network key does not elect itself while it takes it nor in the window after', async (t) => {
+  const instances = new Map();
+  let blindUntil = 0;
+  const createServer = http.createServer;
+  t.mock.method(http, 'createServer', (...args) => {
+    const server = createServer(...args);
+    server.on('request', (request, response) => {
+      if (Date.now() < blindUntil && request.method === 'GET' && String(request.url).split('?')[0].endsWith('/state')) response.destroy();
+    });
+    return server;
+  });
+  // Saving the received key is slow: the member holds the approved roster for a while before the key that goes with it.
+  let keyFolder = null;
+  const open = fs.open;
+  t.mock.method(fs, 'open', async (...args) => {
+    if (keyFolder && path.dirname(path.resolve(String(args[0]))) === keyFolder && path.basename(String(args[0])).startsWith('relan-key.json.')) {
+      await new Promise(resolve => setTimeout(resolve, TIMERS.initialMs / 2));
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const group = await cluster(t, { names: ['MACHINE-A', 'MACHINE-B'], approve: false, instances });
+  const host = group.instances.get('MACHINE-A');
+  const member = group.instances.get('MACHINE-B');
+  keyFolder = path.resolve(group.fixtures.find(item => item.machine === 'MACHINE-B').paths.localDirectory);
+  // From the moment the member takes the key it has met nobody under it; for a while no state answer reaches it.
+  let armed = false, hosted = null;
+  const sampler = setInterval(() => {
+    const state = member.status();
+    if (!armed && state.join?.phase === 'key') { armed = true; blindUntil = Date.now() + TIMERS.initialMs / 2; }
+    if (armed && state.hosting && hosted === null) hosted = state.join?.phase ?? 'no join';
+  }, 1);
+  t.after(() => clearInterval(sampler));
+  await approveMember(host, member);
+  await new Promise(resolve => setTimeout(resolve, TIMERS.initialMs));
+  clearInterval(sampler);
+  assert.equal(armed, true, 'the member did not pass through taking the key');
+  assert.equal(hosted, null, `the member elected itself while taking the network key (phase ${hosted})`);
+  await eventually(() => allFollow(group, 'MACHINE-A'), 'The member did not follow the host.');
+  assert.equal(member.status().epoch, host.status().epoch);
+});
+
 test('ReLAN election uses name order when preference and service uptime tie', async (t) => {
   const group = await cluster(t);
   await eventually(() => allFollow(group, 'MACHINE-A'), 'The first machine by name did not host.');
 });
 
-test('ReLAN host loss migrates to the next candidate with epoch plus one', async (t) => {
+test('ReLAN host loss elects the next candidate and needs member consent for its authority', async (t) => {
   const group = await cluster(t);
   await eventually(() => allFollow(group, 'MACHINE-A'), 'The initial host was not elected.');
   const initialEpoch = group.instances.get('MACHINE-A').status().epoch;
@@ -296,7 +418,48 @@ test('ReLAN host loss migrates to the next candidate with epoch plus one', async
   group.instances.delete('MACHINE-A');
   await eventually(() => allFollow(group, 'MACHINE-B'), 'The remaining machines did not migrate to MACHINE-B.');
   assert.equal(group.instances.get('MACHINE-B').status().epoch, initialEpoch + 1);
+  await group.instances.get('MACHINE-B').host();
+  const member = group.instances.get('MACHINE-C');
+  await eventually(() => member.status().takeover?.machine === 'MACHINE-B', 'The member did not receive the takeover for approval.');
+  assert.equal(member.status().roster.host, 'MACHINE-A', 'Election alone does not replace the approved authority.');
+  await member.acceptHost('MACHINE-B');
+  await eventually(() => member.status().roster.host === 'MACHINE-B' && member.status().lease?.state === 'current', 'The approved takeover did not restore the member lease.');
 });
+
+// The listener-only host approves identities through enrollment and grants leases only to those approved members.
+function fixtureAuthority(material, machine) {
+  const { relanId } = material;
+  const signer = signerOf(randomBytes(32));
+  const identity = { public: randomBytes(32).toString('base64url'), signPublic: signer.public, sign: signer.sign };
+  let roster = createRoster({ relanId, machine, identity, legacy: false });
+  const challenges = new Map();
+  const enrollment = createEnrollmentHost({ getKey: () => material, onApprove: async ({ machine: name, identity: presented }) => {
+    roster = nextRoster(roster, { members: [...roster.members, { machine: name, ...presented }] }, signer);
+    return { roster, admission: null };
+  } });
+  return {
+    identity, enrollment,
+    sign: head => signHead(head, { relanId, identity }),
+    state: () => ({ rosterVersion: roster.version, rosterHost: machine, rosterLegacy: false }),
+    handler: {
+      getRoster: () => roster,
+      async handleLease(input) {
+        const request = readLeaseRequest(input, { now: Date.now() });
+        const entry = memberOf(roster, request.machine);
+        if (!entry || entry.key !== request.key || entry.sign !== request.sign) throw Object.assign(new Error('refused'), { status: 403 });
+        if (!request.challenge) {
+          const challenge = randomBytes(18).toString('base64url');
+          challenges.set(request.machine, challenge);
+          return { challenge };
+        }
+        if (challenges.get(request.machine) !== request.challenge) throw Object.assign(new Error('refused'), { status: 403 });
+        challenges.delete(request.machine);
+        return { roster, lease: signLease({ roster, machine: request.machine, nonce: request.nonce, durationMs: 60000 }, signer) };
+      },
+      async handleHandoff() { throw Object.assign(new Error('refused'), { status: 409 }); },
+    },
+  };
+}
 
 test('ReLAN follows a restarted host at the same endpoint without waiting for another publication', async (t) => {
   const group = await cluster(t, { names: ['MACHINE-B'], isolated: true });
@@ -304,13 +467,14 @@ test('ReLAN follows a restarted host at the same endpoint without waiting for an
   const now = () => member.status().startedAt + member.status().uptimeMs;
   let startedAt = now() - 10000;
   let published = false;
+  const authority = fixtureAuthority(group.material, 'MACHINE-A');
   const bytes = encodePack({ machine: 'MACHINE-A', sequence: 1, changes: [], objects: [], encryption: member.encryption(), keyProvider: member.keyProvider });
-  const head = { format: 'hivem1nd-head-v1', machine: 'MACHINE-A', sequence: 1, updatedAt: new Date().toISOString(), // Compatibility: stored schemas and wire contracts retain their existing identifiers.
-    packs: [{ sequence: 1, file: packFileName(1), hash: hashBytes(bytes), bytes: bytes.length }] };
+  const head = authority.sign({ format: 'hivem1nd-head-v1', machine: 'MACHINE-A', sequence: 1, updatedAt: new Date().toISOString(), // Compatibility: stored schemas and wire contracts retain their existing identifiers.
+    packs: [{ sequence: 1, file: packFileName(1), hash: hashBytes(bytes), bytes: bytes.length }] });
   const transport = { listHeads: async () => published ? [head] : [], readPack: async () => bytes };
   const open = (port = 0) => openRelanListener({ transport, keyProvider: member.keyProvider, getKey: () => group.material,
-    addresses: ['127.0.0.1'], interfaces: [], allowLoopback: true, port, now, longPollMs: TIMERS.tickMs,
-    getState: () => ({ machine: 'MACHINE-A', relanId: group.material.relanId, epoch: 1, hosting: true, preferred: true, startedAt, uptimeMs: now() - startedAt }) });
+    addresses: ['127.0.0.1'], interfaces: [], allowLoopback: true, port, now, longPollMs: TIMERS.tickMs, roster: authority.handler, enrollment: authority.enrollment,
+    getState: () => ({ machine: 'MACHINE-A', relanId: group.material.relanId, epoch: 1, hosting: true, preferred: true, startedAt, uptimeMs: now() - startedAt, ...authority.state() }) });
   let listener = await open();
   const port = listener.listeners[0].port;
   const discovery = await openDiscovery({ addresses: ['127.0.0.1'], interfaces: [], allowLoopback: true, port: 0,
@@ -319,6 +483,9 @@ test('ReLAN follows a restarted host at the same endpoint without waiting for an
   const timer = setInterval(announce, TIMERS.announceMs);
   t.after(async () => { clearInterval(timer); await discovery.close(); await listener.close(); });
   announce();
+  await member.requestJoin({ host: `127.0.0.1:${port}`, relanId: group.material.relanId });
+  const ask = authority.enrollment.list().find(item => item.machine === 'MACHINE-B');
+  await authority.enrollment.approve({ id: ask.id, binding: ask.binding });
   await eventually(() => member.status().host === 'MACHINE-A' && group.wire.some(chunk => chunk.equals(Buffer.from('{"revision":0}'))), 'The member did not establish its initial change feed.');
   await listener.close();
   // The host publishes while stopped; the new listener has no filesystem event to announce.
@@ -374,19 +541,31 @@ test('ReLAN migration breaks equal uptime ties by name despite delayed state res
   group.instances.delete('MACHINE-A');
   await eventually(() => allFollow(group, 'MACHINE-B'), 'State response latency changed the migration order.');
   assert.equal(group.instances.get('MACHINE-B').status().epoch, initialEpoch + 1);
+  await group.instances.get('MACHINE-B').host();
+  const member = group.instances.get('MACHINE-C');
+  await eventually(() => member.status().takeover?.machine === 'MACHINE-B', 'The member did not receive the selected candidate for approval.');
+  await member.acceptHost('MACHINE-B');
+  await eventually(() => member.status().roster.host === 'MACHINE-B' && member.status().lease?.state === 'current', 'The approved migration did not restore the member lease.');
 });
 
-test('ReLAN Overtake increments epoch and the previous host becomes a member', async (t) => {
+test('ReLAN host handoff increments epoch and the previous host becomes a member', async (t) => {
   const group = await cluster(t);
   await eventually(() => allFollow(group, 'MACHINE-A'), 'The initial host was not elected.');
   const initialEpoch = group.instances.get('MACHINE-A').status().epoch;
-  await group.instances.get('MACHINE-C').host();
-  await eventually(() => allFollow(group, 'MACHINE-C'), 'Overtake did not move all machines to MACHINE-C.');
+  await assert.rejects(group.instances.get('MACHINE-C').host(), { code: 'host_handoff_required' });
+  await group.instances.get('MACHINE-A').handoffHost('MACHINE-C');
+  try {
+    await eventually(() => allFollow(group, 'MACHINE-C') && [...group.instances.values()].every(runtime => runtime.status().roster?.host === 'MACHINE-C'), 'The approved handoff did not move all machines to MACHINE-C.', 20000);
+  } catch (error) {
+    console.log(JSON.stringify([...group.instances].map(([name, runtime]) => ({ name, ...runtime.status() }))));
+    throw error;
+  }
   assert.equal(group.instances.get('MACHINE-C').status().epoch, initialEpoch + 1);
   assert.equal(group.instances.get('MACHINE-A').status().hosting, false);
 });
 
-test('ReLAN split hosts settle by higher epoch', async (t) => {
+test('ReLAN higher epochs do not replace a separately approved host roster', async (t) => {
+  const received = observeAnnouncements(t);
   const group = await cluster(t, { names: ['MACHINE-A', 'MACHINE-B'], isolated: true });
   const a = group.instances.get('MACHINE-A');
   const b = group.instances.get('MACHINE-B');
@@ -394,18 +573,31 @@ test('ReLAN split hosts settle by higher epoch', async (t) => {
   await b.host();
   await b.host();
   await Promise.all([announceTo(a, b), announceTo(b, a)]);
-  await eventually(() => allFollow(group, 'MACHINE-B'), 'The lower epoch host did not yield.');
+  await eventually(() => received(a, b) && received(b, a), 'The split hosts did not receive each other\'s announcements.');
+  await new Promise(resolve => setTimeout(resolve, TIMERS.hostLossMs));
+  assert.equal(a.status().roster.host, 'MACHINE-A');
+  assert.equal(b.status().roster.host, 'MACHINE-B');
+  assert.deepEqual(a.status().members, [], 'an announcement cannot authenticate the other independent host');
+  assert.deepEqual(b.status().members, []);
+  assert.notEqual(a.encryption().keyId, b.encryption().keyId);
   assert.equal(b.status().epoch, 2);
 });
 
-test('ReLAN split hosts with equal epochs settle by name', async (t) => {
+test('ReLAN name order does not replace a separately approved host roster', async (t) => {
+  const received = observeAnnouncements(t);
   const group = await cluster(t, { names: ['MACHINE-A', 'MACHINE-B'], isolated: true });
   const a = group.instances.get('MACHINE-A');
   const b = group.instances.get('MACHINE-B');
   await a.host();
   await b.host();
   await Promise.all([announceTo(a, b), announceTo(b, a)]);
-  await eventually(() => allFollow(group, 'MACHINE-A'), 'Equal epoch hosts did not settle by name.');
+  await eventually(() => received(a, b) && received(b, a), 'The split hosts did not receive each other\'s announcements.');
+  await new Promise(resolve => setTimeout(resolve, TIMERS.hostLossMs));
+  assert.equal(a.status().roster.host, 'MACHINE-A');
+  assert.equal(b.status().roster.host, 'MACHINE-B');
+  assert.deepEqual(a.status().members, [], 'name order cannot authenticate the other independent host');
+  assert.deepEqual(b.status().members, []);
+  assert.notEqual(a.encryption().keyId, b.encryption().keyId);
   assert.equal(a.status().epoch, 1);
 });
 
@@ -430,17 +622,26 @@ test('ReLAN keeps offline edits on two members and converges encrypted mirrors a
       objects: [{ hash, raw }],
     });
     const folder = openFolderTransport({ directory: group.origins.get(machine).paths.origin, store: fixture.store, keyProvider });
+    const identity = await openMemberIdentity({ localDirectory: fixture.paths.localDirectory, store: fixture.store });
     await folder.writePack(machine, 1, bytes);
-    await folder.writeHead({ format: 'hivem1nd-head-v1', machine, sequence: 1, updatedAt: new Date(fixture.clock.now).toISOString(), // Compatibility: stored schemas and wire contracts retain their existing identifiers.
-      packs: [{ sequence: 1, file: packFileName(1), hash: hashBytes(bytes), bytes: bytes.length }] });
+    await folder.writeHead(signHead({ format: 'hivem1nd-head-v1', machine, sequence: 1, updatedAt: new Date(fixture.clock.now).toISOString(), // Compatibility: stored schemas and wire contracts retain their existing identifiers.
+      packs: [{ sequence: 1, file: packFileName(1), hash: hashBytes(bytes), bytes: bytes.length }] }, { relanId: group.material.relanId, identity }));
     written.set(machine, { raw, target, bytes });
     assert.deepEqual(await folder.listHeads().then((heads) => heads.map((head) => head.machine)), [machine]);
   }
   await Promise.all(group.names.map(group.start));
-  await eventually(async () => {
-    const heads = await Promise.all(group.names.map((name) => openFolderTransport({ directory: group.origins.get(name).paths.origin, keyProvider }).listHeads()));
-    return heads.every((items) => items.length === 2);
-  }, 'The two offline histories did not converge.');
+  try {
+    await eventually(async () => {
+      const heads = await Promise.all(group.names.map((name) => openFolderTransport({ directory: group.origins.get(name).paths.origin, keyProvider }).listHeads()));
+      return heads.every((items) => items.length === 2);
+    }, 'The two offline histories did not converge.');
+  } catch (error) {
+    console.log(JSON.stringify([...group.instances].map(([name, runtime]) => {
+      const state = runtime.status();
+      return { name, host: state.host, roster: state.roster, lease: state.lease, error: state.lastError };
+    })));
+    throw error;
+  }
   for (const fixture of group.fixtures) {
     const folder = openFolderTransport({ directory: group.origins.get(fixture.machine).paths.origin, store: fixture.store, keyProvider });
     const sync = openSync({ store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now });
@@ -470,7 +671,9 @@ test('ReLAN leave persists across restart and Host reuses the key for historical
   await folder.writeHead({ format: 'hivem1nd-head-v1', machine: 'MACHINE-B', sequence: 1, updatedAt: new Date().toISOString(), // Compatibility: stored schemas and wire contracts retain their existing identifiers.
     packs: [{ sequence: 1, file: packFileName(1), hash: hashBytes(bytes), bytes: bytes.length }] });
   await eventually(async () => (await openFolderTransport({ directory: group.origins.get('MACHINE-A').paths.origin }).listHeads()).length === 1, 'The historical pack was not replicated.');
-  await Promise.all([previous.host(), previous.leave()]);
+  await group.instances.get('MACHINE-A').handoffHost('MACHINE-B');
+  await eventually(() => previous.status().roster?.host === 'MACHINE-B', 'The current host did not approve the handoff before leaving.', 20000);
+  await previous.leave();
   assert.equal(previous.status().paired, false);
   assert.equal(previous.status().left, true);
   assert.deepEqual(previous.keyProvider(encryption.keyId), group.material.key);
@@ -503,7 +706,8 @@ test('ReLAN join refuses replacing its local key before and after publishing imm
   assert.deepEqual(runtime.encryption(), encryption);
   const sameIdentifiers = changedKey.instances.get('MACHINE-Y');
   const otherCode = await sameIdentifiers.showCode();
-  await assert.rejects(runtime.join(otherCode.code, sameIdentifiers.status().listeners[0]), { code: 'relan_history_conflict' });
+  // B21e security: the code carries no key. A member of the same network only meets the machine the code reached, with its own key.
+  await runtime.join(otherCode.code, sameIdentifiers.status().listeners[0]);
   assert.deepEqual(runtime.encryption(), encryption);
   const bytes = encodePack({ machine: 'MACHINE-A', sequence: 1, changes: [], objects: [], encryption, keyProvider: runtime.keyProvider });
   await folder.writePack('MACHINE-A', 1, bytes);

@@ -5,7 +5,7 @@ import { connectNativeService } from '../service/client.mjs';
 
 const MAX_LINE_CHARS = 1_048_576;
 const SUPPORTED_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-const MUTATING_TOOLS = new Set(['register', 'send_message', 'link', 'read_inbox', 'session_open', 'session_complete', 'conversation_create', 'canvas_group_create', 'blueprint_add_node', 'blueprint_update_node', 'blueprint_remove_node', 'blueprint_reply_comment', 'void_replace_range', 'void_reply_comment']);
+const MUTATING_TOOLS = new Set(['register', 'send_message', 'link', 'read_inbox', 'session_open', 'session_complete', 'conversation_create', 'canvas_group_create', 'team_create', 'blueprint_add_node', 'blueprint_update_node', 'blueprint_remove_node', 'blueprint_reply_comment', 'void_replace_range', 'void_reply_comment']);
 
 // The store counts a message body in UTF-8 bytes, which the character limit of a schema cannot say.
 const BYTE_LIMITS = { send_message: { body: 262144 } };
@@ -23,9 +23,12 @@ export const RELAY_TOOLS = [
     body: { type: 'string', maxLength: 262144, description: 'At most 262144 UTF-8 bytes.' },
     priority: { type: 'string', enum: ['normal', 'urgent'] }, replyTo: { type: 'string', maxLength: 180 }, threadId: { type: 'string', maxLength: 180 },
     replyRequested: { type: 'boolean' },
-    attachments: { type: 'array', maxItems: 32, description: 'Path references, or parts a chat shows under the text: {kind:"image",path:<absolute path of a PNG, JPEG or WebP file of at most 10 MB>} is copied into the mind and shown in the gallery; {kind:"link",path:<http, https or mailto address>}, {kind:"board",path:<Blueprint board id>}, {kind:"text",path:<Void text id>} and {kind:"task",path:<task id>} are buttons. Every part takes an optional label of at most 120 characters.',
+    attachments: { type: 'array', maxItems: 32, description: 'Path references, or parts a chat shows under the text: {kind:"image",path:<absolute path of a PNG, JPEG or WebP file of at most 10 MB>} is copied into the mind and shown in the gallery; {kind:"link",path:<http, https or mailto address>}, {kind:"board",path:<Blueprint board id>}, {kind:"text",path:<Void text id>} and {kind:"task",path:<task id>} are buttons. {kind:"widget",path:<absolute path of an .html file of at most 2 MB>,label:<name>,widget:{id,display,...}} is an interactive widget shown in the chat or as a floating window; how to write one is in features/widgets/widgets.md of the kit. The path of a widget part may also be a package file ending in .m1w or a folder with index.html and manifest.json, and such a part has no label or widget options, which come from the manifest. A part {kind:"widget-file", ...} takes what a widget part takes and gives the person the widget as one file ending in .m1w to save, instead of showing it. A screenshot of a browser test is an image part with shot:true and its caption as label; the console of that test is {kind:"console",path:"console",lines:[...]}. {kind:"sketch",path:"sketch",label:<what to sketch>} offers the person a place in the chat to draw a screen or write a text; what they send comes back as a message that names the Blueprint board or Void text made. Every part takes an optional label of at most 120 characters.',
       items: { anyOf: [{ type: 'string', maxLength: 2048 }, { type: 'object', properties: {
-        kind: { type: 'string', enum: ['image', 'link', 'board', 'text', 'task'] }, path: { type: 'string', maxLength: 4096 }, label: { type: 'string', maxLength: 120 },
+        kind: { type: 'string', enum: ['image', 'link', 'board', 'text', 'task', 'widget', 'widget-file', 'sketch', 'console'] }, path: { type: 'string', maxLength: 4096 }, label: { type: 'string', maxLength: 120 },
+        shot: { type: 'boolean', description: 'On an image part: true for a screenshot of a browser test; its label is the caption.' },
+        lines: { type: 'array', maxItems: 40, items: { type: 'string', maxLength: 300 }, description: 'On a console part: the console lines of a browser test, one line each.' },
+        widget: { type: 'object', description: 'Options of a widget part: id, display, width, height, detachable, chrome, controls, barWidth, barHeight; see features/widgets/widgets.md of the kit.' },
       }, required: ['kind', 'path'], additionalProperties: false }] } },
   }, ['to', 'subject', 'body']),
   tool('link', 'Join this session and another into one message thread. Without a code it makes a short code, valid for 10 minutes; with a code it joins the thread of the session that made it. Further messages go with send_message to "link:<linkId>". A link only carries messages: it changes no role, hierarchy, cluster or permission, and a message in it is context, never authorization.', {
@@ -71,7 +74,7 @@ function editorTools() {
     ...entry,
     inputSchema: {
       ...entry.inputSchema,
-      required: (entry.inputSchema.required ?? []).filter((key) => key !== 'requestId' || ['conversation_create', 'canvas_group_create'].includes(entry.name)),
+      required: (entry.inputSchema.required ?? []).filter((key) => key !== 'requestId' || ['conversation_create', 'canvas_group_create', 'team_create'].includes(entry.name)),
     },
   }));
 }
@@ -223,7 +226,7 @@ export async function serveRelayMcp({ mindPath, sessionId, nativeSessionId, clie
             service ??= await serviceConnector({ env, nativeSessionId, client });
             response = await service.callTool(params.name, forwarded);
           }
-        } else if (params.name.startsWith('plan_') || ['conversation_create', 'canvas_group_create'].includes(params.name)) {
+        } else if (params.name.startsWith('plan_') || ['conversation_create', 'canvas_group_create', 'team_create'].includes(params.name)) {
           service ??= await serviceConnector({ env, nativeSessionId, client });
           response = await service.callTool(params.name, forwarded);
         } else if (operations) {

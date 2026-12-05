@@ -53,7 +53,8 @@ export function codexNative(pid) {
     let result = {};
     if (message.method === 'initialize') result = { authMethods: [{ id: 'existing-login' }] };
     if (message.method === 'account/read') result = { account: { type: 'chatgpt' }, requiresOpenaiAuth: true };
-    if (message.method === 'thread/start') result = { thread: { id: 'owned' }, model: message.params.model, reasoningEffort: message.params.config.model_reasoning_effort, sandbox: { type: 'readOnly' } };
+    if (message.method === 'config/read') result = { config: { mcp_servers: {} } };
+    if (message.method === 'thread/start') result = { thread: { id: 'owned' }, model: message.params.model, reasoningEffort: message.params.config.model_reasoning_effort, sandbox: { type: message.params.sandbox === 'workspace-write' ? 'workspaceWrite' : 'readOnly' } };
     if (message.method === 'turn/start') { turns += 1; native.turnId = `turn-${turns}`; result = { turn: { id: native.turnId } }; }
     if (message.method === 'turn/interrupt') {
       if (native.ignoreInterrupt === true) return;

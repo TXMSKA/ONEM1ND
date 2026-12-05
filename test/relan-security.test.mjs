@@ -102,7 +102,8 @@ test('ReLAN key rejects malformed saved secrets', async () => {
   } finally { await dispose(fixture); }
 });
 
-test('ReLAN pairing succeeds through CPace and transfers only encrypted key material', async () => {
+// B21e security: the code pairing names the network and releases no key; the key comes only through an approved join ask.
+test('ReLAN pairing succeeds through CPace, names the network and releases no key', async () => {
   const host = await member({ noKey: true });
   try {
     assert.equal(host.material, null);
@@ -110,9 +111,11 @@ test('ReLAN pairing succeeds through CPace and transfers only encrypted key mate
     assert.match(grant.code, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/);
     assert.equal(Date.parse(grant.expiresAt) - host.time, 600000);
     const joined = await pairRelan({ address: '127.0.0.1', port: host.port, code: grant.code, onWire: bytes => wire.push(Buffer.from(bytes)) });
-    assert.deepEqual(joined, host.material);
+    assert.equal(joined.relanId, host.material.relanId);
+    assert.equal(joined.key.equals(host.material.key), false, 'the code releases no network key');
     for (const bytes of wire) {
       assert(!bytes.includes(joined.key)); assert(!bytes.includes(joined.key.toString('base64url'))); assert(!bytes.includes(grant.code));
+      assert(!bytes.includes(host.material.key)); assert(!bytes.includes(host.material.key.toString('base64url')));
     }
     assert.deepEqual(wire.slice(0, 3).map(value => Object.keys(JSON.parse(value)).sort()), [
       ['nonce', 'version'], ['publicKey', 'session', 'version'], ['proof', 'publicKey', 'session'],
@@ -272,7 +275,7 @@ test('ReLAN wrong code is refused and five failures lock pairing for ten minutes
     assert.throws(() => host.pairing.showCode(), { code: 'pairing_locked' });
     host.time += 600001;
     const renewed = host.pairing.showCode();
-    assert.deepEqual(await pairRelan({ address: '127.0.0.1', port: host.port, code: renewed.code }), host.material);
+    assert.equal((await pairRelan({ address: '127.0.0.1', port: host.port, code: renewed.code })).relanId, host.material.relanId);
   } finally { await host.close(); }
 });
 
@@ -390,4 +393,67 @@ test('ReLAN listener rejects wildcard, public and uninjected loopback addresses'
       try { assert.deepEqual(await transport.getState(), {}); } finally { transport.close(); }
     }
   } finally { await listener.close(); }
+});
+
+test('enrollment routes need an enrolling member, stay bounded and never release the key or history unsigned', async () => {
+  const { beginEnrollment, createEnrollmentHost, newDestinationId } = await import('../engine/relan/enrollment.mjs');
+  const plain = await member();
+  const closed = await raw(plain.port, '/enroll/request', { 'content-type': 'application/json' }, 'POST', Buffer.from('{}'));
+  assert.equal(closed.status, 401);
+  assert.deepEqual(JSON.parse(closed.body), { error: 'unauthorized' });
+  await plain.close();
+  const fixture = await makeCoreFixture();
+  const material = await createRelanKey({ localDirectory: fixture.paths.localDirectory, store: fixture.store });
+  const folder = openFolderTransport({ directory: path.join(fixture.root, 'mirror'), store: fixture.store, keyProvider: keyId => keyId === material.keyId ? material.key : null });
+  await folder.writePack('MACHINE-B', 1, packed(material, 'history that must stay closed'));
+  const enrollment = createEnrollmentHost({ getKey: () => material });
+  const listener = await openRelanListener({ transport: folder, keyProvider: keyId => keyId === material.keyId ? material.key : null, getKey: () => material, enrollment,
+    addresses: ['127.0.0.1'], allowLoopback: true, getState: () => ({ machine: 'MACHINE-A', epoch: 1, hosting: true }) });
+  const port = listener.listeners[0].port;
+  const wire = [];
+  try {
+    const begun = await beginEnrollment({ address: '127.0.0.1', port, machine: 'SCOUT', destination: newDestinationId(), network: material.relanId, onWire: bytes => wire.push(Buffer.from(bytes)) });
+    assert.equal(enrollment.list().length, 1);
+    // A pending request opens neither the state, the heads nor the packs to a caller without the network key.
+    for (const route of ['/heads', '/state', '/packs/MACHINE-B/1', '/changes?after=0']) {
+      const result = await raw(port, route);
+      assert.equal(result.status, 401, route);
+      assert.equal(result.body.includes(material.key), false);
+    }
+    assert.equal((await raw(port, '/enroll/request', { 'content-type': 'application/json' }, 'GET')).status, 401);
+    // The body of an enrollment call is small.
+    const big = await raw(port, '/enroll/request', { 'content-type': 'application/json' }, 'POST', Buffer.from(JSON.stringify({ filler: 'x'.repeat(5000) })));
+    assert.equal(big.status, 401);
+    assert.equal(enrollment.list().length, 1);
+    for (const bytes of wire) {
+      assert.equal(bytes.includes(material.key), false);
+      assert.equal(bytes.includes(Buffer.from(material.key.toString('base64url'))), false);
+    }
+    assert.match(begun.verification, /^[0-9]{6}$/);
+  } finally { await listener.close(); enrollment.clear(); await dispose(fixture); }
+});
+
+test('the code pairing keeps its lock and its secret beside enrollment, and neither lock affects the other', async () => {
+  const { beginEnrollment, createEnrollmentHost, newDestinationId } = await import('../engine/relan/enrollment.mjs');
+  const host = await member();
+  const enrollment = createEnrollmentHost({ getKey: () => host.material, now: () => host.time });
+  const listener = await openRelanListener({ transport: host.folder, keyProvider: id => id === host.material.keyId ? host.material.key : null, getKey: () => host.material,
+    pairing: host.pairing, enrollment, addresses: ['127.0.0.1'], allowLoopback: true, now: () => host.time, getState: () => ({ machine: 'MACHINE-A', epoch: 1, hosting: true }) });
+  const port = listener.listeners[0].port;
+  try {
+    const grant = host.pairing.showCode();
+    const wrong = grant.code[0] === '2' ? '3' : '2';
+    for (let count = 0; count < 5; count += 1) {
+      await assert.rejects(pairRelan({ address: '127.0.0.1', port, code: `${wrong}${grant.code.slice(1)}` }), error => ['pairing_refused', 'pairing_locked'].includes(error.code));
+    }
+    await assert.rejects(pairRelan({ address: '127.0.0.1', port, code: grant.code }), { code: 'pairing_locked' });
+    // The permission flow still answers while the code is locked.
+    const begun = await beginEnrollment({ address: '127.0.0.1', port, machine: 'SCOUT', destination: newDestinationId(), network: host.material.relanId });
+    assert.equal(enrollment.list()[0].verification, begun.verification);
+    host.time += 600001;
+    const fresh = host.pairing.showCode();
+    const joined = await pairRelan({ address: '127.0.0.1', port, code: fresh.code });
+    assert.equal(joined.relanId, host.material.relanId);
+    assert.equal(joined.key.equals(host.material.key), false);
+  } finally { await listener.close(); enrollment.clear(); await host.close(); }
 });

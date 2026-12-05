@@ -1,3 +1,5 @@
+import { acceptedPolicy } from '../relay/record-auth.mjs';
+import { listDurableDirectory, durableFileFailure, readDurableFile } from '../relan/durable-files.mjs';
 import { PRODUCT_VERSION } from '../version.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstat, readdir, readFile } from 'node:fs/promises';
@@ -11,6 +13,10 @@ import { MESSAGE_BYTES_MAX, MESSAGE_MAX, MESSAGE_WINDOW_MS, SYNC_BYTES_MAX, SYNC
 import { classifyApprovalAction } from './adapters.mjs';
 import { authoredMessages, unreadByAgent } from './conversation-data.mjs';
 import { adaptCanvasLayout, readCanvas } from './canvas.mjs';
+import { latestLaunches, liveState } from './sessions.mjs';
+import { writerWaits } from './write-queue.mjs';
+import { turnNowOf } from './turn-now.mjs';
+import { assignPart, headerValue, parsePartsHeader, partsOfBytes } from './parts.mjs';
 
 const VIEW_LIMIT = 16000000;
 const OBSERVATION_MS = 15 * 60 * 1000;
@@ -61,7 +67,7 @@ export function paginate(items, { limit = 50, cursor = null, filters = {}, snaps
   const filterHash = hashText(canonicalJson(filters));
   const snapshotHash = typeof snapshot === 'string' ? snapshot : hashText(canonicalJson(snapshot));
   let position = 0;
-  if (cursor) {
+  if (cursor != null) {
     const decoded = decodeCursor(cursor);
     if (decoded.filters !== filterHash) throw new CoreError(400, 'invalid_cursor', 'The page cursor does not match these filters.');
     if (decoded.snapshot !== snapshotHash) throw new CoreError(409, 'cursor_expired', 'The page cursor expired.');
@@ -76,9 +82,11 @@ export function paginate(items, { limit = 50, cursor = null, filters = {}, snaps
 }
 
 export function paginateMessages(messages, { limit = 50, cursor = null, before = null, filters = {}, snapshot = '' } = {}) {
-  if (cursor && before) throw new CoreError(400, 'invalid_cursor', 'A message page cannot use before and a cursor together.');
+  if (cursor != null && before != null) throw new CoreError(400, 'invalid_cursor', 'A message page cannot use before and a cursor together.');
+  if (before === '') throw new CoreError(400, 'invalid_query', 'The before boundary must be a message ID.');
   const ordered = [...messages].sort(messageOrder);
-  const filterHash = hashText(canonicalJson({ ...filters, before: before ?? null }));
+  // The cursor position carries the boundary. Keep the hash used by unbounded pages.
+  const filterHash = hashText(canonicalJson({ ...filters, before: null }));
   const snapshotHash = typeof snapshot === 'string' ? snapshot : hashText(canonicalJson(snapshot));
   let end = ordered.length;
   if (before) {
@@ -86,7 +94,7 @@ export function paginateMessages(messages, { limit = 50, cursor = null, before =
     if (index < 0) throw new CoreError(404, 'message_not_found', 'The message is not in this chat.');
     end = index;
   }
-  if (cursor) {
+  if (cursor != null) {
     const decoded = decodeCursor(cursor);
     if (decoded.filters !== filterHash) throw new CoreError(400, 'invalid_cursor', 'The page cursor does not match these filters.');
     if (decoded.snapshot !== snapshotHash) throw new CoreError(409, 'cursor_expired', 'The page cursor expired.');
@@ -102,7 +110,7 @@ export function paginateMessages(messages, { limit = 50, cursor = null, before =
 }
 
 export async function readProjection(context, query = {}) {
-  const view = await projectRecords(context, query);
+  const view = await projectRecords(context, { ...query, archived: queryFlag(query.archived), listed: queryFlag(query.listed) });
   const envelope = {
     contract: 'hivem1nd-gui-v3', // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     data: view,
@@ -115,9 +123,27 @@ export async function readProjection(context, query = {}) {
 }
 
 export async function readCollection(context, name, query = {}) {
-  const view = await projectRecords(context, query);
-  const items = visibleToPrincipal(collectionItems(view, name, query), name, view, context.principal);
-  const filtered = items.filter((item) => matchesQuery(item, name, query));
+  const search = String(query.q ?? '');
+  if (Array.from(search).length > 200) throw new CoreError(422, 'invalid_query', 'The search is longer than 200 characters.');
+  const status = query.status ? String(query.status).split(',').map((part) => part.trim()).filter(Boolean) : query.status;
+  const allowedStatuses = name === 'tasks' ? TASK_ORDER : STATUS_ORDER;
+  if (status && status.some((part) => !allowedStatuses.includes(part))) {
+    throw new CoreError(422, 'invalid_query', 'The status filter is not valid.');
+  }
+  const chat = name === 'chats';
+  const filters = {
+    ...query,
+    q: query.q ? search.toLowerCase() : '',
+    status,
+    archived: queryFlag(query.archived, !chat && name !== 'units' && name !== 'mailboxes'),
+    listed: queryFlag(query.listed, !chat),
+    pinned: queryFlag(query.pinned, !chat),
+  };
+  // A chat's messages are those of one of its parts: the one asked for, else the one the chat is in (R3).
+  if (name === 'messages' && query.chatId) filters.partFilter = await partFilterOf(context, query.chatId, query.part);
+  const view = await projectRecords(context, filters);
+  const items = visibleToPrincipal(collectionItems(view, name, filters), name, view, context.principal);
+  const filtered = items.filter((item) => matchesQuery(item, name, filters));
   const snapshot = hashText(canonicalJson(filtered));
   if (name === 'messages') {
     return {
@@ -131,6 +157,19 @@ export async function readCollection(context, name, query = {}) {
 async function projectRecords(context, query) {
   const { loaded, aliases, editors } = await builtProjection(context);
   return assemble(loaded, query, aliases, context.paths?.machine ?? null, editors);
+}
+
+// The parts of a chat and the one a messages query reads. `part` is a part id; a part the chat does not have is not found.
+async function partFilterOf(context, chatId, part) {
+  const bytes = isUuid(chatId) ? await readSafe(context.paths.mind, `user/relay/chats/${chatId}/chat.md`) : null;
+  if (!bytes) {
+    if (part !== undefined) throw new CoreError(404, 'chat_not_found', 'The chat does not exist.');
+    return null;
+  }
+  const parts = partsOfBytes(bytes, chatId);
+  const wanted = part === undefined ? parts.current : part;
+  if (!parts.list.some((item) => item.id === wanted)) throw new CoreError(404, 'part_not_found', 'The part does not exist.');
+  return { parts, wanted };
 }
 
 export async function projectChat(context, id) {
@@ -155,8 +194,9 @@ async function builtProjection(context) {
   const slot = cache.entries.get(key) ?? { ready: null, pending: null };
   const near = (at) => Math.abs(now - at) <= PROJECTION_CLOCK_SKEW_MS;
   const ready = slot.ready;
-  if (ready && ready.generation === cache.generation && near(ready.now) && Date.now() - ready.builtAt <= cache.maxAgeMs) {
-    if (Date.now() - ready.builtAt > cache.refreshAfterMs && !slot.pending) startProjectionBuild(cache, key, context, now).promise.catch(() => {});
+  const age = ready && Date.now() - ready.builtAt;
+  if (ready && ready.generation === cache.generation && near(ready.now) && age <= cache.maxAgeMs) {
+    if (age >= cache.refreshAfterMs && !slot.pending) startProjectionBuild(cache, key, context, now).promise.catch(() => {});
     return structuredClone(ready.value);
   }
   // Work that holds the local changes lock builds its own view: a shared build started by another reader waits for that
@@ -224,23 +264,13 @@ async function projectionRead(context, operation) {
 export async function loadPersonAliases(mind) {
   if (!mind) return [];
   const directory = path.join(mind, 'user', 'machines');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   const aliases = [];
   for (const name of names) {
     if (!name.endsWith('.md') || name.endsWith('.report.md') || name.startsWith('.')) continue;
-    let text = null;
-    try {
-      text = await readFile(path.join(directory, name), 'utf8');
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      throw error;
-    }
+    const bytes = await readDurableFile(path.join(directory, name));
+    if (bytes === null) continue;
+    const text = bytes.toString('utf8');
     const header = text.split(/\r?\n\r?\n/, 1)[0];
     for (const line of header.split(/\r?\n/)) {
       const match = /^person:\s*(.*)$/.exec(line);
@@ -369,13 +399,17 @@ const build = new AsyncLocalStorage();
 // Only the sessions, derived as the full view derives them, for a write that needs to know whether one still runs. It
 // reads the session records alone instead of the whole M1ND, which took seconds on a large M1ND while every other change
 // waited for the lock.
-export async function readSessions(context) {
+export async function readSessions(context, { requireComplete = false } = {}) {
   const mind = context.paths?.mind;
   if (!mind) throw new CoreError(503, 'mind_unavailable', 'The M1ND is not available.');
   const now = context.now(), issues = [], observed = [];
   const sessionFiles = (await filesUnder(mind, 'user/relay/sessions')).filter((relative) => relative.endsWith('.json') && !relative.includes('.conflict-'));
   await eachFile(mind, sessionFiles, (bytes, relative) => observed.push(...readSession(bytes, relative, now, issues)));
-  return mergeSessions(observed, await readStatuses(mind, issues), await readWake(mind, issues));
+  const statuses = await readStatuses(mind, issues);
+  if (requireComplete && (issues.length || observed.some(session => !session.unitId || !session.machine))) {
+    throw new CoreError(409, 'stop_unavailable', 'The session registrations and statuses could not be verified.');
+  }
+  return mergeSessions(observed, statuses, await readWake(context.paths, issues));
 }
 
 function loadMind(context) {
@@ -416,7 +450,7 @@ async function loadMindFiles(context) {
   const observed = [];
   const sessionFiles = (await filesUnder(mind, 'user/relay/sessions')).filter((relative) => relative.endsWith('.json') && !relative.includes('.conflict-'));
   await eachFile(mind, sessionFiles, (bytes, relative) => observed.push(...readSession(bytes, relative, now, issues)));
-  const sessions = mergeSessions(observed, await readStatuses(mind, issues), await readWake(mind, issues));
+  const sessions = mergeSessions(observed, await readStatuses(mind, issues), await readWake(context.paths, issues));
   for (const unit of units) {
     unit.sessionIds = sessions.filter((session) => session.unitId === unit.id && session.state !== 'stopped').map((session) => session.id);
   }
@@ -461,7 +495,7 @@ async function loadMindFiles(context) {
   await readApprovals(mind, issues);
   const approvals = await readPendingApprovals(mind, issues, now);
   const catalog = await readJsonRecord(mind, 'user/gui/resources.json', 'hivem1nd-resources-v1', issues); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
-  const chats = await readChats(mind, messages, issues, context.principal?.unitId || 'root:master');
+  const chats = await readChats(mind, messages, issues, context.principal?.unitId || 'root:master', sessions);
   let requestListing = null;
   const collect = (map, key, item) => map.has(key) ? map.get(key).push(item) : map.set(key, [item]);
   const messagesById = new Map();
@@ -500,8 +534,7 @@ async function loadMindFiles(context) {
   // Most messages have no delivery receipt, so the folder is listed once and only the receipts that exist are read.
   let fanoutNames = null;
   if (messages.length > 0) {
-    try { fanoutNames = new Set((await readdir(path.join(mind, 'user', 'relay', 'fanout'))).map((name) => name.toLowerCase())); }
-    catch (error) { if (error?.code === 'ENOENT') fanoutNames = new Set(); }
+    fanoutNames = new Set((await listDurableDirectory(path.join(mind, 'user', 'relay', 'fanout'))).map((name) => name.toLowerCase()));
   }
   const readFanout = async (message) => {
     const relative = `user/relay/fanout/${message.id}.json`;
@@ -509,7 +542,8 @@ async function loadMindFiles(context) {
     try {
       const bytes = await readSafe(mind, relative);
       return { notices: bytes ? JSON.parse(bytes.toString('utf8')).notices ?? [] : [] };
-    } catch {
+    } catch (error) {
+      if (durableFileFailure(error)) throw error;
       return { notices: [], issue: { path: relative, code: 'corrupt_resource', message: 'The delivery receipt could not be projected.' } };
     }
   };
@@ -600,7 +634,30 @@ async function loadMindFiles(context) {
     }
   }
   const canvas = await readCanvas(context, { units, projects, clusters: groups, catalog: catalog?.value?.resources ?? [], layout: layout?.value ?? null }, issues);
-  return { units, sessions, messages, tasks, chats, groups, canvas, machines, layout, settings, projects, catalog, approvals, plans, runs, extensions, audience: context.principal?.audience, issues: collectIssues(issues) };
+  // The asks the service keeps itself (choose, type, read) wait on the person like every other ask (task 070, B21a).
+  const asks = context.paths?.localDirectory && context.store ? await (await import('./asks.mjs')).loadAskItems(context).catch(error => { if (durableFileFailure(error)) throw error; return []; }) : [];
+  // The waits for a usage limit to reset that the service keeps (B21c): the state line says the session waits until then.
+  const limitWaits = new Map(context.paths?.localDirectory && context.store ? (await (await import('./limit-waits.mjs')).listLimitWaits(context).catch(error => { if (durableFileFailure(error)) throw error; return []; })).map(item => [item.unitId, item]) : []);
+  // The latest start request of each unit and its outcome, for the state a conversation shows (B21b): failed, signed out.
+  const launchRequests = [], launchResults = [];
+  await eachFile(mind, (requestListing ?? await filesUnder(mind, 'user/relay/requests')).filter(file => file.endsWith('.json')), bytes => {
+    try { const value = JSON.parse(bytes); if (value?.format === 'hivem1nd-session-request-v1') launchRequests.push(value); } catch { /* An unreadable request has no state to show. */ } // Compatibility: persisted format identifier.
+  });
+  await eachFile(mind, (await filesUnder(mind, 'user/relay/request-results')).filter(file => file.endsWith('.json')), bytes => {
+    try { const value = JSON.parse(bytes); if (value?.requestId) launchResults.push(value); } catch { /* An unreadable result has no state to show. */ }
+  });
+  const launches = latestLaunches(launchRequests, launchResults);
+  // What a restart cut, for the line of each conversation it stopped (board 11-4): the record the recovery pass wrote, until it is resumed.
+  const cuts = new Map();
+  if (context.paths?.localDirectory && context.store) {
+    const record = await (await import('./stop-all.mjs')).readStopAll(context).catch(() => null);
+    if (record?.stoppedAt && !record.resumedAt) for (const item of record.sessions ?? []) if (item.by === 'restart' && item.state === 'stopped' && item.cut && item.cut.kind !== 'safe') cuts.set(item.unitId, { ...item.cut, sessionId: item.sessionId });
+  }
+  // Where each open turn stands (plain data: the loaded records are cloned into the projection cache, which a function would break).
+  const turns = Object.fromEntries(sessions.filter(session => session.state !== 'stopped').map(session => [session.id, turnNowOf(context, session.id)]).filter(([, now]) => now));
+  // The newest check of each conversation: the row and the card say "Analysing" while it runs and how many findings it kept (boards 9-1b, 9-2b).
+  const checks = context.paths?.localDirectory && context.store ? await (await import('./checks.mjs')).checksForView(context).catch(error => { if (durableFileFailure(error)) throw error; return []; }) : [];
+  return { units, cuts, checks, turns, at: context.now?.() ?? Date.now(), sessions, messages, tasks, chats, groups, canvas, machines, layout, settings, projects, catalog, approvals, plans, runs, extensions, asks, launches, limitWaits, writerWaits: writerWaits(context), audience: context.principal?.audience, issues: collectIssues(issues) };
 }
 
 function assemble(loaded, query, aliases = [], machine = null, editors = []) {
@@ -613,6 +670,14 @@ function assemble(loaded, query, aliases = [], machine = null, editors = []) {
       id: `message:${message.id}`, kind: 'message', state: 'pending', unitId: message.toId, title: message.subject || message.body, since: message.timestamp ?? message.date ?? '', chatId: null, approvalId: null, taskId: null, messageId: message.id, blocking: false,
     })),
     ...personQuestions(loaded.units.filter((unit) => !unit.removed), aliases),
+    ...(loaded.asks ?? []).filter((ask) => ask.state === 'pending' && !removed.has(ask.unitId)),
+    // Findings a protocol check kept wait on the person until they open them (board 9-2b: the row and the card say how many, with the badge).
+    ...(loaded.checks ?? []).filter(check => check.findings > 0 && !check.seen && ['done', 'stopped'].includes(check.state) && !removed.has(check.unitId)).map(check => ({
+      id: `findings:${check.id}`, kind: 'findings', state: 'pending', unitId: check.unitId, count: check.findings, title: String(check.findings), since: check.updatedAt ?? '', chatId: null, approvalId: null, taskId: check.taskId ?? null, messageId: null, blocking: false })),
+    // A plan draft waits on the person until it runs (B21b, left from B21a): it counts in the bar like every other ask.
+    ...(loaded.plans ?? []).filter(plan => plan.approved === false && plan.deleted !== true && !loaded.runs.some(run => run.planId === plan.id)).map(plan => ({
+      id: `plan-draft:${plan.id}`, kind: 'plan-draft', state: 'pending', planId: plan.id, unitId: plan.roles?.coordinator?.unitId ?? null, title: plan.title ?? '',
+      since: plan.updatedAt ?? plan.createdAt ?? '', chatId: plan.chatId ?? null, approvalId: null, taskId: null, messageId: null, blocking: false })),
     ...(loaded.approvals ?? []).filter((approval) => !removed.has(approval.unitId) && !loaded.runs.some(run => ['open', 'stopping'].includes(run.state) && run.alerts.some(a => !a.resolved && a.approvalId === approval.approvalId))),
     ...loaded.runs.filter(run => ['open', 'stopping'].includes(run.state) && run.alerts.some(a => !a.resolved)).map(run => {
       const plan = loaded.plans.find(p => p.id === run.planId), alert = run.alerts.find(a => !a.resolved && a.kind === 'extension') ?? run.alerts.find(a => !a.resolved);
@@ -634,6 +699,10 @@ function assemble(loaded, query, aliases = [], machine = null, editors = []) {
         waiting: waitingUnits.has(unit.id),
         activity: activityFor(loaded.sessions, unit.id),
       }),
+      // The one state its conversation shows, with its action and the mark on its row and card (B21b).
+      live: liveState({ unit, sessions: loaded.sessions, waiting, launch: loaded.launches?.get(unit.id) ?? null, limitWait: loaded.limitWaits?.get(unit.id) ?? null, writerWait: loaded.writerWaits?.get(unit.id) ?? null,
+        cut: loaded.cuts?.get(unit.id) ?? null, check: (loaded.checks ?? []).find(item => item.unitId === unit.id) ?? null, now: loaded.at ?? null, turnOf: id => loaded.turns?.[id] ?? null }),
+      sessionCount: loaded.sessions.filter(session => session.unitId === unit.id).length,
     };
     delete published.path;
     return published;
@@ -798,20 +867,9 @@ async function incomingStatus(context, sync) {
   }
   if (sync?.paths?.localDirectory) {
     const root = path.join(sync.paths.localDirectory, 'received', 'pending');
-    let machines = [];
-    try {
-      machines = await readdir(root);
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-    }
+    const machines = await listDurableDirectory(root);
     for (const machine of machines) {
-      let files = [];
-      try {
-        files = await readdir(path.join(root, machine));
-      } catch (error) {
-        if (error?.code !== 'ENOENT') throw error;
-        continue;
-      }
+      const files = await listDurableDirectory(path.join(root, machine));
       if (files.some((name) => name.endsWith('.json'))) names.add(machine);
     }
   }
@@ -825,22 +883,10 @@ async function incomingStatus(context, sync) {
 
 async function pendingPacks(sync) {
   const root = path.join(sync.paths.localDirectory, 'received', 'pending');
-  let machines = [];
-  try {
-    machines = await readdir(root);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return 0;
-    throw error;
-  }
+  const machines = await listDurableDirectory(root);
   let count = 0;
   for (const machine of machines) {
-    let files = [];
-    try {
-      files = await readdir(path.join(root, machine));
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      throw error;
-    }
+    const files = await listDurableDirectory(path.join(root, machine));
     count += files.filter((name) => name.endsWith('.json')).length;
   }
   return count;
@@ -848,13 +894,7 @@ async function pendingPacks(sync) {
 
 async function publicationPrepared(sync) {
   const file = path.join(sync.paths.localDirectory, 'outgoing', 'publication.json');
-  let text = null;
-  try {
-    text = await readFile(file, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false;
-    throw error;
-  }
+  const text = await readDurableFile(file);
   try {
     return JSON.parse(text)?.phase === 'prepared';
   } catch {
@@ -882,7 +922,7 @@ function readUnit(bytes, relative, issues) {
   const blank = {
     id: null, unit: path.basename(relative, '.md'), alias: null, removed: false, role: null, roleName: null, roleDescription: null, scope: null, leadId: null, job: null, model: null, clusterId: null,
     machine: null, runsIn: null, fresh: null, state: 'in', status: 'unknown', context: '', date: null, branch: null, revision: null,
-    sessionIds: [], approvalGrants: [], position: null, malformed: true, path: relative,
+    sessionIds: [], approvalGrants: [], position: null, malformed: true, path: relative, folders: [],
   };
   if (!bytes) {
     issues.push({ path: relative, code: 'corrupt_resource', message: 'The state could not be read.' });
@@ -921,12 +961,24 @@ function readUnit(bytes, relative, issues) {
       branch: headers.get('branch') || null,
       revision: hashBytes(bytes),
       approvalGrants: parseGrants(headers.get('approvals')),
+      // The folders the session works in (4-02): the first is the working folder, the others it may read and write.
+      folders: parseFolders(headers.get('folders')),
       malformed: false,
+      // The instructions the person wrote in the session setup (B21b); absent when the preset's own text applies.
+      ...(() => { try { const value = JSON.parse(headers.get('instructions') ?? 'null'); return typeof value === 'string' && value ? { instructions: value } : {}; } catch { return {}; } })(),
     };
   } catch {
     issues.push({ path: relative, code: 'corrupt_resource', message: 'The state could not be projected.' });
     return blank;
   }
+}
+
+// A folder list is a JSON array of absolute paths; anything else reads as none.
+function parseFolders(raw) {
+  try {
+    const value = JSON.parse(raw ?? '[]');
+    return Array.isArray(value) && value.every((folder) => typeof folder === 'string' && folder) ? value : [];
+  } catch { return []; }
 }
 
 function readSession(bytes, relative, now, issues) {
@@ -951,8 +1003,20 @@ function readSession(bytes, relative, now, issues) {
       launchKind: record.launchKind ?? 'manual-app',
       account: typeof record.account === 'string' ? record.account : null,
       registeredAt: record.registeredAt ?? null,
+      // The setup the session started with (B21b); older records have none and show what the unit names.
+      setup: record.setup && typeof record.setup === 'object' && !Array.isArray(record.setup) ? record.setup : null,
+      // A session opened by a message after the person changed provider, model or effort says what it replaced and which message opened it.
+      ...(record.changedFrom && typeof record.changedFrom === 'object' && !Array.isArray(record.changedFrom)
+        ? { changedFrom: { client: record.changedFrom.client ?? null, model: record.changedFrom.model ?? null, effort: record.changedFrom.effort ?? null } } : {}),
+      ...(typeof record.openedBy === 'string' && record.openedBy ? { openedBy: record.openedBy } : {}),
       activity,
+      activityAt: activity ? record.activityObservedAt ?? null : null,
+      // Since when the open turn has said nothing (N8).
+      quietSince: typeof record.quietSince === 'string' ? record.quietSince : null,
       quota,
+      // Why the last turn failed, until the next one starts (D22).
+      failure: record.failure && typeof record.failure === 'object' && typeof record.failure.code === 'string'
+        ? { code: record.failure.code, at: record.failure.at ?? null, text: record.failure.text ?? null, version: record.failure.version ?? null } : null,
       wake: { enabled: false, deadlineAt: null, pausedReason: null },
       state: 'registered',
     }];
@@ -984,6 +1048,7 @@ function readMessageFile(bytes, relative, issues, receipts = new Set(), units = 
       ...(headers.has('recipient-ids') ? { recipientIds: JSON.parse(headers.get('recipient-ids')) } : {}),
       requestId: headers.get('request-id') || null,
       ...(planMessage ? { planId: headers.get('plan-id') } : {}),
+      ...(headers.get('part-id') ? { partId: headers.get('part-id') } : {}),
       toId: messageToId(headers, relative, units, aliases),
       machine: headers.get('machine') || null,
       timestamp: headers.get('timestamp') || null,
@@ -1058,45 +1123,78 @@ function readTask(bytes, relative, units, issues, aliases = []) {
   }
 }
 
-async function readChats(mind, messages, issues, reader) {
+async function readChats(mind, messages, issues, reader, sessions = []) {
   const chats = [];
-  let entries = [];
-  try {
-    entries = await readdir(path.join(mind, 'user', 'relay', 'chats'), { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return chats;
-    throw error;
-  }
+  const entries = await listDurableDirectory(path.join(mind, 'user', 'relay', 'chats'), { withFileTypes: true });
   const byDirectory = messagesByChatDirectory(messages);
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const relative = `user/relay/chats/${entry.name}/chat.md`;
     const bytes = await readSafe(mind, relative);
     if (!bytes) continue;
-    try {
-      const headers = headerMap(bytes);
-      const id = headers.get('id') || entry.name;
-      const members = parseList(headers.get('members'), relative, issues);
-      const own = (byDirectory.get(entry.name) ?? []).sort(messageOrder);
-      chats.push({
-        id,
-        title: headers.get('title') || '',
-        kind: headers.get('kind') === 'group' ? 'group' : 'direct',
-        members,
-        pinned: headers.get('pinned') === 'true',
-        listed: headers.get('listed') !== 'false',
-        archived: headers.get('archived') === 'true',
-        createdAt: headers.get('created') || headers.get('created-at') || null,
-        revision: hashBytes(bytes),
-        lastMessage: own[own.length - 1] ?? null,
-        // The reader's own posts are never unread for the reader.
-        unread: own.filter((message) => !message.read && message.fromId !== reader).length,
-      });
-    } catch {
+    try { chats.push(chatRecord(entry.name, bytes, byDirectory.get(entry.name) ?? [], sessions, reader, issues, relative)); }
+    catch {
       issues.push({ path: relative, code: 'corrupt_resource', message: 'The chat could not be projected.' });
     }
   }
   return chats;
+}
+
+// One chat as the projection shows it. A chat with parts (Start over) shows the last message and the unread count of the part it
+// is in; each of its own messages is given the part it belongs to. A chat without parts reads exactly as before.
+function chatRecord(name, bytes, own, sessions, reader, issues, relative) {
+  const headers = headerMap(bytes);
+  const id = headers.get('id') || name;
+  const members = parseList(headers.get('members'), relative, issues);
+  const createdAt = headers.get('created') || headers.get('created-at') || null;
+  const parts = parsePartsHeader(headers.get('parts'), id, createdAt);
+  own.sort(messageOrder);
+  for (const message of own) {
+    if (parts.stored) message.partId = assignPart(parts, message);
+    else delete message.partId;
+  }
+  const inPart = parts.stored ? own.filter((message) => message.partId === parts.current) : own;
+  return {
+    id,
+    title: headers.get('title') || '',
+    kind: headers.get('kind') === 'group' ? 'group' : 'direct',
+    members,
+    pinned: headers.get('pinned') === 'true',
+    listed: headers.get('listed') !== 'false',
+    archived: headers.get('archived') === 'true',
+    ...(headers.get('refusal') ? { refusal: headers.get('refusal') } : {}), // the client the Overseer could not use, until the person writes again (6-09b)
+    createdAt,
+    revision: hashBytes(bytes),
+    lastMessage: inPart[inPart.length - 1] ?? null,
+    // The reader's own posts are never unread for the reader.
+    unread: inPart.filter((message) => !message.read && message.fromId !== reader).length,
+    partId: parts.current,
+    partCount: parts.list.length,
+    // A conversation is started once any of its parts has a message or a session.
+    started: own.length > 0 || sessions.some((session) => members.includes(session.unitId)),
+  };
+}
+
+// Every message of one chat with the part it belongs to, and the parts the chat has (R2, and what a start reads).
+export async function readChatMessages(context, chatId) {
+  const { loaded } = await builtProjection(context);
+  const chat = loaded.chats.find((item) => item.id === chatId);
+  if (!chat) throw new CoreError(404, 'chat_not_found', 'The chat does not exist.');
+  const bytes = await readSafe(context.paths.mind, `user/relay/chats/${chatId}/chat.md`);
+  const parts = partsOfBytes(bytes, chatId);
+  const own = authoredMessages(loaded.messages.filter((message) => (message.chatIds?.includes(chatId) || message.path?.includes(`/chats/${chatId}/`)) && !message.path?.endsWith('/chat.md')))
+    .sort(messageOrder).map((message) => ({ ...message, partId: assignPart(parts, message) }));
+  return { chat, parts, messages: own };
+}
+
+// The chat as it will read once its file holds `bytes`: for the answer and the event of a change made before it is committed.
+export async function projectChatWith(context, chatId, bytes) {
+  const { loaded } = await builtProjection(context);
+  const chat = loaded.chats.find((item) => item.id === chatId);
+  if (!chat) throw new CoreError(404, 'chat_not_found', 'The chat does not exist.');
+  const own = loaded.messages.filter((message) => message.path?.includes(`/chats/${chatId}/`) && !message.path.endsWith('/chat.md')).map((message) => ({ ...message }));
+  // What the later stages of the projection add (its plans and runs) stays as the chat has it now.
+  return { ...chat, ...chatRecord(chatId, bytes, own, loaded.sessions ?? [], context.principal?.unitId || 'root:master', [], `user/relay/chats/${chatId}/chat.md`) };
 }
 
 // The messages whose path holds `/chats/<name>/`, by name and in message order, without a scan of all of them for each chat.
@@ -1202,7 +1300,7 @@ function buildSquads(units) {
 function collectionItems(view, name, query = {}) {
   if (name === 'plans') return view.plans;
   if (name === 'runs') return view.runs;
-  if (name === 'units') return query.archived != null ? view.allUnits.filter((unit) => unit.removed === queryFlag(query.archived)) : view.units;
+  if (name === 'units') return query.archived != null ? view.allUnits.filter((unit) => unit.removed === query.archived) : view.units;
   if (name === 'leads') return view.units.filter((unit) => view.leads.includes(unit.id));
   if (name === 'squads') return view.squads;
   if (name === 'machines') return view.machines;
@@ -1213,46 +1311,39 @@ function collectionItems(view, name, query = {}) {
   if (name === 'tasks') return view.tasks;
   if (name === 'waiting') return view.waiting;
   if (name === 'mailboxes') return mailboxSummaries(view.messages).map((box) => ({ ...box, archived: view.allUnits.some((unit) => unit.id === box.unitId && unit.removed) }))
-    .filter((box) => box.archived === (query.archived != null ? queryFlag(query.archived) : false));
+    .filter((box) => box.archived === (query.archived ?? false));
   if (name === 'messages') return selectMessages(view.messages, query);
   return [];
 }
 
 function matchesQuery(item, name, query) {
-  if (query.q != null && String(query.q).length > 200) throw new CoreError(422, 'invalid_query', 'The search is longer than 200 characters.');
-  if (query.q && !searchText(item, name).toLowerCase().includes(String(query.q).toLowerCase())) return false;
+  if (query.q && !searchText(item, name).toLowerCase().includes(query.q)) return false;
   if (name === 'tasks' && (query.status == null || query.status === '')) {
     if (item.status === 'closed') return false;
-  } else if (query.status) {
-    const allowed = String(query.status).split(',').map((part) => part.trim()).filter(Boolean);
-    if (allowed.some((part) => !['open', 'review', 'done', 'closed', 'unknown', 'out', 'quota', 'waiting', 'working', 'idle'].includes(part))) {
-      throw new CoreError(422, 'invalid_query', 'The status filter is not valid.');
-    }
-    if (!allowed.includes(item.status)) return false;
-  }
+  } else if (query.status && !query.status.includes(item.status)) return false;
   if (query.unitId && item.unitId !== query.unitId && item.id !== query.unitId && item.toId !== query.unitId && !(Array.isArray(item.members) && item.members.includes(query.unitId))) return false;
   if (query.machine && item.machine !== query.machine) return false;
   if (query.leadId && item.leadId !== query.leadId) return false;
   if (query.state && name !== 'messages' && item.state !== query.state) return false;
   if (query.kind && item.kind !== query.kind) return false;
-  if (query.pinned != null && query.pinned !== '' && item.pinned !== queryFlag(query.pinned)) return false;
-  if (name === 'chats' && query.listed != null && query.listed !== '' && item.listed !== queryFlag(query.listed)) return false;
+  if (query.pinned != null && item.pinned !== query.pinned) return false;
   return true;
 }
 
-function queryFlag(value) {
+function queryFlag(value, allowEmpty = true) {
+  if (value == null || (allowEmpty && value === '')) return null;
   if (value === true || value === 'true') return true;
   if (value === false || value === 'false') return false;
   throw new CoreError(422, 'invalid_query', 'The boolean filter is not valid.');
 }
 
 function chatListed(chat, query) {
-  if (query.archived != null && query.archived !== '') {
-    if (chat.archived !== queryFlag(query.archived)) return false;
-    if (queryFlag(query.archived)) return query.listed == null || query.listed === '' || chat.listed === queryFlag(query.listed);
+  if (query.archived != null) {
+    if (chat.archived !== query.archived) return false;
+    if (query.archived) return query.listed == null || chat.listed === query.listed;
   } else if (chat.archived) return false;
-  if (query.listed == null || query.listed === '') return chat.listed !== false;
-  return chat.listed === queryFlag(query.listed);
+  if (query.listed == null) return chat.listed !== false;
+  return chat.listed === query.listed;
 }
 
 function searchText(item, name) {
@@ -1266,7 +1357,7 @@ function searchText(item, name) {
 
 function normalizeFilters(query) {
   const filters = {};
-  for (const key of ['q', 'project', 'machine', 'leadId', 'status', 'unitId', 'listed', 'pinned', 'archived', 'state', 'kind', 'chatId', 'mailboxId', 'before']) {
+  for (const key of ['q', 'project', 'machine', 'leadId', 'status', 'unitId', 'listed', 'pinned', 'archived', 'state', 'kind', 'chatId', 'mailboxId', 'before', 'part']) {
     if (query[key] !== undefined) filters[key] = query[key];
   }
   return filters;
@@ -1372,6 +1463,11 @@ function messageInScope(message, scope) {
 function selectMessages(messages, query) {
   let items = messages.filter((message) => !message.path?.endsWith('/chat.md'));
   if (query.chatId) items = items.filter((message) => message.chatIds?.includes(query.chatId) || message.path?.includes(`/chats/${query.chatId}/`));
+  // Only a chat with parts has more than one; the messages of the others are all of its one part.
+  if (query.chatId && query.partFilter?.parts.stored) {
+    const { parts, wanted } = query.partFilter;
+    items = items.map((message) => ({ ...message, partId: assignPart(parts, message) })).filter((message) => message.partId === wanted);
+  }
   if (query.mailboxId) {
     const encoded = Buffer.from(String(query.mailboxId)).toString('base64url');
     items = items.filter((message) => message.toId === query.mailboxId || message.path?.includes(`/archive/by-unit/${encoded}/`));
@@ -1482,13 +1578,7 @@ async function scopeRoots(mind) {
 
 async function childNames(root, relative) {
   const directory = path.join(root, ...relative.split('/'));
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   return entries.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink()).map((entry) => entry.name).sort();
 }
 
@@ -1508,8 +1598,13 @@ function mergeSessions(observed, statuses, wakes) {
     const session = byId.get(status.sessionId);
     if (!session) continue;
     if (!session.statusAt || String(status.at ?? '') >= String(session.statusAt)) {
+      const same = session.statusAt === status.at && session.state === status.state;
       session.state = status.state;
       session.statusAt = status.at;
+      // When and why a session ended, for the line that closes it in its conversation. Two records of the same moment keep the reason one gives.
+      session.endedAt = ['stopped', 'failed'].includes(status.state) ? status.at ?? null : null;
+      session.endReason = ['stopped', 'failed'].includes(status.state) ? status.reason ?? (same ? session.endReason ?? null : null) : null;
+      if (status.servedPorts) session.servedPorts = status.servedPorts;
     }
   }
   for (const session of observed.filter((session) => session.launchKind === 'cli')) {
@@ -1543,7 +1638,9 @@ async function readStatuses(mind, issues) {
     try {
       const record = JSON.parse(bytes.toString('utf8'));
       if (!record.sessionId || !record.state) throw new Error('status');
-      statuses.push({ sessionId: record.sessionId, state: record.state, at: record.at ?? '' });
+      // The ports a stopped session's own processes were serving (board 10-2, E:12.1), as the stop found them.
+      const served = Array.isArray(record.servedPorts) ? record.servedPorts.filter((port) => Number.isInteger(port) && port > 0 && port < 65536).slice(0, 16) : [];
+      statuses.push({ sessionId: record.sessionId, state: record.state, at: record.at ?? '', ...(typeof record.reason === 'string' ? { reason: record.reason } : {}), ...(served.length ? { servedPorts: served } : {}) });
     } catch {
       issues.push({ path: relative, code: 'corrupt_resource', message: 'The session status could not be projected.' });
     }
@@ -1551,13 +1648,15 @@ async function readStatuses(mind, issues) {
   return statuses;
 }
 
-async function readWake(mind, issues) {
+async function readWake(paths, issues) {
+  const mind = paths.mind;
   const policies = [];
   const files = (await filesUnder(mind, 'user/relay/wake/policies')).filter((relative) => relative.endsWith('.json'));
   await eachFile(mind, files, (bytes, relative) => {
     if (!bytes) return;
     try {
-      const record = JSON.parse(bytes.toString('utf8'));
+      const record = acceptedPolicy(paths, path.basename(relative, '.json'), JSON.parse(bytes.toString('utf8')));
+      if (!record) return;
       const binding = record.binding ?? {};
       policies.push({
         unitId: binding.unitId ?? null,
@@ -1621,7 +1720,7 @@ async function readPendingApprovals(mind, issues, now) {
       const request = JSON.parse(bytes.toString('utf8'));
       const resultBytes = await readSafe(mind, relative.replace(/request\.json$/, 'result.json'));
       const result = resultBytes ? JSON.parse(resultBytes.toString('utf8')) : null;
-      if (result?.state === 'approved' || result?.state === 'denied') continue;
+      if (['approved', 'denied', 'cancelled'].includes(result?.state)) continue;
       const expired = result?.state === 'expired' || Date.parse(request.expiresAt) <= now;
       const answers = await filesUnder(mind, relative.replace(/request\.json$/, 'answers'));
       const state = expired ? 'expired' : answers.some((file) => file.endsWith('.json')) ? 'answering' : 'pending';
@@ -1735,13 +1834,7 @@ async function filesUnder(root, relative) {
 }
 
 async function walk(directory, relative, found) {
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const next = `${relative}/${entry.name}`;
@@ -1751,12 +1844,7 @@ async function walk(directory, relative, found) {
 }
 
 async function readSafe(root, relative) {
-  try {
-    return await readFile(path.join(root, ...relative.split('/')));
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
+  return readDurableFile(path.join(root, ...relative.split('/')));
 }
 
 // Starts up to READ_AHEAD reads at once and hands the results to `visit` in the order of `items`, so what is built from them does

@@ -1,3 +1,4 @@
+import { durableFileFailure, readDurableFile } from '../relan/durable-files.mjs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { appAgentsChanged, callAppBridge, stopAppObservation, updateAppActivity } from './app-bridge.mjs';
 import { createServer } from 'node:http';
@@ -9,32 +10,46 @@ import { assertNoLinks } from './paths.mjs';
 import { closeReceiptCleanup, pruneReceipts, undoChange, withReceipt, writeReceipt } from './store.mjs';
 import { authorize, checkHost, checkLimits, checkOrigin, checkPeer, createSecuritySink, safeError } from './security.mjs';
 import { paginate, readCollection, readDetail, readProjection, readSync, viewBatch } from './projection.mjs';
-import { connectLead, createUnit, patchLayout, patchSettings, removeUnit, resolveUnitCluster, setUnitAlias, setUnitRunsIn } from './units.mjs';
-import { createChat, deliverNotifications, patchChat, postChat, postChatAsset, postMailbox, readChat, readChatAsset, readMailbox } from './chats.mjs';
-import { createGroup, listGroups, patchGroup, removeGroup } from './groups.mjs';
+import { connectLead, createUnit, patchLayout, patchSettings, removeUnit, resolveUnitCluster, restoreUnit, setUnitAlias, setUnitFolders, setUnitRunsIn } from './units.mjs';
+import { listParts, restorePart, startOver } from './parts.mjs';
+import { deleteGroup, deleteUnit } from './delete.mjs';
+import { createChat, deliverNotifications, patchChat, postChat, postChatAsset, postMailbox, readChat, readChatAsset, readMailbox, mintWidgetFrame, serveWidgetFrame, exportWidgetPackage, WIDGET_CSP } from './chats.mjs';
+import { deleteGrant as deleteWidgetGrant, listWidgetGrants, putGrant as putWidgetGrant } from './widget-grants.mjs';
+import { createGroup, listGroups, patchGroup, removeGroup, restoreGroup } from './groups.mjs';
 import { createCanvasCard, createCanvasGroup, patchCanvasCard, patchCanvasGroup, readCanvas, removeCanvasRecord } from './canvas.mjs';
 import { createCanvasConnection, removeCanvasConnection } from './canvas-connections.mjs';
 import { createConversation } from './conversations.mjs';
 import { listRoleTemplates } from './role-templates.mjs';
+import { answerAsk, answerRecord, joinAsks, loadAskItems, queueAsks, readAskRecords, readAskStatus, recordQuietly, retryAsk, stopAsk } from './asks.mjs';
 import { clusterOwner, createCluster, listClusters, patchCluster, readCluster, removeCluster } from './clusters.mjs';
 import { openClusterEditor, readClusterChanges, readClusterGit } from './cluster-git.mjs';
 import { answerDiscoveryOffer, createClusterLink, removeClusterLink } from './settings.mjs';
-import { answerApproval, listApprovals, listGrants, readAnswerResult, readApproval, readRevocation, requestApproval, revokeGrant } from './approvals.mjs';
+import { answerApproval, listApprovals, listGrants, readAnswerResult, readApproval, readRevocation, requestApproval, restoreGrant, revokeGrant } from './approvals.mjs';
 import { changeStatus, loadTask, reviewAuthority, undoStatus } from './tasks.mjs';
+import { detectGit } from './git-setup.mjs';
+import { readCopiesOf } from './work-copies.mjs';
+import { declineOffer, markSeen, readChecks, rerunProtocol, runChecked, startCheck, stopCheck } from './checks.mjs';
+import { protocolIndex, readProtocols } from './protocols.mjs';
+import { callOffWaitOfSession, callOffWriterWait, stopWriterWait } from './chats.mjs';
 import { cancelStart, consumeStart, contextSession, enqueueStart, projectSessionRequest, readSessionActivity, readStartRequest, sanitizeSessionTranscript, stopSession, stopSessionStep } from './adapters.mjs';
 import { clearContext, compactContext, dismissContext, readContext } from './context.mjs';
+import { readStopAll, resumeAllSessions, stopAllSessions } from './stop-all.mjs';
+import { keepWaiting } from './watchdog.mjs';
+import { cancelLimitWait, waitForReset } from './limit-waits.mjs';
 import { createEventBus } from './events.mjs';
 import { readSessionCheckout } from './session-checkout.mjs';
 import { createPlan, editPlan, listPlans, readPlan, startPlan } from './plans.mjs';
 import { controlRun, readRun, readRunLog, readSessionWork, readSessionTranscript } from './runs.mjs';
-import { closeHome, exchange, openHome, status as homeStatus } from './home.mjs';
+import { closeHome, openHome, status as homeStatus } from './home.mjs';
+import { answerPhone, askPhone, cancelPhone, closePairing, devicesView, markPutOut, openPairing, pairingView, phoneAsks, phoneRecords, phoneRequests, pollPhone, putOutDevice, readDeviceLabels, renameDevice } from './devices.mjs';
 import { addNode, answerProposal, createAsset, createBoard, createComment, createText, list as listBoards, listComments, listProposals, readAsset, readAttachments, readEditor, registerResource, removeNode, replaceBoard, replaceRange, replaceText, replaceTextMatches, undoTextReplace, replyComment, requireAttachment, setCommentStatus, updateNode, writeAttachments } from './editors.mjs';
 import { createFolder, duplicateEditor, importBoard, listFolders, moveEditor, patchEditorLibrary, patchFolder, readLegacyExport, removeEditor, removeFolder } from './editors.mjs';
 import { listHistory, restoreHistory, resolveConflict } from './editors.mjs';
 import { chatContains, createWatch, dispose as disposeWatch, disposeViewer, recordActivity, start as startWatch, stop as stopWatch } from './watch.mjs';
 import { dispatch as dispatchMcp } from './mcp.mjs';
+import { ensureKeyMasking, maskSavedKeysDeep } from './api-keys.mjs';
 import { importLook, lookKnown, removeImportedLook } from './looks.mjs';
-import { changeAccounts, mutateMachineSettings, readAccountsPanel, readContent, readMachineSettings, validateSettingsBody, writeContent } from './settings.mjs';
+import { changeAccounts, changeKeys, changeLocal, installLocal, changeLocalModel, mutateMachineSettings, readAccountsPanel, readContent, readKeysPanel, readLocalModels, readLocalPanel, readMachineSettings, validateSettingsBody, writeContent } from './settings.mjs';
 import { applyAdditions, assertAdditionRequest, cancelAdditionPreview, cancelAdditionUpload, closeAdditionJobs, inspectAddition, openAdditionUpload, readAdditions, readAdditionPreview, removeAddition, retryAdditionPreview, writeAdditionChunk } from './additions.mjs';
 
 const MARK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-44 -44 88 88"><path fill="none" stroke="var(--ring, #82977a)" stroke-width="4.5" stroke-linecap="round" d="M9.3 -16.0L11.5 -19.9M18.5 0.0L23.0 0.0M9.3 16.0L11.5 19.9M-9.2 16.0L-11.5 19.9M-18.5 0.0L-23.0 0.0M-9.3 -16.0L-11.5 -19.9"/><path fill="var(--mark-node, #688c3e)" d="M16.5 -20.1 9.1 -24.3 9.1 -32.8 16.5 -37.1 23.9 -32.8 23.9 -24.3ZM33.0 8.5 25.6 4.2 25.6 -4.3 33.0 -8.5 40.4 -4.3 40.4 4.2ZM16.5 37.1 9.1 32.8 9.1 24.3 16.5 20.1 23.9 24.3 23.9 32.8ZM-16.5 37.1 -23.9 32.8 -23.9 24.3 -16.5 20.1 -9.1 24.3 -9.1 32.8ZM-33.0 8.5 -40.4 4.3 -40.4 -4.2 -33.0 -8.5 -25.6 -4.2 -25.6 4.3ZM-16.5 -20.1 -23.9 -24.3 -23.9 -32.8 -16.5 -37.1 -9.1 -32.8 -9.1 -24.3Z"/><path fill="var(--accent, #7b956e)" d="M0.0 17.0 -14.7 8.5 -14.7 -8.5 0.0 -17.0 14.7 -8.5 14.7 8.5Z"/></svg>\n';
@@ -46,17 +61,43 @@ export const EMBEDDED_BROWSER_FILES = Object.freeze({
 
 export const BROWSER_STATIC_FILES = Object.freeze([
   'index.html', 'styles.css', 'main.mjs', 'api.mjs', 'stream.mjs', 'state.mjs', 'i18n.mjs', 'components.mjs',
-  'lists.mjs', 'workspace.mjs', 'conversation-list.mjs', 'map-geometry.mjs', 'map.mjs', 'router.mjs', 'canvas-model.mjs', 'hierarchy.mjs', 'chats.mjs', 'chat-media.mjs', 'inspector.mjs', 'actions.mjs',
-  'start-api.mjs', 'start-copy.mjs', 'cluster-geometry.mjs', 'clusters.mjs',
+  'lists.mjs', 'workspace.mjs', 'conversation-list.mjs', 'conversation-dialog.mjs', 'map-geometry.mjs', 'map.mjs', 'router.mjs', 'canvas-model.mjs', 'canvas-controller.mjs', 'hierarchy.mjs', 'chats.mjs', 'chat-media.mjs', 'widgets.mjs', 'widget-access.mjs', 'widget-chrome.mjs', 'widget-windows.mjs', 'widget-queue.mjs', 'widget-window.html', 'widget-window.mjs', 'inspector.mjs', 'actions.mjs',
+  'start-api.mjs', 'start-copy.mjs', 'ask-card.mjs', 'cluster-geometry.mjs', 'clusters.mjs',
   'plan-view.mjs', 'session-work.mjs', 'plan-controller.mjs', 'queue.mjs',
+  'session-copy.mjs', 'session-setup.mjs', 'session-chat.mjs', 'session-view.mjs', 'notices.mjs', 'stop-all-view.mjs', 'role-copy.mjs', 'room-view.mjs', 'canvas-rooms.mjs',
+  'devices-view.mjs', 'phone-view.mjs', 'copies-view.mjs', 'plan-chat-view.mjs', 'checks-view.mjs', 'protocol-titles.mjs',
   'add-api.mjs', 'add-view.mjs', 'add-controller.mjs',
-  'settings.mjs', 'qr.mjs', 'qr-render.mjs', 'phone.mjs', 'embed.mjs', 'embedded-apps.mjs', 'markup.mjs', 'looks.mjs',
+  'settings.mjs', 'settings-account.mjs', 'settings-account-view.mjs', 'settings-account.css', 'settings-agents.mjs', 'settings-agents-copy.mjs',
+  'qr.mjs', 'qr-render.mjs', 'phone.mjs', 'embed.mjs', 'embedded-apps.mjs', 'markup.mjs', 'looks.mjs',
+  'final-hooks.mjs', 'final-shell.css', 'final-list.css', 'final-chat.css', 'final-map.css', 'history-view.mjs', 'model-chip.mjs', 'list-copy.mjs', 'project-panel.mjs', 'agent-details.mjs',
+  'sketch.mjs', 'served-pages.mjs',
   'mark.svg', 'favicon.svg',
   'atkinson-400.woff2', 'atkinson-400-italic.woff2', 'atkinson-700.woff2', 'atkinson-700-italic.woff2',
 ]);
 const STATIC_FILES = new Set(BROWSER_STATIC_FILES);
 
 const ROUTES = [
+  ['GET', '/asks', 'read', 'DP', 'ask', 'list'],
+  ['GET', '/ask-records', 'read', 'DP', 'ask', 'records'],
+  ['GET', '/asks/:askId', 'read', 'DPA', 'ask', 'read'],
+  ['POST', '/asks/:askId/answer', 'approval.answer', 'DP', 'ask', 'answer'],
+  ['POST', '/asks/:askId/stop', 'approval.answer', 'DP', 'ask', 'stop'],
+  ['POST', '/asks/:askId/retry', 'approval.answer', 'DP', 'ask', 'retry'],
+  // Agents writing in one folder (board row 8): the copies and joins of a conversation, Git, and "Stop waiting" for a writer.
+  // Check and protocols (board 9-1, 9-2, D9): the catalogue, the checks of a conversation, Check, Run, Not now, Stop and Run again.
+  ['GET', '/protocols', 'read', 'D', 'check', 'protocols'],
+  ['GET', '/checks', 'read', 'D', 'check', 'list'],
+  ['POST', '/units/:unitId/check', 'chat.post', 'D', 'check', 'start'],
+  ['POST', '/checks/:checkId/run', 'chat.post', 'D', 'check', 'run'],
+  ['POST', '/checks/:checkId/decline', 'chat.post', 'D', 'check', 'decline'],
+  ['POST', '/checks/:checkId/stop', 'session.stop', 'D', 'check', 'stop'],
+  ['POST', '/checks/:checkId/rerun', 'chat.post', 'D', 'check', 'rerun'],
+  ['POST', '/checks/:checkId/seen', 'chat.post', 'D', 'check', 'seen'],
+  ['GET', '/work-copies', 'read', 'D', 'workCopies', 'read'],
+  ['GET', '/git', 'read', 'D', 'workCopies', 'git'],
+  ['POST', '/units/:unitId/stop-waiting', 'session.stop', 'D', 'workCopies', 'stopWaiting'],
+  // The person stops a waiting agent from the phone as from the desktop (Executor, G2 follow-up): this one action of the queue is the phone's too.
+  ['POST', '/units/:unitId/call-off-waiting', 'session.stop', 'DP', 'callOffWaiting'],
   ['POST', '/app-bridge/call', 'editor.write', 'D', 'appBridge'],
   ['POST', '/app-bridge/activity', 'editor.write', 'D', 'appActivity'],
   ['GET', '/plans', 'read', 'D', 'plan', 'list'],
@@ -69,6 +110,7 @@ const ROUTES = [
   ['POST', '/runs/:runId/control', 'session.stop', 'D', 'run', 'control'],
   ['GET', '/sessions/:sessionId/work', 'read', 'D', 'planWork'],
   ['GET', '/sessions/:sessionId/transcript', 'read', 'D', 'planWork'],
+  ['GET', '/sessions/:sessionId/turns', 'read', 'D', 'sessionTurns'],
   ['GET', '/view', 'read', 'DPA', 'view'],
   ['GET', '/units', 'read', 'DPA', 'collection', 'units'],
   ['GET', '/leads', 'read', 'DPA', 'collection', 'leads'],
@@ -84,14 +126,23 @@ const ROUTES = [
   ['GET', '/role-templates', 'read', 'D', 'roleTemplates'],
   ['POST', '/conversations', 'unit.create', 'D', 'createConversation'],
   ['PUT', '/units/:unitId/lead', 'unit.connect', 'D', 'connectLead'],
-  ['POST', '/units/:unitId/session', 'session.start', 'D', 'enqueueStart'],
+  ['POST', '/units/:unitId/session', 'session.start', 'DP', 'enqueueStart'],
   ['POST', '/clusters/:clusterId/agents', 'unit.create', 'D', 'createClusterAgent'],
   ['POST', '/overseer', 'unit.create', 'D', 'createOverseer'],
   ['PATCH', '/units/:unitId/runs-in', 'unit.create', 'D', 'setUnitRunsIn'],
+  ['PATCH', '/units/:unitId/folders', 'unit.create', 'D', 'setUnitFolders'],
+  ['POST', '/units/:unitId/restore', 'unit.create', 'D', 'restoreUnit'],
+  ['DELETE', '/units/:unitId/permanent', 'unit.create', 'D', 'deleteUnit'],
   ['GET', '/session-requests/:requestId', 'read', 'DPA', 'detail', 'sessions'],
   ['POST', '/session-requests/:requestId/cancel', 'session.start', 'D', 'cancelStart'],
-  ['POST', '/sessions/:sessionId/stop', 'session.stop', 'D', 'stopSession'],
+  ['POST', '/sessions/:sessionId/stop', 'session.stop', 'DP', 'stopSession'],
+  ['GET', '/stop-all', 'read', 'D', 'readStopAll'],
+  ['POST', '/stop-all', 'session.stop', 'D', 'stopAll'],
+  ['POST', '/stop-all/resume', 'session.start', 'D', 'resumeAll'],
+  ['POST', '/units/:unitId/limit-wait', 'session.start', 'D', 'limitWait'],
+  ['DELETE', '/units/:unitId/limit-wait', 'session.start', 'D', 'cancelLimitWait'],
   ['POST', '/sessions/:sessionId/stop-step', 'session.stop', 'D', 'stopSessionStep'],
+  ['POST', '/sessions/:sessionId/keep-waiting', 'session.stop', 'DP', 'keepWaiting'],
   ['GET', '/sessions/:sessionId/context', 'read', 'D', 'readContext'],
   ['GET', '/sessions/:sessionId/checkout', 'read', 'D', 'sessionCheckout'],
   ['POST', '/sessions/:sessionId/context', 'session.start', 'D', 'renewContext'],
@@ -117,6 +168,8 @@ const ROUTES = [
   ['POST', '/groups', 'chat.manage', 'D', 'createGroup'],
   ['PATCH', '/groups/:groupId', 'chat.manage', 'D', 'patchGroup'],
   ['DELETE', '/groups/:groupId', 'chat.manage', 'D', 'removeGroup'],
+  ['POST', '/groups/:groupId/restore', 'chat.manage', 'D', 'restoreGroup'],
+  ['DELETE', '/groups/:groupId/permanent', 'chat.manage', 'D', 'deleteGroup'],
   ['GET', '/clusters', 'read', 'D', 'cluster', 'list'],
   ['GET', '/clusters/:clusterId', 'read', 'D', 'cluster', 'read'],
   ['POST', '/clusters', 'chat.manage', 'D', 'cluster', 'create'],
@@ -131,10 +184,17 @@ const ROUTES = [
   ['POST', '/changes/:changeId/undo', 'read', 'D', 'undoChange'],
   ['GET', '/chats/:chatId', 'read', 'DPA', 'detail', 'chats'],
   ['GET', '/chats/:chatId/messages', 'read', 'DPA', 'collection', 'messages'],
+  ['GET', '/chats/:chatId/parts', 'read', 'D', 'listParts'],
+  ['POST', '/chats/:chatId/parts', 'chat.manage', 'D', 'startOver'],
+  ['POST', '/chats/:chatId/parts/:partId/restore', 'chat.manage', 'D', 'restorePart'],
   ['POST', '/chats', 'chat.manage', 'D', 'createChat'],
   ['POST', '/chats/:chatId/messages', 'chat.post', 'DPA', 'postChat'],
+  ['GET', '/chats/:chatId/room', 'read', 'DA', 'readRoom'],
+  ['POST', '/chats/:chatId/rounds/:messageId/pass', 'chat.post', 'A', 'passWord'],
   ['POST', '/chats/:chatId/assets', 'chat.post', 'DPA', 'postChatAsset'],
   ['GET', '/chats/:chatId/assets/:assetId', 'read', 'DPA', 'chatAsset'],
+  ['POST', '/chats/:chatId/widgets/:assetId/frame', 'read', 'DPA', 'mintWidgetFrame'],
+  ['GET', '/chats/:chatId/widgets/:assetId/package', 'read', 'DP', 'widgetPackage'],
   ['POST', '/chats/:chatId/read', 'read', 'DPA', 'readChat'],
   ['PATCH', '/chats/:chatId', 'chat.manage', 'D', 'patchChat'],
   ['GET', '/mailboxes', 'read', 'DPA', 'collection', 'mailboxes'],
@@ -149,6 +209,7 @@ const ROUTES = [
   ['POST', '/approvals/:approvalId/answer', 'approval.answer', 'DP', 'answerApproval'],
   ['GET', '/units/:unitId/approval-grants', 'read', 'DP', 'collection', 'approvals'],
   ['DELETE', '/units/:unitId/approval-grants/:grantId', 'grant.revoke', 'D', 'revokeGrant'],
+  ['POST', '/units/:unitId/approval-grants/:grantId/restore', 'grant.revoke', 'D', 'restoreGrant'],
   ['GET', '/grant-revocations/:requestId', 'read', 'DP', 'detail', 'approvals'],
   ['GET', '/tasks', 'read', 'DPA', 'collection', 'tasks'],
   ['GET', '/tasks/:taskId', 'read', 'DPA', 'detail', 'tasks'],
@@ -157,11 +218,20 @@ const ROUTES = [
   ['POST', '/tasks/:taskId/undo', 'task.undo', 'DA', 'undoStatus'],
   ['GET', '/settings', 'read', 'DP', 'settings'],
   ['PATCH', '/settings', 'settings.write', 'D', 'patchSettings'],
+  // What the person allowed widget packages to reach, by the hash of the package file.
+  ['GET', '/widgets/grants', 'read', 'DP', 'listWidgetGrants'],
+  ['PUT', '/widgets/grants/:hash', 'settings.write', 'DP', 'putWidgetGrant'],
+  ['DELETE', '/widgets/grants/:hash', 'settings.write', 'DP', 'deleteWidgetGrant'],
   ['POST', '/settings/looks', 'settings.write', 'D', 'importLook'],
   ['DELETE', '/settings/looks/:lookId', 'settings.write', 'D', 'removeLook'],
-  ['POST', '/settings/home-network', 'home.manage', 'D', 'home'],
   ['POST', '/relan', 'home.manage', 'D', 'relan'],
   ['POST', '/relay-plus', 'home.manage', 'D', 'relayPlus'],
+  // Devices (B21e): the computers and phones of this M1ND, adding a phone, its ask, names, and putting a device out.
+  ['GET', '/devices', 'read', 'D', 'devices', 'list'],
+  ['POST', '/devices/pairing', 'home.manage', 'D', 'devices', 'pairing'],
+  ['POST', '/devices/phone-requests/:requestId/answer', 'home.manage', 'D', 'devices', 'answer'],
+  ['PATCH', '/devices/:deviceId', 'settings.write', 'D', 'devices', 'rename'],
+  ['POST', '/devices/:deviceId/put-out', 'home.manage', 'D', 'devices', 'putOut'],
   ['GET', '/settings/agents', 'read', 'D', 'machineSettings', 'agents'],
   ['GET', '/settings/permissions', 'read', 'D', 'machineSettings', 'permissions'],
   ['GET', '/settings/projects', 'read', 'D', 'machineSettings', 'projects'],
@@ -170,6 +240,19 @@ const ROUTES = [
   ['POST', '/settings/accounts/confirm', 'settings.write', 'D', 'accounts', 'confirm'],
   ['POST', '/settings/accounts/skip', 'settings.write', 'D', 'accounts', 'skip'],
   ['POST', '/settings/accounts/remove', 'settings.write', 'D', 'accounts', 'remove'],
+  ['POST', '/settings/accounts/sign-in', 'settings.write', 'D', 'accounts', 'sign-in'],
+  ['POST', '/settings/accounts/sign-out', 'settings.write', 'D', 'accounts', 'sign-out'],
+  ['GET', '/settings/keys', 'read', 'D', 'keys', 'read'],
+  ['POST', '/settings/keys', 'settings.write', 'D', 'keys', 'add'],
+  ['POST', '/settings/keys/import', 'settings.write', 'D', 'keys', 'import'],
+  ['POST', '/settings/keys/:keyId/replace', 'settings.write', 'D', 'keys', 'replace'],
+  ['DELETE', '/settings/keys/:keyId', 'settings.write', 'D', 'keys', 'remove'],
+  ['GET', '/settings/local', 'read', 'D', 'local', 'read'],
+  ['POST', '/settings/local/:program', 'settings.write', 'D', 'local', 'change'],
+  ['POST', '/settings/local/:program/install', 'settings.write', 'D', 'local', 'install'],
+  ['GET', '/settings/local-models', 'read', 'D', 'localModels', 'list'],
+  ['POST', '/settings/local-models/:modelId/:action', 'settings.write', 'D', 'localModels', 'action'],
+  ['DELETE', '/settings/local-models/:modelId', 'settings.write', 'D', 'localModels', 'remove'],
   ['GET', '/settings/content', 'read', 'D', 'contentSettings'],
   ['PATCH', '/settings/content', 'settings.write', 'D', 'writeContent'],
   ['POST', '/additions/uploads', 'settings.write', 'D', 'addition', 'upload'],
@@ -194,7 +277,8 @@ const ROUTES = [
   ['PATCH', '/settings/service', 'settings.write', 'D', 'settingsMutation', 'service'],
   ['POST', '/settings/service/restart', 'settings.write', 'D', 'settingsMutation', 'restart'],
   ['POST', '/auth/local', null, '', 'authLocal'],
-  ['POST', '/auth/home', null, '', 'authHome'],
+  // A phone asks to connect from the home network and reads the answer the person gives on the computer (B21e).
+  ['POST', '/auth/phone', null, '', 'authPhone'],
   ['POST', '/auth/logout', null, 'DP', 'logout'],
   ['GET', '/blueprint/boards', 'editor.read', 'DPA', 'editor'],
   ['GET', '/blueprint/boards/:resourceId', 'editor.read', 'DPA', 'editor'],
@@ -241,6 +325,25 @@ const ROUTES = [
   ['GET', '/events', 'read', 'DPA', 'events'],
 ];
 
+// The computer that hosts this M1ND on the network, and whether it stopped answering (B21c, the host away banner). The last host
+// seen and when it was last seen are kept for the life of the service, so the banner can say since when.
+export function hostAway(options, status, now) {
+  if (!status?.paired) return null;
+  const seen = options.relanSeen ??= { host: null, at: null };
+  const members = status.members ?? [];
+  if (status.hosting && status.lease?.state !== 'lapsed') { seen.host = status.machine; seen.at = new Date(now).toISOString(); return { self: status.machine, host: status.machine, away: null }; }
+  // A member whose lease from the host of the roster lapsed (B21e security) serves nothing until that host is back: the host is away
+  // for it even while another computer answers as the hub.
+  if (status.lease?.state === 'lapsed' && status.roster?.host) {
+    const host = status.roster.host;
+    return { self: status.machine, host, away: { host, since: seen.host === host ? seen.at : null }, ...(status.takeover ? { takeover: status.takeover } : {}) };
+  }
+  const host = status.host ?? seen.host;
+  const present = host && members.find(member => member.machine === host);
+  if (present) { seen.host = host; seen.at = new Date(present.seenAt ?? now).toISOString(); return { self: status.machine, host, away: null }; }
+  return { self: status.machine, host, away: host ? { host, since: seen.host === host ? seen.at : null } : null };
+}
+
 export function routeTable() {
   return ROUTES.map(([method, template, operation, audience, handler, collection]) => ({
     method, template, operation, audience, handler, collection: collection ?? null,
@@ -278,6 +381,11 @@ function bodyLimitFor(route, pathname) {
   return JSON_LIMIT;
 }
 
+function requireJsonMediaType(req) {
+  const [type] = String(req.headers['content-type'] ?? '').split(';', 1);
+  if (type.trim().toLowerCase() !== 'application/json') throw new CoreError(415, 'unsupported_media_type', 'Content-Type must be application/json.');
+}
+
 export async function readJsonBody(req, { expect = 'any', limit = JSON_LIMIT } = {}) {
   const bytes = await readStream(req, limit);
   const size = bytes.length;
@@ -286,8 +394,7 @@ export async function readJsonBody(req, { expect = 'any', limit = JSON_LIMIT } =
     return null;
   }
   if (expect === 'none') throw new CoreError(422, 'invalid_body', 'This route does not accept a body.');
-  const type = String(req.headers['content-type'] ?? '');
-  if (!type.startsWith('application/json')) throw new CoreError(415, 'unsupported_media_type', 'Content-Type must be application/json.');
+  requireJsonMediaType(req);
   try {
     const parsed = JSON.parse(bytes.toString('utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new CoreError(422, 'invalid_body', 'The body must be a JSON object.');
@@ -490,7 +597,6 @@ export async function createHttpServer(options) {
     interfaces: options.interfaces,
     listen: options.listen,
     schedule: options.schedule,
-    bucket: { peers: new Map(), grantFailures: [] },
   };
   const principals = new Map();
   const compiled = routeTable().map(compile);
@@ -554,6 +660,7 @@ export async function createHttpServer(options) {
             });
           }
           const headers = {};
+          if (req.url?.startsWith('/widget-frame/')) headers['content-security-policy'] = WIDGET_CSP;
           if (error?.retryAt) headers['retry-after'] = retryAfter(error.retryAt, options.now?.() ?? Date.now());
           if (error?.allow) headers.allow = error.allow;
           respond(res, status, safeError(error, randomUUID()), headers);
@@ -588,7 +695,10 @@ export async function createHttpServer(options) {
     checkPeer(req.socket.remoteAddress, listener);
     checkHost(headerOne(req, 'host'), listener);
     const write = req.method !== 'GET' && req.method !== 'HEAD';
-    checkOrigin(headerOne(req, 'origin') ?? null, listener, { write });
+    // A sandboxed widget has an opaque origin, so its own fetches of package files and fonts carry `Origin: null`; a read of
+    // a frame address needs no credential and changes nothing, so that one value is let through for GET and HEAD there.
+    const frameRead = !write && requested.path.startsWith('/widget-frame/') && headerOne(req, 'origin') === 'null';
+    checkOrigin(frameRead ? null : headerOne(req, 'origin') ?? null, listener, { write });
     const now = options.now?.() ?? Date.now();
     const caller = verifiedPrincipal(credentials, req);
     const bucket = principalBucket(principals, req, requested.path, caller, now);
@@ -596,13 +706,20 @@ export async function createHttpServer(options) {
     // well over the general budget, and a refused read there stops the live connection.
     const appRoute = requested.path.startsWith('/api/v1/app-bridge/');
     const appActivity = requested.path === '/api/v1/app-bridge/activity';
-    checkLimits(bucket, { url, headerBytes, stream: requested.path === '/api/v1/events', limit: appRoute ? appActivity ? 12 : 180 : caller?.audience === 'desktop' ? DESKTOP_REQUEST_LIMIT : undefined }, now);
+    // A widget frame fetches every file of its package and seeks in its sound and video, so it has a budget of its own.
+    const frameRoute = requested.path.startsWith('/widget-frame/');
+    checkLimits(bucket, { url, headerBytes, stream: requested.path === '/api/v1/events', limit: appRoute ? appActivity ? 12 : 180 : frameRoute ? FRAME_REQUEST_LIMIT : caller?.audience === 'desktop' ? DESKTOP_REQUEST_LIMIT : undefined }, now);
     if (requested.path === '/mcp') {
       if (listener.kind === 'lan') throw new CoreError(403, 'forbidden', 'A desktop credential is not accepted on the home network.');
       await serveMcp(req, res, options, credentials);
       return;
     }
-    if (requested.path.startsWith('/app/') || requested.path === '/' || requested.path === '/mark.svg' || requested.path.startsWith('/gui/')) {
+    if (requested.path.startsWith('/widget-frame/')) {
+      // The origin of the request is the one checkHost accepted above: the Host header equals the listener's address and port.
+      await serveFrame(req, res, requested.path, options, bus, `http://${listener.address}:${listener.port}`);
+      return;
+    }
+    if (requested.path.startsWith('/app/') || requested.path === '/' || requested.path === '/phone' || requested.path === '/mark.svg' || requested.path.startsWith('/gui/')) {
       await serveEdge(req, res, requested.path, { assetDir: options.assetDir, viewers, options });
       return;
     }
@@ -629,6 +746,8 @@ export async function createHttpServer(options) {
     }
     const credential = route.handler === 'authLocal' ? null : await credentialFor(req, route, credentials, listener, options);
     const domain = domainContext(options, credential, bus);
+    // What an agent sends to a route (a chat post, a mailbox message, a task status) is cut of every saved API key, as on the tool server (package G1 follow-up).
+    if (credential?.audience === 'agent' && body !== null) { await ensureKeyMasking(domain); body = maskSavedKeysDeep(body); }
     if (deferAssetBody) await requireAttachment(domain, params.resourceId);
     const object = await objectFor(route, domain, credential, params, body);
     const operation = operationFor(route, credential, body);
@@ -676,7 +795,13 @@ export async function createHttpServer(options) {
       respond(res, outcome.status, outcome.body ?? undefined, outcome.headers);
       return;
     }
-    if (route.handler === 'authLocal' || route.handler === 'authHome') {
+    if (route.handler === 'authPhone') {
+      const outcome = await runAuth(route, { credentials, credential, listener, viewers, bus, body, options, homeState, peer: req.socket.remoteAddress, watch, userAgent: headerOne(req, 'user-agent') ?? '' });
+      if (outcome.body?.token) security.record({ type: 'auth.success', actor: 'phone', session: outcome.body.token, peer: peerAddress(req), outcome: 'success' });
+      respond(res, outcome.status ?? 200, successEnvelope(outcome, { requestId, readAt, eventCursor: readCursor }));
+      return;
+    }
+    if (route.handler === 'authLocal') {
       const outcome = applySync(await runAuth(route, { credentials, credential, listener, viewers, bus, body, options, homeState, peer: req.socket.remoteAddress, watch }), domain);
       if ((outcome.status ?? 200) < 400) {
         security.record({
@@ -691,12 +816,14 @@ export async function createHttpServer(options) {
       return;
     }
     const run = async () => applySync(await invoke(route, { domain, params, query, body, credential, viewers, bus, options, homeState }), domain);
-    if (route.handler === 'home' || route.handler === 'relan' || route.handler === 'relayPlus' || route.handler === 'settingsMutation' && route.collection === 'preview') {
+    if (route.handler === 'relan' || route.handler === 'relayPlus' || route.handler === 'settingsMutation' && route.collection === 'preview' || route.handler === 'keys' && route.method !== 'GET'
+      || route.handler === 'devices' && route.method !== 'GET' && route.collection !== 'rename') {
       const outcome = applySync(await rememberHome(homeMemory, credential, req, relative, body, requestId, run), domain);
       respond(res, outcome.status ?? 200, successEnvelope(outcome, { requestId, readAt, eventCursor: readCursor }));
       return;
     }
-    const appRead = route.handler === 'appActivity' || route.handler === 'appBridge' && !APP_WRITE_RESPONSE_FIELDS.has(body?.method);
+    // A widget frame address is a read: it is kept in memory only, never in a receipt, and asking again gives a new one.
+    const appRead = route.handler === 'appActivity' || route.handler === 'mintWidgetFrame' || route.handler === 'appBridge' && !APP_WRITE_RESPONSE_FIELDS.has(body?.method);
     let outcome = applySync(route.method === 'GET' || appRead
       ? await run()
       : await mutate(options, credential, req, relative, body, requestId, eventCursor, run, domain), domain);
@@ -718,6 +845,7 @@ export async function createHttpServer(options) {
         'x-content-type-options': 'nosniff',
       };
       if (outcome.etag) headers.etag = `"${outcome.etag}"`;
+      Object.assign(headers, outcome.headers ?? {});
       res.writeHead(outcome.status ?? 200, headers);
       res.end(outcome.raw);
       return;
@@ -757,6 +885,8 @@ export async function createHttpServer(options) {
     port: server.address().port,
     security,
     viewers,
+    // Home access and the phone requests it carries, in memory (read by tests and diagnostics; never served).
+    home: homeState,
     stopAdmission() { closing = true; },
     drainRequests,
     drain,
@@ -801,12 +931,12 @@ async function serveMcp(req, res, options, credentials) {
   let message;
   try {
     message = JSON.parse((await readStream(req, REPLACEMENT_LIMIT)).toString('utf8') || 'null');
-  } catch {
+  } catch (error) {
+    if (error instanceof CoreError && error.code === 'body_too_large') throw error;
     respond(res, 200, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error', data: safeError(new CoreError(400, 'invalid_json', 'Parse error'), null).error } });
     return;
   }
-  const type = String(req.headers['content-type'] ?? '');
-  if (!type.startsWith('application/json')) throw new CoreError(415, 'unsupported_media_type', 'Content-Type must be application/json.');
+  requireJsonMediaType(req);
   const domain = domainContext(options, credential, options.bus);
   domain.credential = credential;
   const outcome = await dispatchMcp(domain, message);
@@ -870,12 +1000,14 @@ function expireIdleBuckets(principals, now) {
 }
 
 const DESKTOP_REQUEST_LIMIT = 1200;
+// Every request under /widget-frame/ counts here, per peer, and no longer against the default budget of the app's own files.
+const FRAME_REQUEST_LIMIT = 1200;
 
 function principalBucket(principals, req, pathname, credential, now) {
   expireIdleBuckets(principals, now);
-  const anonymous = pathname === '/' || pathname === '/mark.svg' || pathname.startsWith('/app/') || pathname.startsWith('/gui/')
-    || pathname === '/api/v1/auth/local' || pathname === '/api/v1/auth/home' || pathname === '/api/v1/auth/logout';
-  const app = pathname.startsWith('/api/v1/app-bridge/') ? pathname === '/api/v1/app-bridge/activity' ? 'app-activity:' : 'apps:' : '';
+  const anonymous = pathname === '/' || pathname === '/phone' || pathname === '/mark.svg' || pathname.startsWith('/app/') || pathname.startsWith('/gui/') || pathname.startsWith('/widget-frame/')
+    || pathname === '/api/v1/auth/local' || pathname === '/api/v1/auth/phone' || pathname === '/api/v1/auth/logout';
+  const app = pathname.startsWith('/api/v1/app-bridge/') ? pathname === '/api/v1/app-bridge/activity' ? 'app-activity:' : 'apps:' : pathname.startsWith('/widget-frame/') ? 'widget-frame:' : '';
   const key = app + (!anonymous && credential?.token ? `principal:${credential.token}` : `peer:${peerAddress(req)}`);
   let bucket = principals.get(key);
   if (!bucket) {
@@ -884,6 +1016,31 @@ function principalBucket(principals, req, pathname, credential, now) {
   }
   bucket.seen = now;
   return bucket;
+}
+
+// A widget frame is opened by the sandboxed widget iframe itself, which carries no credential: the one-time address is the
+// whole authority, and it was given out only to a reader of the chat.
+async function serveFrame(req, res, pathname, options, bus, origin) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const error = new CoreError(405, 'method_not_allowed', 'The method is not allowed.');
+    error.allow = 'GET, HEAD';
+    throw error;
+  }
+  // /widget-frame/<token> is a simple widget; /widget-frame/<token>/<name> is a file of a package, named in UTF-8 and escaped.
+  const rest = pathname.slice('/widget-frame/'.length);
+  const slash = rest.indexOf('/');
+  const token = slash < 0 ? rest : rest.slice(0, slash);
+  let name = null;
+  if (slash >= 0) {
+    try { name = decodeURIComponent(rest.slice(slash + 1)); } catch { throw new CoreError(404, 'not_found', 'The file is not in the package.'); }
+  }
+  const frame = await serveWidgetFrame({ ...domainContext(options, null, bus), kitPath: options.kitPath ?? options.settingsOwner?.kitPath }, token, {
+    keep: req.method === 'HEAD',
+    name,
+    range: headerOne(req, 'range'),
+    origin,
+  });
+  respond(res, frame.status ?? 200, frame.bytes ?? Buffer.alloc(0), frame.headers);
 }
 
 async function serveEdge(req, res, pathname, { assetDir, viewers, options }) {
@@ -907,6 +1064,8 @@ async function serveEdge(req, res, pathname, { assetDir, viewers, options }) {
     'content-type': contentType(name),
     'content-security-policy': csp(embedded ? viewer.hostOrigin : "'none'", options?.recoveryHosts?.get(viewerId)?.origin),
   };
+  // Detached windows share these packaged dependencies within the peer's one-minute request budget.
+  if (pathname.startsWith('/app/') && !name.endsWith('.html')) headers['cache-control'] = 'private, max-age=60';
   if (!embedded) headers['x-frame-options'] = 'DENY';
   respond(res, 200, bytes, headers);
 }
@@ -972,6 +1131,7 @@ function allowedQuery(route) {
     '/runs/:runId/log': list,
     '/sessions/:sessionId/work': list,
     '/sessions/:sessionId/transcript': list,
+    '/sessions/:sessionId/turns': list,
     '/additions': route.method === 'GET' ? ['machine'] : [],
     '/view': ['project'],
     '/units': [...list, 'project', 'machine', 'leadId', 'status', 'archived'],
@@ -989,16 +1149,24 @@ function allowedQuery(route) {
     '/clusters/:clusterId': ['machine'],
     '/clusters/:clusterId/git': ['machine'],
     '/clusters/:clusterId/changes': [...list, 'machine'],
-    '/chats/:chatId/messages': [...list, 'before'],
+    '/chats/:chatId/messages': [...list, 'before', 'part'],
     '/mailboxes': [...list, 'archived'],
     '/mailboxes/:unitId/messages': [...list, 'state'],
     '/approvals': [...list, 'unitId', 'state'],
     '/units/:unitId/approval-grants': list,
     '/tasks': [...list, 'project', 'unitId', 'status'],
     '/waiting': [...list, 'unitId', 'kind'],
+    '/asks': ['unitId'],
+    '/ask-records': ['project', 'unitId', 'limit'],
+    '/work-copies': ['unitId'],
+    '/checks': ['unitId', 'taskId'],
+    '/protocols': [],
+    '/git': [],
+    '/asks/:askId': ['offset', 'limit'],
     '/settings': ['machine'],
     '/settings/agents': ['machine'],
     '/settings/accounts': [],
+    '/settings/local-models': ['q'],
     '/settings/permissions': ['machine'],
     '/settings/projects': ['machine'],
     '/blueprint/boards': [...list, 'project', 'folderId', 'openComments', 'attachedAgents', 'changedThisWeek'],
@@ -1018,7 +1186,7 @@ async function credentialFor(req, route, credentials, listener, options) {
     await requireBootstrap(req, options, listener);
     return null;
   }
-  if (route.handler === 'authHome') return null;
+  if (route.handler === 'authPhone') return null;
   const header = headerOne(req, 'authorization') ?? '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
   if (!token) throw new CoreError(401, 'invalid_session', 'The credential is not valid.');
@@ -1037,7 +1205,7 @@ async function credentialFor(req, route, credentials, listener, options) {
   return record;
 }
 
-const PHONE_WRITES = new Set(['postChat', 'postChatAsset', 'postMailbox', 'readChat', 'readMailbox', 'answerApproval', 'changeStatus', 'logout']);
+const PHONE_WRITES = new Set(['keepWaiting', 'postChat', 'postChatAsset', 'mintWidgetFrame', 'postMailbox', 'readChat', 'readMailbox', 'answerApproval', 'changeStatus', 'logout', 'stopSession', 'enqueueStart', 'callOffWaiting']);
 const AGENT_COLLECTIONS = new Set(['units', 'leads', 'squads', 'projects', 'machines', 'sync', 'mailboxes', 'sessions', 'waiting', 'tasks', 'approvals']);
 
 function expandAudience(value) {
@@ -1071,6 +1239,10 @@ async function objectFor(route, domain, credential, params, body) {
     throw new CoreError(403, 'phone_read_only', 'Standing approvals are answered on the computer.');
   }
   if (credential?.audience === 'agent') return agentScope(route, domain, credential, params, body);
+  // The phone resumes a session as it was; a first prompt or a task is given on the computer.
+  if (route.handler === 'enqueueStart' && credential?.audience === 'phone' && (body?.prompt != null || body?.taskId != null)) {
+    throw new CoreError(403, 'phone_read_only', 'A session is started with a prompt or a task on the computer.');
+  }
   if (route.handler === 'answerApproval' && credential?.audience === 'phone') {
     if (body?.decision === 'approve-always') return { decision: body.decision };
     const approval = await readApproval(domain, params.approvalId);
@@ -1131,18 +1303,13 @@ async function agentScope(route, domain, credential, params, body) {
 }
 
 async function approvalOwner(domain, approvalId) {
-  try {
-    const bytes = await readFile(path.join(domain.paths.mind, 'user', 'relay', 'approvals', approvalId, 'request.json'), 'utf8');
-    return JSON.parse(bytes).unitId ?? null;
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
+  const bytes = await readDurableFile(path.join(domain.paths.mind, 'user', 'relay', 'approvals', approvalId, 'request.json'));
+  return bytes === null ? null : JSON.parse(bytes).unitId ?? null;
 }
 
 function bodyExpect(route) {
   if (route.method === 'GET' || route.handler === 'events') return 'none';
-  if (route.handler === 'logout' || route.handler === 'stopSession') return 'any';
+  if (route.handler === 'logout' || route.handler === 'stopSession' || route.handler === 'mintWidgetFrame' || route.handler === 'deleteWidgetGrant') return 'any';
   return 'json';
 }
 
@@ -1183,9 +1350,13 @@ function validateRelayPlusBody(body) {
   };
   switch (body.action) {
     case 'status': case 'sign-in': case 'sign-out': case 'create-key': case 'request-approval':
-    case 'inspect': case 'accept': case 'approve': case 'cancel-approval': case 'cancel-sign-in': case 'check-acceptance':
+    case 'inspect': case 'accept': case 'approve': case 'cancel-approval': case 'check-acceptance':
     case 'refresh-keys':
       only();
+      return;
+    case 'cancel-sign-in':
+      only('attemptId');
+      if (Object.hasOwn(body, 'attemptId')) text('attemptId', 128);
       return;
     case 'unlock':
       only('password');
@@ -1255,6 +1426,17 @@ function boundRecord(value, label, limit) {
 
 function allowedBody(route) {
   const table = {
+    'POST /asks/:askId/answer': ['decision', 'optionId', 'text', 'itemIds', 'path', 'side'],
+    'POST /units/:unitId/stop-waiting': [],
+    'POST /units/:unitId/call-off-waiting': [],
+    'POST /units/:unitId/check': ['taskId', 'chatId'],
+    'POST /checks/:checkId/run': ['names', 'expectedRevision'],
+    'POST /checks/:checkId/decline': [],
+    'POST /checks/:checkId/stop': [],
+    'POST /checks/:checkId/rerun': ['name'],
+    'POST /checks/:checkId/seen': [],
+    'POST /asks/:askId/stop': [],
+    'POST /asks/:askId/retry': [],
     'POST /app-bridge/call': ['app', 'method', 'params', 'clientId'],
     'POST /app-bridge/activity': ['clientId', 'apps', 'location'],
     'POST /plans': ['clusterId', 'chatId', 'machine', 'title', 'branch', 'mode', 'tasks', 'roles', 'expectedChatRevision'],
@@ -1270,17 +1452,27 @@ function allowedBody(route) {
     'POST /additions': ['machine', 'previewId', 'selections', 'expectedContentRevision', 'expectedProjectRevision', 'confirmed'],
     'DELETE /additions/:additionId': ['machine', 'confirmed', 'expectedRevision'],
     'POST /units': ['unit', 'role', 'roleName', 'roleDescription', 'scope', 'machine', 'leadId', 'job', 'model', 'position', 'clusterId'],
-    'POST /conversations': ['templateId', 'templateRevision', 'repositoryId', 'agentChoice', 'leadId', 'position', 'requestId', 'expectedLayoutRevision', 'expectedRepositoryRevision'],
+    'POST /conversations': ['templateId', 'templateRevision', 'repositoryId', 'agentChoice', 'leadId', 'position', 'requestId', 'expectedLayoutRevision', 'expectedRepositoryRevision', 'instructions', 'folders'],
     'PATCH /units/:unitId/alias': ['alias', 'expectedRevision'],
     'DELETE /units/:unitId': ['confirmed', 'expectedRevision'],
     'PUT /units/:unitId/lead': ['leadId', 'confirmed', 'expectedRevision'],
     'POST /units/:unitId/session': ['prompt', 'runMode', 'taskId', 'expectedRevision'],
     'POST /clusters/:clusterId/agents': ['machine', 'role', 'roleName', 'roleDescription', 'runsIn', 'useAsDefault', 'leadId', 'expectedRevision'],
     'POST /overseer': ['machine', 'runsIn', 'fresh', 'expectedRevision'],
-    'PATCH /units/:unitId/runs-in': ['machine', 'runsIn', 'useAsDefault', 'expectedRevision'],
+    'PATCH /units/:unitId/runs-in': ['machine', 'runsIn', 'useAsDefault', 'expectedRevision', 'instructions'],
+    'PATCH /units/:unitId/folders': ['folders', 'machine', 'expectedRevision'],
+    'POST /units/:unitId/restore': ['machine', 'expectedRevision'],
+    'POST /groups/:groupId/restore': ['machine', 'expectedRevision'],
+    'POST /chats/:chatId/parts': ['machine', 'expectedRevision'],
+    'POST /chats/:chatId/parts/:partId/restore': ['machine', 'expectedRevision'],
     'POST /session-requests/:requestId/cancel': [],
     'POST /sessions/:sessionId/stop': ['confirmed'],
+    'POST /stop-all': [],
+    'POST /stop-all/resume': [],
+    'POST /units/:unitId/limit-wait': ['resetAt'],
+    'DELETE /units/:unitId/limit-wait': [],
     'POST /sessions/:sessionId/stop-step': [],
+    'POST /sessions/:sessionId/keep-waiting': [],
     'POST /sessions/:sessionId/context': ['action', 'expectedRevision'],
     'PATCH /layout': ['nodes', 'groups', 'cards', 'frames', 'expectedRevision'],
     'POST /canvas/cards': ['kind', 'resourceId', 'title', 'text', 'position', 'expectedLayoutRevision'],
@@ -1300,26 +1492,36 @@ function allowedBody(route) {
     'DELETE /cluster-links/:clusterId': ['machine', 'confirmed', 'expectedRevision'],
     'POST /discovery/offers/:offerId/answer': ['machine', 'repositoryIds', 'confirmed', 'expectedRevision'],
     'POST /clusters/:clusterId/open-editor': ['machine'],
-    'PATCH /groups/:groupId': ['title', 'members', 'expectedRevision'],
+    'PATCH /groups/:groupId': ['title', 'members', 'leaderId', 'expectedRevision'],
     'DELETE /groups/:groupId': ['confirmed', 'expectedRevision'],
     'POST /changes/:changeId/undo': [],
-    'POST /chats/:chatId/messages': ['body', 'subject', 'replyTo', 'attachments', 'priority'],
+    'POST /chats/:chatId/messages': ['body', 'subject', 'replyTo', 'attachments', 'priority', 'mentions'],
+    'POST /chats/:chatId/rounds/:messageId/pass': ['unitId'],
     'POST /chats/:chatId/assets': ['contentType', 'bytesBase64'],
+    'POST /chats/:chatId/widgets/:assetId/frame': [],
+    'PUT /widgets/grants/:hash': ['network'],
+    'DELETE /widgets/grants/:hash': [],
     'POST /chats/:chatId/read': ['messageIds'],
-    'PATCH /chats/:chatId': ['pinned', 'listed', 'expectedRevision'],
+    'PATCH /chats/:chatId': ['pinned', 'listed', 'title', 'expectedRevision'],
+    'DELETE /units/:unitId/permanent': ['confirmed', 'expectedRevision', 'machine'],
+    'DELETE /groups/:groupId/permanent': ['confirmed', 'expectedRevision', 'machine'],
     'POST /mailboxes/:unitId/messages': ['body', 'subject', 'replyTo', 'attachments', 'priority'],
     'POST /mailboxes/:unitId/read': ['messageIds'],
     'POST /approvals/request': ['action', 'pattern', 'display', 'alwaysAllowed', 'chatId', 'operationId'],
     'POST /approvals/:approvalId/answer': ['decision', 'expectedRevision'],
     'DELETE /units/:unitId/approval-grants/:grantId': ['expectedRevision'],
+    'POST /units/:unitId/approval-grants/:grantId/restore': ['expectedRevision'],
     'POST /tasks/:taskId/status': ['status', 'expectedRevision', 'note'],
     'POST /tasks/:taskId/undo': ['expectedRevision'],
     'PATCH /settings': ['look', 'language', 'sendToAgent', 'expectedRevision'],
     'POST /settings/looks': ['archiveBase64', 'replace', 'expectedRevision'],
     'DELETE /settings/looks/:lookId': ['confirmed', 'expectedRevision'],
-    'POST /settings/home-network': ['enabled', 'addresses'],
-    'POST /relan': ['action', 'code', 'host', 'address'],
-    'POST /relay-plus': ['action', 'deviceId', 'messageId', 'password', 'phrase', 'vaultPassword', 'ciphertext', 'after', 'limit'],
+    'POST /relan': ['action', 'code', 'host', 'address', 'id', 'binding', 'choice', 'relanId', 'machine'],
+    'POST /devices/pairing': ['open'],
+    'POST /devices/phone-requests/:requestId/answer': ['decision', 'binding'],
+    'PATCH /devices/:deviceId': ['name'],
+    'POST /devices/:deviceId/put-out': [],
+    'POST /relay-plus': ['action', 'attemptId', 'deviceId', 'messageId', 'password', 'phrase', 'vaultPassword', 'ciphertext', 'after', 'limit'],
     'PATCH /settings/content': ['includedFeatures', 'includedKnowledge', 'preferences', 'expectedRevision'],
     'POST /settings/agents/scan': ['machine'],
     'POST /settings/agents/find': ['machine', 'client', 'path'],
@@ -1327,6 +1529,16 @@ function allowedBody(route) {
     'POST /settings/accounts/confirm': ['client', 'home', 'label'],
     'POST /settings/accounts/skip': ['client', 'home'],
     'POST /settings/accounts/remove': ['client', 'accountId', 'confirmed'],
+    'POST /settings/accounts/sign-in': ['client', 'accountId'],
+    'POST /settings/accounts/sign-out': ['client', 'accountId'],
+    'POST /settings/local/:program': ['machine', 'on'],
+    'POST /settings/local/:program/install': ['machine'],
+    'POST /settings/keys': ['machine', 'name', 'value'],
+    'POST /settings/keys/import': ['machine', 'name', 'keyId'],
+    'POST /settings/keys/:keyId/replace': ['machine', 'value'],
+    'DELETE /settings/keys/:keyId': ['machine'],
+    'POST /settings/local-models/:modelId/:action': ['machine'],
+    'DELETE /settings/local-models/:modelId': ['machine'],
     'POST /settings/agents/:client/preview': ['machine', 'mode', 'target', 'allowGit', 'account'],
     'POST /settings/agents/:client/apply': ['machine', 'previewId', 'changeIds', 'expectedRevision'],
     'DELETE /settings/agents/:client': ['machine', 'confirmed', 'expectedRevision', 'account'],
@@ -1337,7 +1549,7 @@ function allowedBody(route) {
     'PATCH /settings/service': ['machine', 'startWithWindows', 'expectedRevision'],
     'POST /settings/service/restart': ['machine'],
     'POST /auth/local': ['embedded', 'hostOrigin', 'look', 'language'],
-    'POST /auth/home': ['key', 'code'],
+    'POST /auth/phone': ['action', 'id', 'poll'],
     'POST /editors/register': ['project', 'path', 'kind'],
     'POST /blueprint/boards': ['project', 'document', 'path', 'attached', 'folderId'],
     'POST /blueprint/boards/import': ['project', 'path', 'title', 'folderId', 'legacyResourceId', 'document', 'expectedRevision'],
@@ -1389,6 +1601,10 @@ function domainContext(options, credential, bus) {
     aliases: Array.isArray(options.aliases) ? options.aliases : null,
     adapters: options.adapters ?? null,
     gitRunner: options.gitRunner,
+    // Git detection and install for work copies (git-setup.mjs): a test hands its own runners, so nothing is installed.
+    gitSetup: options.gitSetup,
+    workCopies: options.workCopies,
+    writerLookMs: options.writerLookMs,
     editorLauncher: options.editorLauncher,
     models: options.models ?? [],
     settingsOwner: options.settingsOwner ?? null,
@@ -1495,7 +1711,7 @@ async function watchRoute(route, domain, params, body, credential) {
   }
   let attached = true;
   if (body?.resourceId) {
-    const editor = await readEditor(domain, body.resourceId).catch(() => null);
+    const editor = await readEditor(domain, body.resourceId).catch(error => { if (durableFileFailure(error)) throw error; return null; });
     attached = Boolean(editor && (editor.attached ?? []).includes(body.unitId));
   }
   const chatMember = body?.chatId ? await chatContains(domain, body.chatId, body.unitId) : true;
@@ -1511,9 +1727,72 @@ async function watchRoute(route, domain, params, body, credential) {
   return { status: 200, body: opened };
 }
 
+// When each computer's record first appeared in this M1ND: the folder its service beat lives in.
+async function joinedDates(domain, ids) {
+  const origin = domain.paths?.origin, joined = {};
+  if (!origin) return joined;
+  for (const id of ids) {
+    try { const info = await lstat(path.join(origin, 'machines', id)); joined[id] = new Date(info.birthtimeMs || info.mtimeMs).toISOString(); } catch { /* not known here */ }
+  }
+  return joined;
+}
+
+// Devices (B21e): the list, the pairing window of Add a phone, a phone's answer, names, and putting a device out.
+async function devicesRoute(route, { domain, params, body, options, homeState }) {
+  const self = domain.paths.machine;
+  if (route.collection === 'list') {
+    const view = await readProjection(domain);
+    let relan = null;
+    if (options.relanControl) { try { relan = await options.relanControl({ action: 'status' }); } catch { relan = null; } }
+    const machines = markPutOut(view.machines ?? [], relan);
+    const ids = [...new Set([...machines.map(item => item.id), ...(relan?.members ?? []).map(item => item.machine)])].filter(id => id !== self);
+    const listed = devicesView({ self, machines, relan, phones: phoneRecords(homeState), sessions: view.sessions ?? [], labels: await readDeviceLabels(domain),
+      joined: await joinedDates(domain, ids), now: domain.now() });
+    return { ...listed, pairing: pairingView(homeState), requests: phoneRequests(homeState), network: relan ? { paired: relan.paired === true, hosting: relan.hosting === true } : null };
+  }
+  if (route.collection === 'pairing') {
+    if (typeof body?.open !== 'boolean') throw new CoreError(422, 'invalid_body', 'Adding a phone opens or closes.');
+    if (!body.open) return closePairing(homeState);
+    // Add a phone uses the home access of this computer, opened here when it is not open yet; phones already in keep their access.
+    if (!homeStatus(homeState).enabled) await openHome(homeState, {});
+    return openPairing(homeState);
+  }
+  if (route.collection === 'answer') {
+    const requests = phoneRequests(homeState), asked = requests.find(item => item.id === params.requestId);
+    const result = await answerPhone(homeState, { id: params.requestId, decision: body?.decision, binding: body?.binding });
+    if (asked) await recordQuietly(domain, answerRecord({ kind: 'phone', ask: asked, decision: body.decision }));
+    return result;
+  }
+  if (route.collection === 'rename') return renameDevice(domain, decodeId(params.deviceId), body ?? {});
+  return putOutDevice({ home: homeState, self, relan: options.relanControl ?? null }, decodeId(params.deviceId));
+}
+
 async function invoke(route, scope) {
   const { domain, params, query, body, credential, viewers, options, homeState } = scope;
   validateQuery(route, query);
+  if (route.handler === 'ask') {
+    if (route.collection === 'list') {
+      const view = await readProjection(domain);
+      let enrollments = [], network = null, entry = null;
+      // A machine that asks to join this network waits on the person as an ask in the Overseer's conversation. How this computer
+      // entered its network comes with it, so the first open can offer to join a M1ND found nearby (B21e, B15).
+      if (options.relanControl && credential.audience === 'desktop') {
+        try {
+          const status = await options.relanControl({ action: 'status' }); enrollments = status?.enrollments ?? []; network = hostAway(options, status, domain.now());
+          entry = { paired: status?.paired === true, machine: status?.machine ?? null, entry: status?.entry ?? null, join: status?.join ?? null };
+        } catch { enrollments = []; }
+      }
+      const phones = credential.audience === 'desktop' ? phoneAsks(phoneRequests(homeState)) : [];
+      const queued = queueAsks([...(view.waiting ?? []), ...joinAsks(enrollments), ...phones]);
+      const recent = (await loadAskItems(domain)).filter(item => item.state !== 'pending').slice(-50);
+      const only = item => typeof query.unitId !== 'string' || item.unitId === query.unitId;
+      return { status: 200, body: { ...queued, items: queued.items.filter(only), recent: recent.filter(only), ...(network ? { network } : {}), ...(entry ? { entry } : {}) } };
+    }
+    if (route.collection === 'records') return { status: 200, body: await readAskRecords(domain, query) };
+    if (route.collection === 'read') return { status: 200, body: await readAskStatus(domain, params.askId, { offset: query.offset === undefined ? 0 : Number(query.offset), limit: query.limit === undefined ? 500 : Number(query.limit) }) };
+    const calls = { answer: () => answerAsk(domain, params.askId, body), stop: () => stopAsk(domain, params.askId), retry: () => retryAsk(domain, params.askId) };
+    return { status: 200, body: await calls[route.collection]() };
+  }
   if (route.handler === 'appBridge') return { status: 200, body: await callAppBridge(domain, body) };
   if (route.handler === 'appActivity') return { status: 200, body: updateAppActivity(domain, body) };
   if (route.handler === 'relayPlus') {
@@ -1521,17 +1800,52 @@ async function invoke(route, scope) {
     try { return { status: 200, body: await options.relayPlusControl(body) }; }
     finally { if (body) { delete body.password; delete body.phrase; delete body.vaultPassword; } }
   }
+  if (route.handler === 'devices') return { status: 200, body: await devicesRoute(route, { domain, params, body, options, homeState }) };
   if (route.handler === 'relan') {
     if (!options.relanControl) throw new CoreError(503, 'relan_unavailable', 'This service is not configured for ReLAN.');
-    return { status: 200, body: await options.relanControl(body) };
+    // A join request is an ask in the Overseer's conversation; its answer writes the record like every other ask.
+    const joining = ['approve', 'decline'].includes(body?.action) ? (await options.relanControl({ action: 'status' }).catch(() => null))?.enrollments?.find(entry => entry.id === body.id) : null;
+    const result = await options.relanControl(body);
+    if (joining) await recordQuietly(domain, answerRecord({ kind: 'join', ask: joining, decision: body.action }));
+    return { status: 200, body: result };
   }
   if (route.handler === 'plan') {
     const calls = { list: () => listPlans(domain, numbers(query)), read: () => readPlan(domain, params.planId), create: () => createPlan(domain, body),
       edit: () => editPlan(domain, params.planId, body), start: () => startPlan(domain, params.planId, body) };
-    return { status: route.collection === 'create' ? 201 : route.collection === 'start' ? 202 : 200, body: await calls[route.collection]() };
+    const result = await calls[route.collection]();
+    if (route.collection === 'start') await recordQuietly(domain, answerRecord({ kind: 'plan', ask: await readPlan(domain, params.planId).catch(() => ({ id: params.planId, title: '' })), decision: 'run' }));
+    return { status: route.collection === 'create' ? 201 : route.collection === 'start' ? 202 : 200, body: result };
   }
   if (route.handler === 'run') return { status: route.collection === 'control' ? 202 : 200, body: await (route.collection === 'read'
     ? readRun(domain, params.runId) : route.collection === 'log' ? readRunLog(domain, params.runId, numbers(query)) : controlRun(domain, params.runId, body)) };
+  // The folded process of each turn of an owned session (B21b): effort, time, thinking, tools run and files changed.
+  if (route.handler === 'sessionTurns') {
+    const paging = { ...numbers(query), limit: Math.min(Number(query.limit ?? 50), 100) };
+    // A plan's session reports its work as plan steps; it has no folded turns of its own.
+    const plan = await import('./runs.mjs').then(module => module.planBindingForSession(domain, params.sessionId)).catch(error => { if (durableFileFailure(error)) throw error; return null; });
+    const none = { status: 200, body: { items: [], total: 0, nextCursor: null, truncated: false } };
+    if (plan) return none;
+    let page;
+    try { page = await readSessionActivity(domain, params.sessionId, 'turns', paging); }
+    catch (error) {
+      if (!['session_not_found', 'context_unavailable'].includes(error?.code)) throw error;
+      await readSessionWork(domain, params.sessionId, { limit: 1 }).catch(() => { throw error; });
+      return none;
+    }
+    return { status: 200, body: { ...page, items: page.items.map(item => ({ id: item.id, sequence: item.sequence, at: item.at, ...item.turn })) } };
+  }
+  if (route.handler === 'check') {
+    if (route.collection === 'protocols') return { status: 200, body: { protocols: protocolIndex(await readProtocols(domain)) } };
+    const calls = { list: () => readChecks(domain, query), start: () => startCheck(domain, decodeId(params.unitId), body ?? {}), run: () => runChecked(domain, params.checkId, body),
+      decline: () => declineOffer(domain, params.checkId), stop: () => stopCheck(domain, params.checkId), rerun: () => rerunProtocol(domain, params.checkId, body), seen: () => markSeen(domain, params.checkId) };
+    return { status: route.collection === 'start' ? 201 : 200, body: await calls[route.collection]() };
+  }
+  if (route.handler === 'callOffWaiting') return { status: 200, body: await callOffWriterWait(domain, decodeId(params.unitId)) };
+  if (route.handler === 'workCopies') {
+    if (route.collection === 'git') return { status: 200, body: await detectGit(domain) };
+    if (route.collection === 'stopWaiting') return { status: 200, body: await stopWriterWait(domain, decodeId(params.unitId)) };
+    return { status: 200, body: await readCopiesOf(domain, typeof query.unitId === 'string' ? query.unitId : '') };
+  }
   if (route.handler === 'planWork') {
     const transcript = route.template.endsWith('/transcript');
     const page = { ...numbers(query), limit: Math.min(Number(query.limit ?? 50), 100) };
@@ -1548,7 +1862,10 @@ async function invoke(route, scope) {
       unlink: () => removeClusterLink(domain, params.clusterId, body), answer: () => answerDiscoveryOffer(domain, params.offerId, body),
       git: () => readClusterGit(domain, params.clusterId, query), changes: () => readClusterChanges(domain, params.clusterId, numbers(query)),
       editor: () => openClusterEditor(domain, params.clusterId, body) };
-    return { status: ['create', 'link'].includes(route.collection) ? 201 : route.collection === 'editor' ? 202 : 200, body: await calls[route.collection]() };
+    const result = await calls[route.collection]();
+    if (route.collection === 'answer') await recordQuietly(domain, answerRecord({ kind: 'offer', ask: { shape: 'pick', title: 'Repositories found on this device', machine: domain.paths.machine },
+      decision: body?.confirmed === true ? 'add' : 'dismiss', text: Array.isArray(body?.repositoryIds) && body.confirmed === true ? String(body.repositoryIds.length) : null }));
+    return { status: ['create', 'link'].includes(route.collection) ? 201 : route.collection === 'editor' ? 202 : 200, body: result };
   }
   if (route.handler === 'addition') {
     if (route.collection === 'list') return { status: 200, body: await readAdditions(domain, query.machine ?? domain.paths.machine) };
@@ -1573,7 +1890,15 @@ async function invoke(route, scope) {
   if (route.template === '/units/:unitId/approval-grants') return { status: 200, body: await listGrants(domain, params.unitId, query) };
   if (route.template === '/grant-revocations/:requestId') return { status: 200, body: await readRevocation(domain, params.requestId) };
   if (route.template === '/session-requests/:requestId') return { status: 200, body: projectSessionRequest(await readStartRequest(domain, params.requestId)) };
-  if (route.handler === 'view') return { status: 200, body: await readProjection(domain, numbers(query)) };
+  if (route.handler === 'view') {
+    const view = await readProjection(domain, numbers(query));
+    // A computer put out of the network answers no more: its sessions show away on this one at once.
+    if (options.relanControl && view?.machines) {
+      const relan = await options.relanControl({ action: 'status' }).catch(() => null);
+      if (relan?.out?.length) return { status: 200, body: { ...view, machines: markPutOut(view.machines, relan) } };
+    }
+    return { status: 200, body: view };
+  }
   if (route.handler === 'canvas') {
     const collection = route.collection, id = params.cardId ?? params.canvasGroupId ?? params.connectionId;
     if (route.method === 'GET') {
@@ -1596,14 +1921,23 @@ async function invoke(route, scope) {
   if (route.handler === 'listGroups') return { status: 200, body: await listGroups(domain, numbers(query)) };
   if (route.handler === 'createGroup') return { status: 201, body: await createGroup(domain, body) };
   if (route.handler === 'patchGroup') return { status: 200, body: await patchGroup(domain, params.groupId, body) };
+  if (route.handler === 'deleteGroup') return { status: 200, body: await deleteGroup(domain, params.groupId, body) };
+  if (route.handler === 'deleteUnit') return { status: 200, body: await deleteUnit(domain, params.unitId, body) };
+  if (route.handler === 'restoreGroup') return { status: 200, body: await restoreGroup(domain, params.groupId, body) };
   if (route.handler === 'removeGroup') return { status: 200, body: await removeGroup(domain, params.groupId, body) };
   if (route.handler === 'undoChange') return { status: 200, body: await undoChange(domain, params.changeId) };
+  if (route.handler === 'listParts') return { status: 200, body: await listParts(domain, params.chatId) };
+  if (route.handler === 'startOver') return { status: 201, body: await startOver(domain, params.chatId, body) };
+  if (route.handler === 'restorePart') return { status: 200, body: await restorePart(domain, params.chatId, params.partId, body) };
   if (route.template === '/sync' && route.method === 'GET') return { status: 200, body: await readSync(domain) };
   if (route.handler === 'collection') {
     const next = numbers(query);
     if (params.chatId) next.chatId = params.chatId;
     if (route.template.startsWith('/mailboxes/:unitId')) next.mailboxId = params.unitId;
-    return { status: 200, body: await readCollection(domain, route.collection, next) };
+    const page = await readCollection(domain, route.collection, next);
+    // Reverse the mailbox response after pagination to preserve existing cursors.
+    if (next.mailboxId) page.items.reverse();
+    return { status: 200, body: page };
   }
   if (route.handler === 'detail') {
     const detailId = route.template.endsWith('/:messageId') ? params.messageId : (params.taskId ?? params.approvalId ?? params.requestId ?? params.chatId ?? params.unitId ?? params.messageId);
@@ -1615,6 +1949,12 @@ async function invoke(route, scope) {
   if (route.handler === 'layout') return { status: 200, body: await readDetail(domain, 'layout') };
   if (route.handler === 'machineSettings') return { status: 200, body: await readMachineSettings(domain, query.machine ?? domain.paths.machine, route.collection) };
   if (route.handler === 'accounts') return { status: 200, body: route.collection === 'read' ? await readAccountsPanel(domain) : await changeAccounts(domain, route.collection, body) };
+  if (route.handler === 'keys') {
+    if (route.collection === 'read') return { status: 200, body: await readKeysPanel(domain) };
+    return { status: route.collection === 'add' || route.collection === 'import' ? 201 : 200, body: await changeKeys(domain, route.collection, body, params.keyId ?? null) };
+  }
+  if (route.handler === 'local') return { status: 200, body: route.collection === 'read' ? await readLocalPanel(domain) : route.collection === 'install' ? await installLocal(domain, params.program, body) : await changeLocal(domain, params.program, body) };
+  if (route.handler === 'localModels') return { status: 200, body: route.collection === 'list' ? await readLocalModels(domain, query) : await changeLocalModel(domain, route.collection, body, params) };
   if (route.handler === 'contentSettings') return { status: 200, body: await readContent(domain) };
   if (route.handler === 'writeContent') return { status: 200, body: await writeContent(domain, body) };
   if (route.handler === 'settingsMutation') return mutateMachineSettings(domain, route.collection, body, params.client ?? params.permissionId ?? params.projectId ?? null);
@@ -1638,6 +1978,8 @@ async function invoke(route, scope) {
     return { status: 201, body: created.unit };
   }
   if (route.handler === 'setUnitRunsIn') return { status: 200, body: (await setUnitRunsIn(domain, params.unitId, body)).unit };
+  if (route.handler === 'setUnitFolders') return { status: 200, body: (await setUnitFolders(domain, params.unitId, body)).unit };
+  if (route.handler === 'restoreUnit') { const done = await restoreUnit(domain, params.unitId, body); return { status: 200, body: { ...done.unit, restored: done.restored } }; }
   if (route.handler === 'createUnit') {
     const created = await createUnit(domain, body);
     return { status: 201, body: created.unit };
@@ -1654,16 +1996,25 @@ async function invoke(route, scope) {
     if (queued.request.targetMachine === domain.paths.machine) consumeStart(domain, queued.request.id).then((outcome) => {
       domain.bus?.emit({ name: 'session.request.changed', unitId: queued.request.unitId, data: projectSessionRequest(outcome) });
     }).catch(async () => {
-      const outcome = await readStartRequest(domain, queued.request.id, { readOnly: true }).catch(() => null);
+      const outcome = await readStartRequest(domain, queued.request.id, { readOnly: true }).catch(error => { if (durableFileFailure(error)) throw error; return null; });
       if (outcome) domain.bus?.emit({ name: 'session.request.changed', unitId: queued.request.unitId, data: projectSessionRequest(outcome) });
     });
     return { status: 202, body: projectSessionRequest(queued) };
   }
   if (route.handler === 'stopSession') {
+    // The person's Stop on a waiting agent's session also calls its wait off (4-03h), first, so the end of the session cannot let it go on.
+    // From the desktop and from the phone alike (Executor, G2 follow-up).
+    if (body?.confirmed === true && ['desktop', 'phone'].includes(domain.principal?.audience)) await callOffWaitOfSession(domain, params.sessionId);
     const stopped = await stopSession(domain, params.sessionId, body ?? {});
     return { status: 202, body: { sessionId: stopped.sessionId, state: 'stopping' } };
   }
   if (route.handler === 'stopSessionStep') return { status: 200, body: await stopSessionStep(domain, params.sessionId) };
+  if (route.handler === 'keepWaiting') return { status: 200, body: await keepWaiting(domain, params.sessionId) };
+  if (route.handler === 'readStopAll') return { status: 200, body: await readStopAll(domain) };
+  if (route.handler === 'stopAll') return { status: 200, body: await stopAllSessions(domain, body ?? {}) };
+  if (route.handler === 'resumeAll') return { status: 200, body: await resumeAllSessions(domain, body ?? {}) };
+  if (route.handler === 'limitWait') return { status: 200, body: await waitForReset(domain, params.unitId, body ?? {}) };
+  if (route.handler === 'cancelLimitWait') return { status: 200, body: await cancelLimitWait(domain, params.unitId) };
   if (route.handler === 'readContext') return { status: 200, body: await readContext(domain, params.sessionId) };
   if (route.handler === 'sessionCheckout') return { status: 200, body: await readSessionCheckout(domain, params.sessionId) };
   if (route.handler === 'renewContext') {
@@ -1691,7 +2042,18 @@ async function invoke(route, scope) {
     return { status: 201, body: { message: sent.message, notifications: sent.notifications.map(({ unitId, state }) => ({ unitId, state })) } };
   }
   if (route.handler === 'readChat') return { status: 200, body: await readChat(domain, params.chatId, body ?? {}) };
+  // A room (B21d): its leader, its members and its rounds; the leader passing the word on a message.
+  if (route.handler === 'readRoom') return { status: 200, body: await import('./rooms.mjs').then(module => module.readRoom(domain, params.chatId)) };
+  if (route.handler === 'passWord') return { status: 200, body: await import('./rooms.mjs').then(module => module.passWord(domain, params.chatId, params.messageId, body)) };
   if (route.handler === 'postChatAsset') return { status: 201, body: await postChatAsset(domain, params.chatId, body) };
+  if (route.handler === 'mintWidgetFrame') return { status: 200, body: await mintWidgetFrame(domain, params.chatId, params.assetId) };
+  if (route.handler === 'widgetPackage') {
+    const exported = await exportWidgetPackage(domain, params.chatId, params.assetId);
+    return { status: 200, raw: exported.bytes, type: 'application/zip', headers: { 'content-disposition': `attachment; filename="${exported.name}"` } };
+  }
+  if (route.handler === 'listWidgetGrants') return { status: 200, body: await listWidgetGrants(domain) };
+  if (route.handler === 'putWidgetGrant') return { status: 200, body: await putWidgetGrant(domain, params.hash, body) };
+  if (route.handler === 'deleteWidgetGrant') return { status: 200, body: await deleteWidgetGrant(domain, params.hash) };
   if (route.handler === 'chatAsset') {
     const asset = await readChatAsset(domain, params.chatId, params.assetId);
     return { status: 200, raw: asset.bytes, type: asset.type, etag: asset.revision };
@@ -1713,8 +2075,10 @@ async function invoke(route, scope) {
   }
   if (route.handler === 'answerApproval') {
     const answered = await answerApproval(domain, params.approvalId, body);
+    if (answered.approval) await recordQuietly(domain, answerRecord({ kind: 'approval', ask: answered.approval, decision: body.decision }));
     return { status: answered.status === 202 ? 202 : 200, body: { approval: answered.approval, answerId: answered.answerId ?? null } };
   }
+  if (route.handler === 'restoreGrant') return { status: 200, body: await restoreGrant(domain, params.unitId, params.grantId, body ?? {}) };
   if (route.handler === 'revokeGrant') {
     const revoked = await revokeGrant(domain, params.unitId, params.grantId, body ?? {});
     const { status, ...payload } = revoked;
@@ -1723,17 +2087,14 @@ async function invoke(route, scope) {
   if (route.handler === 'changeStatus') {
     const operation = credential.audience === 'phone' ? (body.status === 'done' ? 'task.accept' : 'task.send-back') : 'task.status';
     void operation;
+    const before = ['done', 'open'].includes(body?.status) ? await loadTask(domain, params.taskId).catch(error => { if (durableFileFailure(error)) throw error; return null; }) : null;
     const changed = await changeStatus(domain, params.taskId, body);
+    if (before?.status === 'review') await recordQuietly(domain, answerRecord({ kind: 'review', ask: { ...before, machine: domain.paths.machine }, decision: body.status, text: body.note ?? null }));
     return { status: 200, body: { task: changed.task, changeId: changed.changeId } };
   }
   if (route.handler === 'undoStatus') {
     const undone = await undoStatus(domain, params.taskId, body);
     return { status: 200, body: { task: undone.task, changeId: undone.changeId, undoOf: undone.undoOf } };
-  }
-  if (route.handler === 'home') {
-    if (body.enabled === true) return { status: 201, body: await openHome(homeState, body) };
-    if (body.enabled === false) return { status: 200, body: await closeHome(homeState) };
-    throw new CoreError(422, 'invalid_body', 'Home control needs enabled.');
   }
   if (route.handler === 'patchSettings') {
     await patchSettings(domain, body);
@@ -1809,11 +2170,15 @@ async function rememberHome(memory, credential, req, relative, body, requestId, 
 async function mutate(options, credential, req, relative, body, requestId, eventCursor, run, domain) {
   const key = headerOne(req, 'idempotency-key');
   if (!isUuid(key)) throw new CoreError(400, 'idempotency_required', 'Idempotency-Key must be a UUID.');
+  // Delete for good leaves nothing that names what it deleted, the receipt of the call included: it keeps the route with the id
+  // hashed and two words of the answer.
+  const forever = /^\/(units|groups)\/([^/]+)\/permanent$/.exec(relative);
   const outcome = await withReceipt(options.store, {
     principal: options.receiptPrincipals?.get(credential.token) ?? credential.token,
     key,
     method: req.method,
-    path: relative,
+    path: forever ? `/${forever[1]}/${hashText(forever[2]).slice(0, 32)}/permanent` : relative,
+    ...(forever ? { responseFields: ['deleted', 'undoable'] } : {}),
     body,
     requestId,
     eventCursor,
@@ -1867,9 +2232,13 @@ async function runAuth(route, scope) {
       },
     };
   }
-  if (route.handler === 'authHome') {
-    if (scope.listener.kind !== 'lan') throw new CoreError(403, 'forbidden', 'Home exchange is only available on the home network.');
-    return { status: 200, body: await exchange(scope.homeState, scope.body, scope.peer) };
+  if (route.handler === 'authPhone') {
+    if (scope.listener.kind !== 'lan') throw new CoreError(403, 'forbidden', 'A phone asks to connect only on the home network.');
+    const input = scope.body ?? {}, peer = scope.peer ?? 'unknown';
+    if (input.action === 'ask') return { status: 201, body: { ...askPhone(scope.homeState, { userAgent: scope.userAgent, peer }), host: scope.options.paths?.machine ?? null } };
+    if (input.action === 'poll') return { status: 200, body: pollPhone(scope.homeState, input, peer) };
+    if (input.action === 'cancel') return { status: 200, body: cancelPhone(scope.homeState, input, peer) };
+    throw new CoreError(422, 'invalid_body', 'A phone asks, polls or cancels.');
   }
   scope.credentials.revoke(scope.credential.token);
   if (scope.watch) disposeViewer(scope.watch, scope.credential.token);
@@ -2031,7 +2400,7 @@ function contentType(name) {
 }
 
 function csp(ancestors, recoveryOrigin) {
-  return `default-src 'self'; script-src 'self' data:; worker-src 'self'; frame-src blob:; img-src 'self' blob:; style-src 'self'; connect-src 'self'${recoveryOrigin ? ` ${recoveryOrigin}` : ''}; object-src 'none'; base-uri 'none'; frame-ancestors ${ancestors}`;
+  return `default-src 'self'; script-src 'self' data:; worker-src 'self'; frame-src blob: 'self'; img-src 'self' blob:; style-src 'self'; connect-src 'self'${recoveryOrigin ? ` ${recoveryOrigin}` : ''}; object-src 'none'; base-uri 'none'; frame-ancestors ${ancestors}`;
 }
 
 function decodeStatic(name) {

@@ -5,7 +5,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { createPlan, readPlan, editPlan, startPlan, listPlans, resolvePlan } from '../engine/service/plans.mjs';
+import { createPlan, readPlan, editPlan, startPlan, listPlans, resolvePlan, planFile, planRevision } from '../engine/service/plans.mjs';
 import { createCluster } from '../engine/service/clusters.mjs';
 import { createNativeAdapter } from '../engine/service/adapters.mjs';
 import { createUnit } from '../engine/service/units.mjs';
@@ -332,4 +332,26 @@ test('Run refuses a plan task whose file no longer names its assignee instead of
   await assert.rejects(startPlan(state.context, edited.id, { confirmed: true, expectedRevision: edited.revision }), { code: 'invalid_plan' });
   assert.equal(state.launches.length, 0); assert.ok((await readFile(file, 'utf8')).includes(`to-id: ${lead.id}`));
   assert.equal((await readPlan(state.context, edited.id)).approved, false);
+});
+
+test('any number of plans returns a valid first page, and its cursor stays bounded and pages the whole list', async t => {
+  const fixture = await makeCoreFixture(); t.after(() => dispose(fixture));
+  const context = { paths: fixture.paths, store: fixture.store, now: () => fixture.clock.now, principal: { audience: 'desktop', unitId: 'root:master' } };
+  const store = async (id, title) => { const file = planFile(context, id); await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, JSON.stringify(planRevision({ format: 'hivem1nd-plan-v1', id, title }))); };
+  const ids = Array.from({ length: 60 }, () => randomUUID());
+  for (const [index, id] of ids.entries()) await store(id, `Plan ${index}`);
+  const first = await listPlans(context, { limit: 1 });
+  assert.equal(first.total, 60);
+  assert.equal(first.items.length, 1);
+  assert.ok(first.nextCursor.length <= 1024);
+  const seen = [];
+  for (let page = await listPlans(context, { limit: 7 }); ; page = await listPlans(context, { limit: 7, cursor: page.nextCursor })) {
+    seen.push(...page.items.map(item => item.id));
+    assert.ok((page.nextCursor ?? '').length <= 1024);
+    if (!page.nextCursor) break;
+  }
+  assert.deepEqual(seen.sort(), [...ids].sort());
+  await store(ids[0], 'Renamed plan');
+  await assert.rejects(listPlans(context, { limit: 1, cursor: first.nextCursor }), { status: 409, code: 'cursor_expired' });
+  await assert.rejects(listPlans(context, { limit: 1, cursor: first.nextCursor, q: 'plan' }), { status: 400, code: 'invalid_cursor' });
 });

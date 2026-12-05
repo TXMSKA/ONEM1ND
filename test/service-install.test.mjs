@@ -305,23 +305,22 @@ test('the real wizard retries only service startup and opens its authenticated v
     assert.equal(response.status, 200, `${route} status`);
     return (await response.json()).data;
   };
-  const initial = await call('step');
-  assert.equal(initial.id, 'install');
-  assert.equal(initial.number, 1);
-  assert.equal(initial.total, 4);
-  const location = await call('answer', { values: {} });
+  // Since B12 the wizard server always runs the one-screen install (gui/server.mjs:176; task 070 plan-amendment-1.md item 1):
+  // the folder is step 1 of 2 with no welcome screen before it, and the progress and ready screens are step 2 (engine/setup.mjs:332-334).
+  const location = await call('step');
   assert.equal(location.id, 'location');
-  assert.equal(location.number, 2);
+  assert.equal(location.number, 1);
+  assert.equal(location.total, 2);
   const service = await call('answer', { values: { mindPath: mind } });
   assert.equal(service.id, 'service');
-  assert.equal(service.number, 3);
+  assert.equal(service.number, 2);
   assert.equal(service.back, false);
   const first = await call('install', { confirm: true, conflicts: {} });
   assert.equal(first.completed, false);
   assert.equal(first.service.phase, 'start');
   const pending = await call('step');
   assert.equal(pending.id, 'service');
-  assert.equal(pending.number, 3);
+  assert.equal(pending.number, 2);
   assert.equal(pending.done, false);
   assert.match(pending.failure.headline, /could not complete the start phase/);
   assert.equal(pending.failure.headline, first.service.error);
@@ -338,7 +337,7 @@ test('the real wizard retries only service startup and opens its authenticated v
   assert.equal(finished.completed, true);
   const ready = await call('step');
   assert.equal(ready.id, 'ready');
-  assert.equal(ready.number, 4);
+  assert.equal(ready.number, 2);
   assert.equal(ready.done, true);
   assert.equal(ready.back, false);
   assert.equal(starts, 2);
@@ -368,7 +367,7 @@ test('the real wizard retries only service startup and opens its authenticated v
   for (let index = 0; index < 2; index += 1) {
     const step = await call('step', undefined, resumedServer);
     assert.equal(step.id, 'ready');
-    assert.equal(step.number, 4);
+    assert.equal(step.number, 2);
     assert.equal(step.done, true);
   }
   assert.deepEqual(resumedOpened, []);
@@ -390,7 +389,7 @@ test('the real wizard retries only service startup and opens its authenticated v
   assert.equal(commands.length, registered);
   assert.equal((await stat(path.join(mind, 'rules.md'))).mtimeMs, before.mtimeMs);
   assert.equal((await stat(configFile)).mtimeMs, configBefore.mtimeMs);
-  assert.equal(await readFile(path.join(mind, 'user', 'VERSION'), 'utf8'), 'onem1nd 1.0.0-beta.1\n');
+  assert.equal(await readFile(path.join(mind, 'user', 'VERSION'), 'utf8'), 'onem1nd 1.0.0\n');
   const progressFile = path.join(mind, '.migration', 'migration-3.0.0.json');
   const progress = await readFile(progressFile).catch(error => { if (error?.code === 'ENOENT') return null; throw error; });
   await mkdir(path.dirname(progressFile), { recursive: true });
@@ -1471,4 +1470,21 @@ test('CI pins action commits and the install policy ignores scripts', async () =
 test('a browser reference built at runtime names no packaged file', () => {
   const text = 'const html = `<script type="module" src="${dataUrl(script)}"></script>`;' + '<img src="./mark.svg"><link href="./styles.css">';
   assert.deepEqual(browserReferences(text), ['mark.svg', 'styles.css']);
+});
+
+test('every legacy origin kind configures one service with one mirror and no second folder', async t => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const { normalizeNetworkSettings } = await import('../engine/service/network-settings.mjs');
+  const mirror = path.resolve(fixture.paths.cosmic, 'onem1nd-origin', fixture.paths.mindKey);
+  const chosen = path.join(fixture.root, 'OneDrive', 'mind');
+  for (const [kind, originPath, expected] of [['folder', undefined, mirror], ['onedrive', undefined, mirror], ['relan', undefined, mirror],
+    ['relay-plus', undefined, mirror], ['folder', chosen, chosen]]) {
+    const configured = await configureOwnedService({ platform: fixture.platform, mindPath: fixture.paths.mind, cosmicPath: fixture.paths.cosmic,
+      hostname: fixture.machine, originKind: kind, ...(originPath ? { originPath } : {}) });
+    const settings = normalizeNetworkSettings(configured.state.configBody, { platform: fixture.platform });
+    assert.deepEqual({ kind: settings.kind, mirror: settings.mirror, medium: settings.medium, alwaysOn: settings.alwaysOn },
+      { kind, mirror: expected, medium: null, alwaysOn: true }, `${kind} ${originPath ?? 'default'}`);
+    assert.equal(configured.state.configBody.origin.kind, kind, 'the configuration keeps the kind it was written with');
+  }
 });

@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises';
+import { listDurableDirectory } from '../relan/durable-files.mjs';
 import path from 'node:path';
 import { CoreError, parseUnitId, unitStatePath } from './identity.mjs';
 import { readBytes } from './store.mjs';
@@ -7,7 +7,7 @@ import { readBytes } from './store.mjs';
 // is not another agent: it is skipped when its base file sits beside it and the suffix names a machine of this M1ND.
 export async function machineNames(mind) {
   const names = new Set();
-  for (const entry of await readdir(path.join(mind, 'user', 'machines'), { withFileTypes: true }).catch(() => [])) {
+  for (const entry of await listDurableDirectory(path.join(mind, 'user', 'machines'), { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith('.md')) names.add(entry.name.slice(0, -3).toLowerCase());
   }
   return names;
@@ -117,6 +117,5 @@ export async function readUnitStates(context) {
 }
 
 async function entries(directory) {
-  try { return await readdir(directory, { withFileTypes: true }); }
-  catch (error) { if (error?.code === 'ENOENT') return []; throw error; }
+  return await listDurableDirectory(directory, { withFileTypes: true });
 }

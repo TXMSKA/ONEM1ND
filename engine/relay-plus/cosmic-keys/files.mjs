@@ -1,8 +1,11 @@
 // Adapted from @txmska/cosmic 0.1.0; retain its shared-store wire format and lock protocol.
-import { randomUUID } from "node:crypto";
-import * as fs from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { readDurableFile, removeDurableFile, writeDurableFile } from "../../relan/durable-files.mjs";
+import { assertNoLinks } from "../../service/paths.mjs";
+export { writeDurableFile as writeAtomic };
 
 export class CosmicError extends Error {
   code;
@@ -17,54 +20,51 @@ function hasCode(error, code) {
   return typeof error === "object" && error !== null && "code" in error && error.code === code;
 }
 
-async function unlink(file) {
-  try {
-    await fs.unlink(file);
-  } catch (error) {
-    if (!hasCode(error, "ENOENT")) throw error;
-  }
+async function readOwner(lock) {
+  let modified;
+  const bytes = await readDurableFile(lock, { validate(info) { modified = info.mtimeMs; } });
+  if (bytes === null) return null;
+  let owner;
+  try { owner = JSON.parse(bytes.toString("utf8")); }
+  catch { /* An older writer may have left an incomplete owner record. */ }
+  return { at: Number.isFinite(owner?.at) ? owner.at : modified, pid: owner?.pid };
 }
 
-export async function writeAtomic(file, text) {
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const temp = file + "." + process.pid + "." + randomUUID() + ".tmp";
-  try {
-    await fs.writeFile(temp, text);
-    for (let retry = 0;; retry++) {
-      try {
-        await fs.rename(temp, file);
-        return;
-      } catch (error) {
-        if (process.platform !== "win32" || retry >= 5 ||
-          !["EPERM", "EACCES", "EBUSY"].some(code => hasCode(error, code))) throw error;
-        await delay(20);
-      }
-    }
-  } catch (error) {
-    await fs.unlink(temp).catch(() => {});
-    throw error;
-  }
+function reclaimable(owner, options) {
+  if (!owner || options.now() - owner.at <= options.staleMs) return false;
+  if (!Number.isInteger(owner.pid) || owner.pid <= 0) return true;
+  try { process.kill(owner.pid, 0); }
+  catch (error) { return hasCode(error, "ESRCH"); }
+  return false;
 }
 
-// Two waiters can judge the same lock stale at once. Renaming it aside is atomic, so only one of them removes it;
-// if the renamed file is not the stale lock that was read, another waiter already replaced it, so it goes back.
-async function takeOver(lock, seen) {
-  const aside = lock + "." + randomUUID() + ".stale";
+async function takeOver(lock, options) {
+  // A kernel-backed guard serializes recovery and is released if the reclaimer exits.
+  // Checking again under the guard keeps a delayed contender from removing a successor.
+  const directory = await realpath(path.dirname(lock));
+  const absolute = path.join(directory, path.basename(lock));
+  const key = absolute.normalize("NFC").toLowerCase();
+  const digest = createHash("sha256").update(key).digest("hex");
+  const guardDirectory = path.basename(directory).toLowerCase() === ".cosmic-recovery"
+    ? ".cosmic-recovery-alt" : ".cosmic-recovery";
+  const guard = path.join(path.dirname(directory), guardDirectory, digest + ".sqlite");
+  await assertNoLinks(guard);
+  await mkdir(path.dirname(guard), { recursive: true, mode: 0o700 });
+  await assertNoLinks(guard);
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(guard);
   try {
-    await fs.rename(lock, aside);
-  } catch (error) {
-    if (hasCode(error, "ENOENT")) return;
-    throw error;
-  }
-  const moved = await fs.readFile(aside, "utf8").catch(() => seen);
-  if (moved !== seen) {
-    try {
-      await fs.link(aside, lock);
-    } catch (error) {
-      if (!hasCode(error, "EEXIST")) throw error;
+    try { db.exec("BEGIN EXCLUSIVE"); }
+    catch (error) {
+      if (error.errcode === 5) return false; // SQLITE_BUSY
+      throw error;
     }
-  }
-  await unlink(aside);
+    const owner = await readOwner(lock);
+    if (owner === null) return true;
+    if (!reclaimable(owner, options)) return false;
+    await removeDurableFile(lock);
+    return true;
+  } finally { db.close(); }
 }
 
 export async function withLock(
@@ -75,55 +75,33 @@ export async function withLock(
 ) {
   const extension = path.extname(file);
   const lock = (extension ? file.slice(0, -extension.length) : file) + ".lock";
-  await fs.mkdir(path.dirname(file), { recursive: true });
   const started = options.now();
   for (;;) {
-    let handle;
-    try {
-      handle = await fs.open(lock, "wx");
-    } catch (error) {
-      if (!hasCode(error, "EEXIST")) throw error;
-      let stale = false;
-      try {
-        let value, seen = "";
-        try {
-          seen = await fs.readFile(lock, "utf8");
-          value = JSON.parse(seen);
-        } catch (error) {
-          if (hasCode(error, "ENOENT")) continue;
-          stale = options.now() - (await fs.stat(lock)).mtimeMs > options.staleMs;
-        }
-        if (typeof value === "object" && value !== null && "at" in value && typeof value.at === "number") {
-          stale = options.now() - value.at > options.staleMs;
-        }
-        if (stale) {
-          await takeOver(lock, seen);
-          continue;
-        }
-      } catch (error) {
-        if (hasCode(error, "ENOENT")) continue;
-        throw error;
-      }
+    const owner = await readOwner(lock);
+    if (owner !== null) {
+      if (reclaimable(owner, options) && await takeOver(lock, options)) continue;
       if (options.now() - started >= options.waitMs) throw new CosmicError("locked");
       await delay(options.pollMs);
       continue;
     }
-    let failed = false;
-    const mine = JSON.stringify({ writer, pid: process.pid, at: options.now(), token: randomUUID() });
+    const mine = Buffer.from(JSON.stringify({ writer, pid: process.pid, at: options.now(), token: randomUUID() }));
     try {
-      try {
-        await handle.writeFile(mine);
-      } finally {
-        await handle.close();
-      }
+      // Publish the complete owner in one step so a paused creator always has a visible PID.
+      await writeDurableFile(lock, mine, { exclusive: true });
+    } catch (error) {
+      if (!hasCode(error, "EEXIST")) throw error;
+      if (options.now() - started >= options.waitMs) throw new CosmicError("locked");
+      continue;
+    }
+    let failed = false;
+    try {
       return await run();
     } catch (error) {
       failed = true;
       throw error;
     } finally {
       try {
-        // A holder that outlived staleMs may have been taken over; it must not remove the new holder's lock.
-        if (await fs.readFile(lock, "utf8").catch(() => "") === mine) await unlink(lock);
+        if ((await readDurableFile(lock))?.equals(mine)) await removeDurableFile(lock);
       } catch (error) {
         if (!failed) throw error;
       }

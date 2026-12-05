@@ -150,7 +150,10 @@ export async function loadAll(list, generation = list.generation) {
   do {
     const result = await loadNext(list, generation);
     if (result?.stale) return result;
-    if (list.status === "error") return result;
+    if (list.status === "error") {
+      if (generation === list.generation) list.onUpdate?.();
+      return result;
+    }
     guard += 1;
     // Every page is shown as it arrives; the last one is announced below.
     if (list.nextCursor && generation === list.generation) list.onUpdate?.();

@@ -29,8 +29,7 @@ const LEASE_RENEW_MS = 5000;
 // Another machine reads the note from the synced policy, so it is written rarely; three missed notes mean the worker is gone.
 const WORKER_NOTE_MS = 60_000;
 const WORKER_NOTE_STALE_MS = 3 * WORKER_NOTE_MS;
-// A file problem that clears by itself, such as a record OneDrive is still syncing, is retried on the next polls; a worker
-// ends for one only when it has lasted this many polls in a row and this long.
+// A brief registration gap can clear on its own. Only confirmed absences count toward ending the worker.
 const GLITCH_POLLS = 10;
 const GLITCH_MS = 30_000;
 // After the fast retries a wake that never reached the host is tried again on a slower schedule while the worker runs and the
@@ -269,13 +268,15 @@ function policyWindow(options, now) {
 
 const SAFE_ERROR_CODES = new Set([
   'WAKE_ERROR', 'WAKE_WORKER_ERROR', 'WAKE_STORE_BUSY', 'WAKE_STORE_LIMIT', 'WAKE_POLICY_INVALID',
+  'WAKE_READ_SKIPPED',
   'WAKE_REGISTRATION_MISSING', 'WAKE_AMBIGUOUS_BINDING', 'INBOX_ERROR', 'MESSAGE_TOO_LARGE',
   'MALFORMED_MESSAGE', 'MALFORMED_RECORD', 'UNSAFE_PATH', 'UNSAFE_SYMLINK', 'NOT_FOUND', 'ENOENT', 'EPERM',
   'SINK_NOT_SUBMITTED', 'SINK_AMBIGUOUS', 'SINK_TIMEOUT',
 ]);
 
 // The ends a restart can cure: a record that stayed busy, locked or cut short longer than the glitch bound.
-const LAPSE_CODES = new Set(['WAKE_ERROR', 'WAKE_WORKER_ERROR', 'WAKE_STORE_BUSY', 'WAKE_POLICY_INVALID', 'MALFORMED_RECORD', 'UNSAFE_PATH', 'EPERM']);
+const LAPSE_CODES = new Set(['WAKE_ERROR', 'WAKE_WORKER_ERROR', 'WAKE_STORE_BUSY', 'WAKE_READ_SKIPPED', 'WAKE_POLICY_INVALID', 'MALFORMED_RECORD', 'UNSAFE_PATH', 'EPERM']);
+const completeRead = { requireComplete: true };
 
 function stableCode(value, fallback = 'WAKE_ERROR') { return SAFE_ERROR_CODES.has(value) ? value : fallback; }
 
@@ -359,6 +360,19 @@ function validStoredPolicy(policy, binding, key) {
   return true;
 }
 
+function validSourcePolicy({ key, value }) {
+  if (!plainObject(value.binding) || !['nativeSessionId', 'client', 'machine'].every(field => typeof value.binding[field] === 'string')) return false;
+  if (value.kind !== 'relay-run-wake') return typeof value.binding.unit === 'string' && validStoredPolicy(value, value.binding, key);
+  return value.key === key && typeof value.actorId === 'string' && value.actorId.length > 0
+    && ['coordinator', 'planner', 'builder', 'reviewer'].includes(value.role)
+    && plainObject(value.runs) && Object.values(value.runs).every(run => plainObject(run)
+      && typeof run.hostSessionId === 'string' && Number.isFinite(run.expiresAt)) && plainObject(value.deliveries)
+    && Number.isInteger(value.wakeCount) && Number.isInteger(value.maxHandoffs) && Number.isInteger(value.maxDailyHandoffs)
+    && (value.day === undefined || plainObject(value.day) && typeof value.day.date === 'string' && Number.isInteger(value.day.count));
+}
+
+const completePolicies = { ...completeRead, validate: validSourcePolicy };
+
 async function waitBounded(promise, timeoutMs, signal, sinkController) {
   if (signal?.aborted) return { status: 'cancelled' };
   let timer;
@@ -375,7 +389,7 @@ async function waitBounded(promise, timeoutMs, signal, sinkController) {
 
 export async function createRelayWakeController(options = {}) {
   if (!plainObject(options)) throw wakeError('WAKE_INVALID_OPTIONS', 'Wake controller options must be an object.');
-  const allowed = ['mindPath', 'hostname', 'clock', 'sink', 'pollIntervalMs', 'retryPolicy', 'adapters'];
+  const allowed = ['mindPath', 'hostname', 'localDirectory', 'aclRunner', 'clock', 'sink', 'pollIntervalMs', 'retryPolicy', 'adapters'];
   const unknown = Object.keys(options).find((key) => !allowed.includes(key));
   if (unknown) throw wakeError('WAKE_INVALID_OPTIONS', `Wake controller does not accept ${unknown}.`);
   if (typeof options.mindPath !== 'string' || !options.mindPath.trim()) throw wakeError('WAKE_INVALID_OPTIONS', 'mindPath is required.');
@@ -390,7 +404,7 @@ export async function createRelayWakeController(options = {}) {
   if (retry.leaseMs <= LEASE_RENEW_MS + retry.sinkTimeoutMs) throw wakeError('WAKE_INVALID_RETRY_POLICY', 'leaseMs must exceed the 5 second renewal interval plus sinkTimeoutMs.');
   const clock = options.clock ?? makeDefaultClock();
   if (typeof clock?.now !== 'function' || typeof clock?.sleep !== 'function') throw wakeError('WAKE_INVALID_CLOCK', 'clock requires now() and sleep(ms, signal).');
-  const persistence = await createRelayWakePersistence({ mindPath: options.mindPath, hostname });
+  const persistence = await createRelayWakePersistence({ mindPath: options.mindPath, hostname, localDirectory: options.localDirectory, aclRunner: options.aclRunner });
   const workers = new Map();
   const starting = new Set();
   // The workers that ended because a file stayed unreadable, not because they were stopped, their consent ended or their chat's
@@ -403,7 +417,7 @@ export async function createRelayWakeController(options = {}) {
   function lapsedWorkers() { return [...lapses.values()]; }
   async function bindingInbox(binding) {
     const registration = await registered(binding);
-    const scoped = await createRelay({ mindPath: options.mindPath, hostname, scopeLock: true, pinnedRegistration: registration });
+    const scoped = await createRelay({ mindPath: options.mindPath, hostname, localDirectory: options.localDirectory, aclRunner: options.aclRunner, scopeLock: true, pinnedRegistration: registration });
     return scoped.inbox({ limit: MAX_INBOX_MESSAGES });
   }
 
@@ -413,62 +427,76 @@ export async function createRelayWakeController(options = {}) {
     return persistence.withLock(`actor-submit-${key}`, operation);
   }
   async function registered(binding) {
-    const current = await persistence.resolveBinding(binding);
+    const current = await persistence.resolveBinding(binding, completeRead);
     if (!current) throw wakeError('WAKE_REGISTRATION_MISSING', 'No current Relay registration matches this exact wake binding.');
     return current;
   }
-  async function canonicalBinding(binding) {
+  async function canonicalBinding(binding, requireComplete = true) {
     if (binding.unitId) return binding;
     if (binding.machine === hostname) {
-      const registration = await persistence.resolveBinding(binding);
+      const registration = await persistence.resolveBinding(binding, { requireComplete });
       if (registration) return makeBinding({ ...binding, unitId: registration.unitId });
     }
-    const legacy = await persistence.read('policies', legacyHash(binding));
+    const legacy = await persistence.read('policies', legacyHash(binding), requireComplete);
     if (legacy?.binding?.unitId && expectedPolicy(legacy, binding, legacyHash(binding))) {
       return makeBinding({ ...binding, unitId: legacy.binding.unitId }, { remote: true });
     }
-    const matches = (await persistence.list('policies')).filter(({ value }) => expectedPolicy(value, binding, value.key) && value.binding.unitId);
+    const matches = (await persistence.list('policies', requireComplete ? completePolicies : undefined)).filter(({ value }) => expectedPolicy(value, binding, value.key) && value.binding.unitId);
     const ids = new Set(matches.map(({ value }) => value.binding.unitId));
     if (ids.size > 1) throw wakeError('WAKE_AMBIGUOUS_BINDING', 'The legacy wake binding names more than one canonical unit.');
     return ids.size ? makeBinding({ ...binding, unitId: [...ids][0] }, { remote: true }) : binding;
   }
-  function aliasKeys(binding) { return [...new Set([bindingHash(binding), legacyHash(binding)])].sort(); }
   function withAliasLocks(binding, prefix, operation) {
-    const keys = aliasKeys(binding);
+    const bindings = Array.isArray(binding) ? binding : [binding];
+    const keys = [...new Set(bindings.flatMap(item => [bindingHash(item), legacyHash(item)]))].sort();
     const lock = index => index === keys.length ? operation() : persistence.withLock(`${prefix}-${keys[index]}`, () => lock(index + 1));
     return lock(0);
   }
-  async function readAlias(binding, key, legacy = false) {
-    const record = await persistence.read('policies', key);
+  async function readAlias(binding, key, legacy, requireComplete) {
+    const record = await persistence.read('policies', key, requireComplete);
     if (record === null) return null;
     if (legacy && record.binding?.unitId && binding.unitId && record.binding.unitId !== binding.unitId) return null;
     if (!validStoredPolicy(record, binding, key)) throw wakeError('WAKE_POLICY_INVALID', 'The stored wake policy is malformed or does not match its binding.');
     return record;
   }
-  async function readAliases(binding, key) {
-    const canonical = await readAlias(binding, key);
+  async function readAliases(binding, key, requireComplete = true) {
+    const canonical = await readAlias(binding, key, false, requireComplete);
     const oldKey = legacyHash(binding);
-    const legacy = oldKey === key ? null : await readAlias(binding, oldKey, true);
+    const legacy = oldKey === key ? null : await readAlias(binding, oldKey, true, requireComplete);
     let merged = mergeAliases(canonical, legacy, binding, key);
-    const leases = binding.machine === hostname ? await persistence.read('run-leases', key) : null;
+    const leases = binding.machine === hostname ? await readRunLeases(key, requireComplete) : null;
     const until = Math.max(0, ...Object.values(leases?.runs ?? {}).map(run => run.expiresAt));
-    if (!merged && until > nowMs(clock)) merged = await persistence.read('run-policies', key);
+    if (!merged && until > nowMs(clock)) {
+      merged = await persistence.read('run-policies', key, requireComplete);
+      if (requireComplete && merged !== null && !validStoredPolicy(merged, binding, key)) {
+        throw wakeError('WAKE_POLICY_INVALID', 'The stored run policy is malformed or does not match its binding.');
+      }
+    }
     if (merged && until > nowMs(clock)) merged = { ...merged, runLeaseUntil: until };
     if (merged && binding.unitId) {
-      const sources = (await persistence.list('run-policies')).map(item => item.value).filter(policy => policy.kind === 'relay-run-wake'
+      const sources = (await persistence.list('run-policies', requireComplete ? completePolicies : undefined)).map(item => item.value).filter(policy => policy.kind === 'relay-run-wake'
         && policy.binding.unitId === binding.unitId && policy.binding.client === binding.client && policy.binding.machine === binding.machine);
       const used = sources.sort((a,b) => dayCount(b, nowMs(clock)) - dayCount(a, nowMs(clock)))[0];
       if (used && dayCount(used, nowMs(clock)) > dayCount(merged, nowMs(clock))) merged = { ...merged, day: used.day };
     }
     return { canonical, legacy, merged };
   }
-  async function readPolicy(binding, key) { return (await readAliases(binding, key)).merged; }
-  async function writeAliases(binding, key, next, legacy) {
+  async function readPolicy(binding, key, requireComplete) { return (await readAliases(binding, key, requireComplete)).merged; }
+  async function readRunLeases(key, requireComplete = true) {
+    const leases = await persistence.read('run-leases', key, requireComplete);
+    if (requireComplete && leases !== null && (!plainObject(leases.binding) || bindingHash(leases.binding) !== key
+      || !plainObject(leases.runs) || !Object.values(leases.runs).every(run => plainObject(run)
+        && run.role === 'coordinator' && typeof run.hostSessionId === 'string' && Number.isFinite(run.expiresAt)))) {
+      throw wakeError('WAKE_READ_SKIPPED', 'The run lease could not be read completely.');
+    }
+    return leases;
+  }
+  async function writeAliases(binding, key, next, legacy, explicitConsent = false) {
     const { runLeaseUntil, ...stored } = next;
-    const ordinary = await persistence.read('policies', key);
-    if (!ordinary && await persistence.read('run-policies', key)) { await persistence.write('run-policies', key, stored); return; }
-    await persistence.write('policies', key, stored);
-    if (legacy) await persistence.write('policies', legacyHash(binding), { ...stored, key: legacyHash(binding) });
+    const ordinary = await persistence.read('policies', key, true);
+    if (!ordinary && await persistence.read('run-policies', key, true)) { await persistence.write('run-policies', key, stored); return; }
+    await persistence.write('policies', key, stored, explicitConsent);
+    if (legacy) await persistence.write('policies', legacyHash(binding), { ...stored, key: legacyHash(binding) }, explicitConsent);
   }
   async function adopt(bindingValue) {
     const binding = await canonicalBinding(makeBinding(bindingValue));
@@ -481,20 +509,30 @@ export async function createRelayWakeController(options = {}) {
       return merged;
     });
   }
-  async function mutatePolicy(binding, key, update) {
+  async function mutatePolicy(binding, key, update, explicitConsent = false) {
     return withAliasLocks(binding, 'policy', async () => {
       const { legacy, merged } = await readAliases(binding, key);
       const next = await update(merged);
       if (next == null) return next;
-      await writeAliases(binding, key, next, legacy);
+      await writeAliases(binding, key, next, legacy, explicitConsent);
       return next;
     });
   }
-  async function readWorker(key) { return persistence.read('workers', key); }
+  async function readWorker(key, requireComplete = false) {
+    const lease = await persistence.read('workers', key, requireComplete);
+    if (requireComplete && lease !== null && (lease.kind !== 'relay-wake-worker' || lease.key !== key || lease.machine !== hostname
+      || typeof lease.ownerId !== 'string' || !lease.ownerId || !Number.isInteger(lease.pid) || lease.pid <= 0
+      || lease.generation !== null && (typeof lease.generation !== 'string' || !lease.generation)
+      || typeof lease.heartbeatAt !== 'string' || !Number.isFinite(Date.parse(lease.heartbeatAt)) || !Number.isFinite(lease.expiresAt))) {
+      throw wakeError('WAKE_READ_SKIPPED', 'The worker lease could not be read completely.');
+    }
+    return lease;
+  }
   async function mutateWorker(key, update) {
     return persistence.withLock(`worker-${key}`, async () => {
-      const current = await readWorker(key);
+      const current = await readWorker(key, true);
       const next = await update(current);
+      if (next === current) return current;
       if (next === null) await persistence.remove('workers', key);
       else await persistence.write('workers', key, next);
       return next;
@@ -506,9 +544,9 @@ export async function createRelayWakeController(options = {}) {
     return activityObservation(registration?.activity, registration?.activityObservedAt, now);
   }
   async function inspect(binding) {
-    binding = await canonicalBinding(binding);
+    binding = await canonicalBinding(binding, false);
     const key = bindingHash(binding);
-    const policy = await readPolicy(binding, key);
+    const policy = await readPolicy(binding, key, false);
     let registration = null;
     try { registration = await persistence.resolveBinding(binding); }
     catch (error) { if (error.code !== 'WAKE_AMBIGUOUS_BINDING') throw error; }
@@ -596,8 +634,7 @@ export async function createRelayWakeController(options = {}) {
     // another session of the unit starts the daily cap again.
     const today = localDate(nowMs(clock));
     let day = null;
-    let others = [];
-    try { others = await persistence.list('policies'); } catch { /* the consent's own earlier count still carries */ }
+    const others = await persistence.list('policies', completePolicies);
     for (const { value } of others) {
       const other = value?.binding;
       if (value?.kind === 'relay-wake-policy' && plainObject(other) && other.machine === binding.machine && other.client === binding.client
@@ -613,7 +650,7 @@ export async function createRelayWakeController(options = {}) {
         Object.entries(previous?.deliveries ?? {}).filter(([, entry]) => ['submitted', 'ambiguous', 'attempting'].includes(entry.state))
           .map(([id, entry]) => [id, entry.state === 'attempting'
             ? { ...entry, state: 'ambiguous', ambiguousAt: iso(nowMs(clock)), reason: 'worker-restarted-during-submit' } : entry])) };
-    });
+    }, true);
     const worker = workers.get(key);
     if (worker && worker.generation !== policy.generation) await worker.stop('policy-replaced');
     return inspect(binding);
@@ -628,7 +665,7 @@ export async function createRelayWakeController(options = {}) {
   async function takeOver(bindingValue) {
     const binding = await canonicalBinding(makeBinding(bindingValue));
     await registered(binding);
-    const newest = await persistence.latestUnitRegistration({ unit: binding.unit, unitId: binding.unitId, client: binding.client, machine: binding.machine });
+    const newest = await persistence.latestUnitRegistration({ unit: binding.unit, unitId: binding.unitId, client: binding.client, machine: binding.machine }, completeRead);
     if (!newest || newest.nativeSessionId !== binding.nativeSessionId) return null;
     const lock = createHash('sha256').update(JSON.stringify([binding.unitId, binding.client, binding.machine])).digest('hex');
     const moved = await persistence.withLock(`takeover-${lock}`, async () => {
@@ -638,12 +675,12 @@ export async function createRelayWakeController(options = {}) {
       const lost = supersededPolicy(current);
       if (current && !lost && !freshPolicy(current, now)) return null;
       const earlier = new Map();
-      for (const { value } of await persistence.list('policies')) {
+      for (const { value } of await persistence.list('policies', completePolicies)) {
         if (value?.kind !== 'relay-wake-policy' || value.binding?.machine !== hostname || value.binding.client !== binding.client
           || value.binding.nativeSessionId === binding.nativeSessionId) continue;
         const other = await canonicalBinding(makeBinding(value.binding));
         if (other.unitId !== binding.unitId) continue;
-        if (!await persistence.resolveBinding(other)) continue;
+        if (!await persistence.resolveBinding(other, completeRead)) continue;
         const policy = await readPolicy(other, bindingHash(other));
         if (policy?.runLeaseUntil > now) continue;
         if (freshPolicy(policy, now) && policy.wakeCount < policy.maxHandoffs) earlier.set(bindingHash(other), { policy, binding: other });
@@ -654,7 +691,6 @@ export async function createRelayWakeController(options = {}) {
         const next = { ...policy, binding, key, generation: lost ? randomUUID() : current?.generation ?? randomUUID() };
         transferred = mergeAliases(transferred, next, binding, key);
       }
-      for (const { binding: other } of earlier.values()) workers.get(bindingHash(other))?.stop('superseded');
       await mutatePolicy(binding, key, previous => supersededPolicy(previous) ? transferred : mergeAliases(previous, transferred, binding, key));
       for (const { binding: other } of earlier.values()) await disablePolicy(other, 'superseded', { wait: false });
       return inspect(binding);
@@ -753,7 +789,7 @@ export async function createRelayWakeController(options = {}) {
       return {
         renewed: next.startedAt === iso(now),
         notice: `Relay wake for ${binding.unit} reached its limit of ${dailyCap(next)} wakes for ${next.day.date}, so new messages do not wake this chat until ${iso(nextLocalMidnight(now))}, `
-          + 'midnight on this machine, when it resumes by itself. Activity of the chat and a new attach do not lift the limit before then.',
+          + 'midnight on this device, when it resumes by itself. Activity of the chat and a new attach do not lift the limit before then.',
       };
     }
     if (stored.endNoticeAt) return quiet;
@@ -799,7 +835,7 @@ export async function createRelayWakeController(options = {}) {
         const policy = await readPolicy(binding, key);
         const now = nowMs(clock);
         if (!freshPolicy(policy, now) || policy.wakeCount >= policy.maxHandoffs || dayCapped(policy, now)) return null;
-        const registration = await persistence.resolveBinding(binding);
+        const registration = await persistence.resolveBinding(binding, completeRead);
         // The consent names the unit and the native session id; a chat that registers again gets a new record id.
         if (!registration) return null;
         if (generationId && policy.cursorStop?.generationId === generationId && policy.cursorStop.loopCount === loopCount) return null;
@@ -832,7 +868,7 @@ export async function createRelayWakeController(options = {}) {
     const key = bindingHash(binding);
     let policy;
     // A record that OneDrive is still syncing, or one that is cut short, is skipped as unreadable instead of failing the hook.
-    try { policy = await readPolicy(binding, key); }
+    try { policy = await readPolicy(binding, key, false); }
     catch (error) { if (['MALFORMED_RECORD', 'WAKE_POLICY_INVALID'].includes(error?.code) || isTransientFsError(error)) return null; throw error; }
     return policy?.enabled === true && expectedPolicy(policy, binding, key) && freshPolicy(policy, nowMs(clock)) ? binding : null;
   }
@@ -846,7 +882,7 @@ export async function createRelayWakeController(options = {}) {
       if (policy?.kind !== 'relay-wake-policy' || policy.enabled !== true || !policy.binding
         || policy.binding.machine !== hostname || !freshPolicy(policy, now)) continue;
       try {
-        const binding = await canonicalBinding(makeBinding(policy.binding));
+        const binding = await canonicalBinding(makeBinding(policy.binding), false);
         const key = bindingHash(binding);
         if (seen.has(key)) continue;
         seen.add(key);
@@ -935,10 +971,10 @@ export async function createRelayWakeController(options = {}) {
 
     async function leaseAcquire() {
       return withAliasLocks(binding, 'worker', async () => {
-        const oldWorker = key === legacyHash(binding) ? null : await readWorker(legacyHash(binding));
+        const oldWorker = key === legacyHash(binding) ? null : await readWorker(legacyHash(binding), true);
         const now = nowMs(clock);
         if (oldWorker && oldWorker.expiresAt > now && await isProcessAlive(oldWorker.pid)) return oldWorker;
-        const current = await readWorker(key);
+        const current = await readWorker(key, true);
         if (current && current.ownerId !== ownerId && current.expiresAt > now && await isProcessAlive(current.pid)) return current;
         const next = { kind: 'relay-wake-worker', key, ownerId, pid: process.pid, machine: hostname, generation: activeGeneration, heartbeatAt: iso(now), expiresAt: now + retry.leaseMs };
         await persistence.write('workers', key, next);
@@ -969,7 +1005,7 @@ export async function createRelayWakeController(options = {}) {
     // newest registration, whose own worker wakes it, and this worker ends instead of waking a session that is gone.
     async function superseded(registration) {
       if ((await readPolicy(binding, key))?.runLeaseUntil > nowMs(clock)) return false;
-      const newest = await persistence.latestUnitRegistration({ unit: binding.unit, unitId: binding.unitId, client: binding.client, machine: binding.machine });
+      const newest = await persistence.latestUnitRegistration({ unit: binding.unit, unitId: binding.unitId, client: binding.client, machine: binding.machine }, completeRead);
       if (!newest || newest.nativeSessionId === binding.nativeSessionId || newest.registeredAt <= registration.registeredAt) return false;
       try {
         return Boolean(await takeOver({ unit: newest.unit, unitId: newest.unitId, nativeSessionId: newest.nativeSessionId, client: binding.client, machine: binding.machine }));
@@ -1115,14 +1151,14 @@ export async function createRelayWakeController(options = {}) {
       const probe = validOutcome.status === 'not_submitted' && ids.every((id) => settled[id]?.slow > 0);
       if (validOutcome.status === 'submitted') {
         for (const id of ids) settled[id] = { ...settled[id], state: 'submitted', submittedAt: iso(settledAt) };
-      } else if (validOutcome.status === 'ambiguous') {
+      } else if (validOutcome.status === 'ambiguous' && safeReason !== 'SINK_TIMEOUT') { // A timed-out wake is tried again (R4): a pointer given twice only points at what is unread.
         for (const id of ids) settled[id] = { ...settled[id], state: 'ambiguous', ambiguousAt: iso(settledAt), reason: safeReason };
       } else {
         for (const id of ids) {
           const entry = settled[id];
           if ((entry?.attempts ?? 0) >= retry.maxAttempts) {
             const slow = entry.slow ?? 0;
-            if (slow < SLOW_RETRIES) settled[id] = { ...entry, state: 'not_submitted', slow: slow + 1, retryAt: iso(settledAt + Math.min(SLOW_RETRY_MAX_MS, SLOW_RETRY_MS * 2 ** slow)), reason: safeReason };
+            if (slow < SLOW_RETRIES && safeReason !== 'SINK_TIMEOUT') settled[id] = { ...entry, state: 'not_submitted', slow: slow + 1, retryAt: iso(settledAt + Math.min(SLOW_RETRY_MAX_MS, SLOW_RETRY_MS * 2 ** slow)), reason: safeReason };
             else settled[id] = { ...entry, state: 'failed', failedAt: iso(settledAt), reason: safeReason };
           } else settled[id] = { ...entry, state: 'not_submitted', retryAt: iso(settledAt + Math.min(retry.maxDelayMs, retry.baseDelayMs * 2 ** Math.max(0, (entry?.attempts ?? 1) - 1))), reason: safeReason };
         }
@@ -1146,7 +1182,7 @@ export async function createRelayWakeController(options = {}) {
       const now = nowMs(clock);
       if (!expectedPolicy(policy, binding, key) || !freshPolicy(policy, now)) return policy?.pausedReason ?? (policy?.enabled ? 'expired' : 'disabled');
       if (policy.generation !== activeGeneration) return 'policy-replaced';
-      const registration = await persistence.resolveBinding(binding);
+      const registration = await persistence.resolveBinding(binding, completeRead);
       if (!registration) return 'registration-lost';
       if (!await renewLease(now)) return 'lease-lost';
       if (notedAt === null || now - notedAt >= WORKER_NOTE_MS) {
@@ -1160,7 +1196,7 @@ export async function createRelayWakeController(options = {}) {
       }
       let inbox;
       try { inbox = await bindingInbox(binding); }
-      catch (error) { return absorbError(error, 'INBOX_ERROR', policy.generation); }
+      catch (error) { if (error?.code === 'WAKE_READ_SKIPPED') throw error; return absorbError(error, 'INBOX_ERROR', policy.generation); }
       if (controller.signal.aborted) return stopReason ?? 'stopped';
       const messages = inbox.messages.filter((message) => typeof message.id === 'string' && message.id.length <= 180);
       policy = await readPolicy(binding, key);
@@ -1208,7 +1244,7 @@ export async function createRelayWakeController(options = {}) {
           resolveReady({ state: terminal, ownsLease: false });
           return;
         }
-        const registration = await persistence.resolveBinding(binding);
+        const registration = await persistence.resolveBinding(binding, completeRead);
         if (!registration) { terminal = 'registration-lost'; resolveReady({ state: terminal, ownsLease: false }); return; }
         await persistence.removeLegacy().catch(() => {});
         const handoffDeadline = nowMs(clock) + retry.leaseMs;
@@ -1240,27 +1276,26 @@ export async function createRelayWakeController(options = {}) {
         if (controller.signal.aborted) { terminal = stopReason ?? 'stopped'; resolveReady({ state: terminal, ownsLease: false }); return; }
         leasedAt = nowMs(clock);
         resolveReady({ state: 'running', ownsLease: true });
-        let glitchPolls = 0;
-        let glitchSince = 0;
+        let missingPolls = 0;
+        let missingSince = 0;
         while (!controller.signal.aborted) {
-          let glitch = null;
           try { terminal = await iteration(); }
           catch (error) {
-            // A record that OneDrive is still syncing fails one read, not the worker; the next poll retries it within the error budget.
-            if (!isFileGlitch(error)) throw error;
-            glitch = stableCode(error.code, 'WAKE_WORKER_ERROR');
-            terminal = await absorbError(error, 'WAKE_STORE_BUSY', activeGeneration);
+            terminal = 'continue';
+            if (!isSkippedPolicyRead(error)) {
+              if (!isFileGlitch(error)) throw error;
+              terminal = await absorbError(error, 'WAKE_STORE_BUSY', activeGeneration);
+            }
+            if (terminal === 'continue') await renewLease(nowMs(clock)).catch(() => {});
           }
-          // Routes or a state file that are empty or missing for a moment make the registration look gone; only a loss that stays ends the worker.
-          if (terminal === 'registration-lost') { glitch = terminal; terminal = 'continue'; }
-          if (glitch) {
+          if (terminal === 'registration-lost') {
             const at = nowMs(clock);
-            if (glitchPolls === 0) glitchSince = at;
-            glitchPolls += 1;
-            if (terminal === 'continue' && glitchPolls >= GLITCH_POLLS && at - glitchSince >= GLITCH_MS) terminal = glitch;
-            // The lease still has to be renewed while the poll cannot get past the problem.
-            else if (terminal === 'continue') await renewLease(at).catch(() => {});
-          } else glitchPolls = 0;
+            if (missingPolls === 0) missingSince = at;
+            missingPolls += 1;
+            if (missingPolls >= GLITCH_POLLS && at - missingSince >= GLITCH_MS) break;
+            terminal = 'continue';
+            await renewLease(at).catch(() => {});
+          } else missingPolls = 0;
           if (terminal !== 'continue') break;
           await clock.sleep(pollIntervalMs, controller.signal);
         }
@@ -1287,33 +1322,43 @@ export async function createRelayWakeController(options = {}) {
     if (role !== 'coordinator' || typeof runId !== 'string' || !/^[a-f0-9-]{36}$/i.test(runId) || typeof hostSessionId !== 'string' || !hostSessionId) throw wakeError('WAKE_INVALID_BINDING', 'A run lease requires its verified coordinator conversation.');
     let binding = await canonicalBinding(makeBinding(bindingValue));
     const registration = await registered(binding);
-    const newest = await persistence.latestUnitRegistration({ unit: binding.unit, unitId: binding.unitId, client: binding.client, machine: binding.machine });
+    const newest = await persistence.latestUnitRegistration({ unit: binding.unit, unitId: binding.unitId, client: binding.client, machine: binding.machine }, completeRead);
     if (newest && newest.nativeSessionId !== binding.nativeSessionId && newest.hostSessionId === hostSessionId) {
       const previousKey = bindingHash(binding), nextBinding = { ...binding, nativeSessionId: newest.nativeSessionId }, nextKey = bindingHash(nextBinding);
-      const leases = await persistence.read('run-leases', previousKey);
-      if (leases && Object.values(leases.runs).every(run => run.hostSessionId === hostSessionId)) {
-        const source = await readPolicy(binding, previousKey), destination = await readPolicy(nextBinding, nextKey);
-        if (source && (!destination || destination.enabled)) {
-          const moved = { ...source, binding: nextBinding, key: nextKey };
-          delete moved.runLeaseUntil;
+      const locks = [previousKey, nextKey].sort();
+      const moved = await persistence.withLock(`run-${locks[0]}`, () => persistence.withLock(`run-${locks[1]}`, async () => {
+        const leases = await readRunLeases(previousKey);
+        if (!leases || !Object.values(leases.runs).every(run => run.hostSessionId === hostSessionId)) return false;
+        const destinationLeases = await readRunLeases(nextKey);
+        if (destinationLeases && !Object.values(destinationLeases.runs).every(run => run.hostSessionId === hostSessionId)) return false;
+        await persistence.read('run-policies', nextKey, true);
+        return withAliasLocks([binding, nextBinding], 'policy', async () => {
+          const source = await readPolicy(binding, previousKey);
+          const { canonical, legacy, merged: destination } = await readAliases(nextBinding, nextKey);
+          if (!source || destination && !destination.enabled) return false;
+          const transferred = { ...source, binding: nextBinding, key: nextKey };
+          delete transferred.runLeaseUntil;
           // Carry unanswered wakes, daily counters and all pointer identities with the approved conversation.
-          const combined = destination ? mergeAliases(destination, moved, nextBinding, nextKey) : moved;
-          if (await persistence.read('policies', nextKey)) await writeAliases(nextBinding, nextKey, combined, null);
+          const combined = destination ? mergeAliases(destination, transferred, nextBinding, nextKey) : transferred;
+          if (canonical || legacy) await writeAliases(nextBinding, nextKey, combined, legacy);
           else await persistence.write('run-policies', nextKey, combined);
-          await persistence.write('run-leases', nextKey, leases);
-          await persistence.remove('run-leases', previousKey); await stop(binding);
-          binding = nextBinding;
-        }
-      }
+          const runs = { ...destinationLeases?.runs };
+          for (const [id, run] of Object.entries(leases.runs)) if (!runs[id] || runs[id].expiresAt < run.expiresAt) runs[id] = run;
+          await persistence.write('run-leases', nextKey, { binding: nextBinding, runs });
+          await persistence.remove('run-leases', previousKey);
+          return true;
+        });
+      }));
+      if (moved) { await stop(binding); binding = nextBinding; }
     }
     const key = bindingHash(binding), now = nowMs(clock);
     await persistence.withLock(`run-${key}`, async () => {
-      const leases = await persistence.read('run-leases', key) ?? { binding, runs: {} };
+      const leases = await readRunLeases(key) ?? { binding, runs: {} };
       const previous = leases.runs[runId];
       if (previous && previous.hostSessionId !== hostSessionId) throw wakeError('WAKE_INVALID_BINDING', 'Another role cannot adopt this run lease.');
       if (registration.hostSessionId && registration.hostSessionId !== hostSessionId) throw wakeError('WAKE_INVALID_BINDING', 'The registered conversation does not own this run.');
-      if (!await readPolicy(binding, key) && !await persistence.read('run-policies', key)) {
-        const sources = [...await persistence.list('policies'), ...await persistence.list('run-policies')].map(item => item.value)
+      if (!await readPolicy(binding, key) && !await persistence.read('run-policies', key, true)) {
+        const sources = [...await persistence.list('policies', completePolicies), ...await persistence.list('run-policies', completePolicies)].map(item => item.value)
           .filter(policy => policy.binding?.unitId === binding.unitId && policy.binding.client === binding.client && policy.binding.machine === binding.machine);
         const source = sources.sort((a,b) => dayCount(b, now) - dayCount(a, now))[0];
         await persistence.write('run-policies', key, { kind: 'relay-wake-policy', version: 1, binding, key, generation: randomUUID(), enabled: true,
@@ -1330,33 +1375,64 @@ export async function createRelayWakeController(options = {}) {
     for (const { key, value } of await persistence.list('run-leases')) {
       if (!value.runs?.[runId]) continue;
       await persistence.withLock(`run-${key}`, async () => {
-        const latest = await persistence.read('run-leases', key);
+        const latest = await readRunLeases(key);
         if (!latest?.runs?.[runId]) return;
         delete latest.runs[runId];
         if (Object.keys(latest.runs).length) await persistence.write('run-leases', key, latest);
-        else { await persistence.remove('run-leases', key); if (!freshPolicy(await readPolicy(value.binding, key), nowMs(clock))) await stop(value.binding); }
+        else { await persistence.remove('run-leases', key); if (!freshPolicy(await readPolicy(latest.binding, key), nowMs(clock))) await stop(latest.binding); }
       });
     }
-    for (const { key, value } of await persistence.list('run-policies')) if (value.kind === 'relay-run-wake' && value.runs?.[runId]) {
-      delete value.runs[runId]; await persistence.write('run-policies', key, value);
-      if (!Object.keys(value.runs).length) await workers.get(key)?.stop('run-closed');
+    for (const { key, value } of await persistence.list('run-policies')) {
+      if (value.kind !== 'relay-run-wake' || !Object.hasOwn(value.runs ?? {}, runId) || !validSourcePolicy({ key, value })) continue;
+      const source = { ...value.binding, unit: value.binding.unit ?? value.actorId };
+      let stopped;
+      await withSourceBudget(source, async () => {
+        const latest = await persistence.read('run-policies', key, true);
+        if (latest === null) return;
+        if (latest.kind !== 'relay-run-wake' || !validSourcePolicy({ key, value: latest })
+          || latest.actorId !== value.actorId || latest.role !== value.role || bindingHash(latest.binding) !== bindingHash(value.binding)) {
+          throw wakeError('WAKE_READ_SKIPPED', 'The actor policy could not be read completely.');
+        }
+        if (!Object.hasOwn(latest.runs, runId)) return;
+        delete latest.runs[runId];
+        await persistence.write('run-policies', key, latest);
+        const worker = workers.get(key);
+        if (worker?.runActor) {
+          worker.runs.delete(runId);
+          if (!Object.keys(latest.runs).length) {
+            workers.delete(key);
+            stopped = worker.stop();
+          }
+        }
+      });
+      // A stopped worker can still be waiting to acquire the source lock.
+      await stopped;
     }
   }
   async function maintainActor(binding, actor, io) {
     if (binding.machine !== hostname || !['coordinator', 'planner', 'builder', 'reviewer'].includes(actor.role)
       || typeof actor.actorId !== 'string' || actor.sessionId !== actor.hostSessionId || await io.verify() !== true) throw wakeError('WAKE_INVALID_BINDING', 'The run actor is not owned by this conversation.');
     const key = createHash('sha256').update(JSON.stringify([actor.actorId, actor.role, binding.nativeSessionId, binding.client, hostname])).digest('hex');
-    await withSourceBudget({ ...binding, unit: binding.unit ?? actor.actorId }, async () => {
-      const record = await persistence.read('run-policies', key) ?? { kind: 'relay-run-wake', key, binding, actorId: actor.actorId, role: actor.role,
+    const source = { ...binding, unit: binding.unit ?? actor.actorId };
+    const sourceMatches = policy => policy.binding?.machine === hostname && policy.binding.client === binding.client
+      && (binding.unitId ? policy.binding.unitId === binding.unitId : policy.actorId === actor.actorId && policy.role === actor.role);
+    async function sources() { return [...await persistence.list('policies', completePolicies), ...await persistence.list('run-policies', completePolicies)].filter(item => sourceMatches(item.value)); }
+    await withSourceBudget(source, async () => {
+      await sources();
+      const record = await persistence.read('run-policies', key, true) ?? { kind: 'relay-run-wake', key, binding, actorId: actor.actorId, role: actor.role,
         runs: {}, deliveries: {}, wakeCount: 0, maxHandoffs: DEFAULT_WAKE_HANDOFFS, maxDailyHandoffs: DEFAULT_DAILY_HANDOFFS };
       record.runs[actor.runId] = { hostSessionId: actor.hostSessionId, expiresAt: nowMs(clock) + 900000 };
       await persistence.write('run-policies', key, record);
+      trackActor();
     });
-    const sourceMatches = policy => policy.binding?.machine === hostname && policy.binding.client === binding.client
-      && (binding.unitId ? policy.binding.unitId === binding.unitId : policy.actorId === actor.actorId && policy.role === actor.role);
-    async function sources() { return [...await persistence.list('policies'), ...await persistence.list('run-policies')].filter(item => sourceMatches(item.value)); }
     async function state() {
-      const all = await sources(), now = nowMs(clock), own = await persistence.read('run-policies', key);
+      const all = await sources().catch(error => {
+        if (isSkippedPolicyRead(error) || isFileGlitch(error)) return null;
+        throw error;
+      });
+      if (all === null) return null;
+      const now = nowMs(clock), own = all.find(item => item.key === key && item.value.kind === 'relay-run-wake')?.value;
+      if (!own) return { own: null };
       const cappedAt = Math.min(DEFAULT_DAILY_HANDOFFS, ...all.map(item => dailyCap(item.value)));
       const count = Math.max(0, ...all.map(item => dayCount(item.value, now)));
       const revoked = all.some(item => item.value.kind === 'relay-wake-policy' && item.value.enabled === false && ['manual', 'revoked'].includes(item.value.disabledReason));
@@ -1364,58 +1440,108 @@ export async function createRelayWakeController(options = {}) {
       return { own, all, now, count, cappedAt, pausedReason: revoked ? 'revoked' : exhausted ? 'handoff-budget-exhausted' : null,
         dailyResumesAt: count >= cappedAt ? iso(nextLocalMidnight(now)) : null };
     }
-    if (!workers.has(key)) {
+    function trackActor() {
+      const tracked = { actor, io };
+      const existing = workers.get(key);
+      if (existing) {
+        if (existing.runActor) {
+          existing.runs.set(actor.runId, tracked);
+          existing.revision++;
+        }
+        return;
+      }
       const abort = new AbortController(); let done;
       const handle = { stop: async () => { abort.abort(); await done; } };
-      workers.set(key, { stop: handle.stop, handle, runActor: true });
+      const runs = new Map([[actor.runId, tracked]]);
+      const worker = { stop: handle.stop, handle, runActor: true, runs, revision: 0 };
+      workers.set(key, worker);
       done = (async () => {
         while (!abort.signal.aborted) {
           await clock.sleep(pollIntervalMs, abort.signal);
           if (abort.signal.aborted) break;
+          const { revision } = worker;
           const current = await state();
-          if (!Object.values(current.own.runs).some(run => run.expiresAt > current.now) || await io.verify() !== true) break;
-          if (current.pausedReason || current.dailyResumesAt) continue;
-          for (const pointer of await io.inbox()) {
+          if (!current || worker.revision !== revision) continue;
+          const selectedRuns = [];
+          let skipped = false;
+          for (const [runId, run] of [...runs]) {
             if (abort.signal.aborted) break;
-            const lock = createHash('sha256').update(JSON.stringify([binding.unitId ?? actor.actorId, binding.client, hostname])).digest('hex');
-            await persistence.withLock(`actor-submit-${lock}`, async () => {
-              const latest = await state(), previous = latest.own.deliveries[pointer.deliveryId];
-              if (latest.pausedReason || latest.dailyResumesAt) return;
-              if (previous && ['submitted', 'ambiguous', 'attempting'].includes(previous.state)) { await io.acknowledge(pointer, previous.state === 'submitted' ? 'submitted' : 'ambiguous'); return; }
-              if (previous?.attempts >= retry.maxAttempts || Object.keys(latest.own.deliveries).length >= MAX_DELIVERIES && !previous) return;
-              latest.own.deliveries[pointer.deliveryId] = { state: 'attempting', attempts: (previous?.attempts ?? 0) + 1 };
-              latest.own.wakeCount++; latest.own.day = { date: localDate(latest.now), count: latest.count + 1 };
-              await persistence.write('run-policies', key, latest.own);
-              for (const source of latest.all.filter(item => item.value.kind === 'relay-wake-policy')) {
-                const exact = source.value.binding;
-                await mutatePolicy(exact, bindingHash(exact), policy => policy ? { ...policy, day: latest.own.day, wakeCount: Math.min(policy.maxHandoffs, policy.wakeCount + 1) } : policy);
-              }
-              let outcome;
-              try { outcome = await waitBounded(Promise.resolve(options.sink({ binding: { ...binding, runId: actor.runId, role: actor.role, sessionId: actor.sessionId },
-                messageIds: pointer.messageId ? [pointer.messageId] : [], text: pointer.text, activity: 'idle', urgent: false, signal: abort.signal })), retry.sinkTimeoutMs, abort.signal, abort); }
-              catch { outcome = { status: 'ambiguous' }; }
-              const submitted = outcome?.status === 'submitted', ambiguous = !submitted && outcome?.status !== 'not_submitted';
-              const fresh = await persistence.read('run-policies', key);
-              fresh.deliveries[pointer.deliveryId] = { ...fresh.deliveries[pointer.deliveryId], state: submitted ? 'submitted' : ambiguous ? 'ambiguous' : 'not_submitted' };
-              if (!submitted && !ambiguous) {
-                fresh.wakeCount = Math.max(0, fresh.wakeCount - 1); fresh.day = { ...fresh.day, count: Math.max(0, fresh.day.count - 1) };
-                await persistence.write('run-policies', key, fresh);
+            const lease = current.own?.runs[runId];
+            if (runs.get(runId) !== run || !lease || lease.hostSessionId !== run.actor.hostSessionId || lease.expiresAt <= current.now) continue;
+            let verified;
+            try { verified = await run.io.verify(); }
+            catch { skipped = true; continue; }
+            if (verified === true && runs.get(runId) === run) selectedRuns.push(run);
+          }
+          if (abort.signal.aborted) break;
+          if (!selectedRuns.length) {
+            if (skipped || worker.revision !== revision) continue;
+            break;
+          }
+          if (current.pausedReason === 'revoked') continue;
+          for (const selected of selectedRuns) {
+            if (abort.signal.aborted) break;
+            const { actor, io } = selected;
+            if (runs.get(actor.runId) !== selected) continue;
+            let inbox;
+            try { inbox = await io.inbox(); }
+            catch { continue; }
+            const acknowledge = async (pointer, state) => {
+              try { await io.acknowledge(pointer, state); }
+              catch { /* The saved delivery state lets the next poll retry the acknowledgement. */ }
+            };
+            for (const pointer of inbox) {
+              if (abort.signal.aborted) break;
+              await withSourceBudget(source, async () => {
+                if (abort.signal.aborted || runs.get(actor.runId) !== selected) return;
+                const latest = await state();
+                const lease = latest?.own?.runs[actor.runId];
+                if (!lease || lease.hostSessionId !== actor.hostSessionId || lease.expiresAt <= latest.now || latest.pausedReason === 'revoked') return;
+                const previous = latest.own.deliveries[pointer.deliveryId];
+                if (previous && ['submitted', 'ambiguous', 'attempting'].includes(previous.state)) { await acknowledge(pointer, previous.state === 'submitted' ? 'submitted' : 'ambiguous'); return; }
+                if (latest.pausedReason || latest.dailyResumesAt) return;
+                if (previous?.attempts >= retry.maxAttempts || Object.keys(latest.own.deliveries).length >= MAX_DELIVERIES && !previous) return;
+                latest.own.deliveries[pointer.deliveryId] = { state: 'attempting', attempts: (previous?.attempts ?? 0) + 1 };
+                latest.own.wakeCount++; latest.own.day = { date: localDate(latest.now), count: latest.count + 1 };
+                await persistence.write('run-policies', key, latest.own);
                 for (const source of latest.all.filter(item => item.value.kind === 'relay-wake-policy')) {
                   const exact = source.value.binding;
-                  await mutatePolicy(exact, bindingHash(exact), policy => policy ? { ...policy, day: fresh.day, wakeCount: Math.max(0, policy.wakeCount - 1) } : policy);
+                  await mutatePolicy(exact, bindingHash(exact), policy => policy ? { ...policy, day: latest.own.day, wakeCount: Math.min(policy.maxHandoffs, policy.wakeCount + 1) } : policy);
                 }
-              }
-              await persistence.write('run-policies', key, fresh);
-              if (submitted || ambiguous) await io.acknowledge(pointer, submitted ? 'submitted' : 'ambiguous');
-            });
+                let outcome;
+                try { outcome = await waitBounded(Promise.resolve(options.sink({ binding: { ...binding, runId: actor.runId, role: actor.role, sessionId: actor.sessionId },
+                  messageIds: pointer.messageId ? [pointer.messageId] : [], text: pointer.text, activity: 'idle', urgent: false, signal: abort.signal })), retry.sinkTimeoutMs, abort.signal, abort); }
+                catch { outcome = { status: 'ambiguous' }; }
+                const submitted = outcome?.status === 'submitted', ambiguous = !submitted && outcome?.status !== 'not_submitted';
+                const fresh = await persistence.read('run-policies', key);
+                fresh.deliveries[pointer.deliveryId] = { ...fresh.deliveries[pointer.deliveryId], state: submitted ? 'submitted' : ambiguous ? 'ambiguous' : 'not_submitted' };
+                if (!submitted && !ambiguous) {
+                  fresh.wakeCount = Math.max(0, fresh.wakeCount - 1); fresh.day = { ...fresh.day, count: Math.max(0, fresh.day.count - 1) };
+                  await persistence.write('run-policies', key, fresh);
+                  for (const source of latest.all.filter(item => item.value.kind === 'relay-wake-policy')) {
+                    const exact = source.value.binding;
+                    await mutatePolicy(exact, bindingHash(exact), policy => policy ? { ...policy, day: fresh.day, wakeCount: Math.max(0, policy.wakeCount - 1) } : policy);
+                  }
+                }
+                await persistence.write('run-policies', key, fresh);
+                if (submitted || ambiguous) await acknowledge(pointer, submitted ? 'submitted' : 'ambiguous');
+              });
+            }
           }
         }
       })().catch(() => {}).finally(() => { if (workers.get(key)?.handle === handle) workers.delete(key); });
     }
-    const current = await state(); return { pausedReason: current.pausedReason, dailyResumesAt: current.dailyResumesAt };
+    const current = await state();
+    if (!current?.own) throw wakeError('WAKE_READ_SKIPPED', 'The actor policy could not be read completely.');
+    return { pausedReason: current.pausedReason, dailyResumesAt: current.dailyResumesAt };
   }
   const stopRunActors = () => Promise.all([...workers.values()].filter(worker => worker.runActor).map(worker => worker.stop()));
   return Object.freeze({ adopt, enable, disable, status, start, stop, stopAll, findEnabledBinding, workerStates, lapsedWorkers, observeActivity, endSession, cursorStop, takeOver, touch, resume, renewRunLease, releaseRunLease, maintainActor, stopRunActors });
+}
+
+function isSkippedPolicyRead(error) {
+  return error?.code === 'WAKE_READ_SKIPPED' || error?.code === 'MESSAGE_TOO_LARGE' || error?.code === 'UNSAFE_SYMLINK'
+    || error?.code === 'UNSAFE_PATH' && error.message === 'A Relay message is not a regular file.';
 }
 
 async function isProcessAlive(pid) {

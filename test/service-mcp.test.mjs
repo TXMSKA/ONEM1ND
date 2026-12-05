@@ -79,7 +79,12 @@ test('MCP note reads are actor-bound and expose only attached context until disc
 test('HTTP MCP accepts only the pinned protocol and lists the editor tools', async (t) => {
   const { port, token, desktop } = await boot(t);
   // Editor, session and actor-bound filesystem/Git tools share the pinned protocol.
-  assert.equal(toolSchemas().length, 31);
+  // B21a added ask_person, read_request, ask_status and read_granted (engine/service/mcp.mjs:305-313) and B21d added pass_word for rooms (mcp.mjs:315).
+  // Board change (P18): team_create (6-09a) is the 37th tool.
+  // P20 follow-up: resolve_conflict (E:9.4, the lead of a conflict between two copies) is the 38th tool.
+  // P19: protocol_list, protocol_offer and protocol_report (D9, A:Q19, A:Q20) are the 39th to 41st tools.
+  // P21: browser_open, browser_click, browser_type, browser_console and browser_screenshot (decision 12 addition) are the 42nd to 46th.
+  assert.equal(toolSchemas().length, 46);
   assert.equal(toolSchemas().filter(tool => tool.name.startsWith('plan_')).length, 9);
   assert.equal(toolSchemas().filter((tool) => /^(blueprint|void)_/.test(tool.name)).length, 10);
   assert.deepEqual(Object.keys(toolSchemas().find((tool) => tool.name === 'session_open').inputSchema.properties), ['client', 'machine', 'unitId', 'runMode', 'taskId', 'requestId']);
@@ -112,7 +117,7 @@ test('HTTP MCP accepts only the pinned protocol and lists the editor tools', asy
   });
   assert.equal(ready.json.result.capabilities.tools.listChanged, false);
   assert.equal(ready.json.result.serverInfo.name, 'onem1nd-relay');
-  assert.equal(ready.json.result.serverInfo.version, '1.0.0-beta.1');
+  assert.equal(ready.json.result.serverInfo.version, '1.0.0');
   const ping = await call(port, 'POST', '/mcp', {
     token,
     body: { jsonrpc: '2.0', id: 8, method: 'ping' },
@@ -526,4 +531,41 @@ test('an agent of a project creates a board and a text it can then change, and a
   const refused = await call(6, 'void_create', { title: 'Nowhere', requestId: randomUUID() }, root);
   assert.equal(refused.result.isError, true);
   assert.match(JSON.stringify(refused), /project_required/);
+});
+
+// The defect of the first real run: the service writes the chat message of the tool itself, so no file watcher reports it.
+test('a chat reply sent with the tool is announced to the view', async (t) => {
+  const fixture = await makeCoreFixture();
+  const chatId = randomUUID();
+  const sessionId = uuidV8(['session', fixture.machine, 'cursor', 'native-one', 'root:one']);
+  const registrationId = randomUUID();
+  await mkdir(path.join(fixture.paths.mind, 'user', 'state'), { recursive: true });
+  await writeFile(path.join(fixture.paths.mind, 'user', 'state', 'one.md'), 'unit: one\nunit-id: root:one\nstate: in\nmachine: DESKTOP\n\nReady.\n');
+  await mkdir(path.join(fixture.paths.mind, 'user', 'relay', 'chats', chatId), { recursive: true });
+  await writeFile(path.join(fixture.paths.mind, 'user', 'relay', 'chats', chatId, 'chat.md'),
+    `id: ${chatId}\ntitle: One\nmembers: ["root:one","root:master"]\npinned: false\nlisted: true\ncreated: 2026-10-11T12:00:00.000Z\ncreated-by: root:master\nkind: direct\n`);
+  await mkdir(path.join(fixture.paths.mind, 'user', 'relay', 'sessions'), { recursive: true });
+  await writeFile(path.join(fixture.paths.mind, 'user', 'relay', 'sessions', `${registrationId}.json`), `${JSON.stringify({
+    kind: 'registration', registrationId, instanceId: `service-${fixture.machine}`, sessionId, unit: 'one', unitId: 'root:one', scopeId: 'root',
+    nativeSessionId: 'native-one', client: 'cursor', machine: fixture.machine, registeredAt: '2026-10-11T12:00:00.000Z',
+    activity: 'idle', activityObservedAt: '2026-10-11T12:00:00.000Z', quota: null, quotaObservedAt: null,
+  })}\n`);
+  await mkdir(path.join(fixture.paths.localDirectory, 'session-starts'), { recursive: true });
+  await writeFile(path.join(fixture.paths.localDirectory, 'session-starts', `${randomUUID()}.json`), `${JSON.stringify({ sessionId, pid: 4242 })}\n`);
+  const core = await composeCore({ store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now, projects: [], ownedPids: new Set([4242]),
+    adapters: { cursor: { confirm: proof => proof.unitId === 'root:one' && proof.nativeSessionId === 'native-one' } } });
+  t.after(async () => {
+    await core.http.close();
+    await dispose(fixture);
+  });
+  const token = core.credentials.issue({ audience: 'agent', unitId: 'root:one', sessionId, attached: true, capabilities: ['own'] }).token;
+  const sent = await call(core.http.port, 'POST', '/mcp', {
+    token,
+    headers: { accept: 'application/json, text/event-stream' },
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_message', arguments: { to: `chat:${chatId}`, body: 'ready', requestId: randomUUID() } } },
+  });
+  assert.equal(sent.json.result.isError, false, JSON.stringify(sent.json));
+  const created = fixture.store.events.filter(event => event.name === 'message.created' && event.data.chatId === chatId);
+  assert.deepEqual(created.map(event => [event.data.message.fromId, event.data.message.body]), [['root:one', 'ready']]);
+  assert.equal(fixture.store.events.some(event => event.name === 'chat.changed' && event.data.chat.id === chatId), true);
 });

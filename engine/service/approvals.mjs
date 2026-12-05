@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises';
+import { listDurableDirectory, durableFileFailure, retryDurableOperation, readDurableFile, writeDurableFile } from '../relan/durable-files.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CLIENTS, CoreError, canonicalJson, hashBytes, isUuid, parseTaskId, parseUnitId, replaceHeader, uuidV8, validateName } from './identity.mjs';
@@ -58,13 +58,15 @@ export async function requestApproval(context, input) {
     const id = randomUUID(), requestedAt = stamp(context);
     const request = { format: 'hivem1nd-approval-v1', id, unitId: planActor.actorId, sessionId: planActor.sessionId, chatId: plan.chatId, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
       action: normalized.action, pattern: normalized.pattern, display: input.display, alwaysAllowed: false, desktopOnly: false,
-      operationId: input.operationId ?? null, requestedAt, expiresAt: new Date(context.now() + LIFETIME_MS).toISOString() };
+      operationId: input.operationId ?? null, requestedAt, expiresAt: null };
     const binding = { format: 'hivem1nd-approval-binding-v1', approvalId: id, unitId: planActor.actorId, sessionId: planActor.sessionId, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
       machine: context.paths.machine, runId: planActor.runId, attemptId: planActor.attemptId };
     await commitFiles(context, [entry(context, `user/relay/approvals/${id}/request.json`, null, jsonBytes(request)),
       entry(context, `user/relay/approvals/${id}/binding.json`, null, jsonBytes(binding)),
       entry(context, noticePath(plan.chatId, id), null, noticeBytes(context, { unit: planActor.actorId, id: planActor.actorId }, id, input.display))],
     [ownedEvent(context, { request, binding }, 'approval.requested', projectApproval({ request, binding }))]);
+    sessionCards(context, planActor.sessionId).set(id, request.action);
+    await noteCard(context, id, true);
     arm(context, request); return { status: 202, approval: projectApproval({ request, binding }), prompted: true, allow: false, resumed: false };
   }
   const unitId = context.principal?.unitId;
@@ -97,7 +99,8 @@ export async function requestApproval(context, input) {
     desktopOnly: normalized.desktopOnly,
     operationId: typeof input?.operationId === 'string' ? input.operationId : null,
     requestedAt,
-    expiresAt: new Date(context.now() + LIFETIME_MS).toISOString(),
+    // A card for the person does not expire (D24): the turn stays paused and the card stays in Waiting.
+    expiresAt: null,
   };
   const requestBytes = jsonBytes(request);
   const bindingBytes = jsonBytes({ format: 'hivem1nd-approval-binding-v1', approvalId: id, unitId: parsed.id, sessionId, machine: context.paths.machine }); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -128,6 +131,7 @@ export async function requestApproval(context, input) {
   }, existing ? 'approved' : 'pending');
   const owned = (name) => ownedEvent(context, { request, binding: { machine: context.paths.machine } }, name, approval);
   await commitFiles(context, entries, existing ? [owned('approval.requested'), owned('approval.answered')] : [owned('approval.requested')]);
+  if (!existing) { sessionCards(context, sessionId).set(id, request.action); await noteCard(context, id, true); }
   if (!existing) arm(context, request);
   if (!existing && context.notify) {
     try {
@@ -185,18 +189,25 @@ export async function answerApproval(context, approvalId, input) {
   });
 }
 
+// A page cursor holds a fingerprint of the listed items: it changes when they do and stays bounded however many there are.
+function pageSnapshot(value) { return hashBytes(Buffer.from(canonicalJson(value))); }
+
 export async function listApprovals(context, query = {}) {
   const wanted = query.state ?? 'pending';
+  const needle = query.q ? String(query.q).toLowerCase() : '';
   const items = [];
   for (const id of await approvalIds(context)) {
-    const loaded = await loadApproval(context, id);
+    // A card being written at this moment is not there yet.
+    const loaded = await loadApproval(context, id).catch(error => { if (error?.code === 'approval_not_found') return null; throw error; });
+    if (!loaded) continue;
     const approval = projectApproval(loaded);
     if (query.unitId && approval.unitId !== query.unitId) continue;
     if (wanted !== approval.state) continue;
+    if (needle && ![approval.display, approval.action, approval.unitId].filter(value => typeof value === 'string').join(' ').toLowerCase().includes(needle)) continue;
     items.push(approval);
   }
   items.sort((left, right) => left.id.localeCompare(right.id));
-  return paginate(items, query);
+  return paginate(items, { ...query, filters: { unitId: query.unitId ?? null, state: wanted, q: query.q || null }, snapshot: pageSnapshot(items.map(item => [item.id, item.revision, item.state])) });
 }
 
 export async function readApproval(context, approvalId) {
@@ -217,6 +228,7 @@ export async function requestPlanExtensionApproval(context, run, actor, extensio
   const binding = { format: 'hivem1nd-approval-binding-v1', approvalId: id, unitId: actor.actorId, sessionId: actor.sessionId, machine: run.machine, runId: run.id }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
   await commitFiles({ ...context, receipt: null }, [entry(context, `user/relay/approvals/${id}/request.json`, null, jsonBytes(request)),
     entry(context, `user/relay/approvals/${id}/binding.json`, null, jsonBytes(binding))], [ownedEvent(context, { request, binding }, 'approval.requested', projectApproval({ request, binding }))]);
+  await noteCard(context, id, true);
   return id;
 }
 
@@ -238,8 +250,9 @@ export async function listGrants(context, unitId, query = {}) {
   if (!state) throw new CoreError(404, 'unit_not_found', 'The unit does not exist.');
   const unit = await readDetail(context, 'units', parsed.id);
   const tombstones = await readTombstones(context);
-  const items = unit.approvalGrants.filter(grant => !tombstones.ids.has(grant.id)).map(grant => ({ ...grant, unitId: parsed.id }));
-  return paginate(items, query);
+  const needle = query.q ? String(query.q).toLowerCase() : '';
+  const items = unit.approvalGrants.filter(grant => !tombstones.ids.has(grant.id) && (!needle || `${grant.action} ${canonicalJson(grant.pattern)}`.toLowerCase().includes(needle))).map(grant => ({ ...grant, unitId: parsed.id }));
+  return paginate(items, { ...query, filters: { unitId: parsed.id, q: query.q || null }, snapshot: pageSnapshot(items) });
 }
 
 export async function readRevocation(context, requestId) {
@@ -296,6 +309,50 @@ export async function revokeGrant(context, unitId, grantId, input) {
   return { status: 200, ...applied };
 }
 
+// Undo of Take back (B21c, board frame 13.18): the permission comes back as it was, the same action and pattern, allowed at the
+// same moment by the same person. The taken-back id stays a tombstone that every computer keeps applying, so the permission comes
+// back under a new id. A note kept on this computer makes Undo act once.
+export async function restoreGrant(context, unitId, grantId, input) {
+  assertMaster(context);
+  const parsed = parseUnitId(unitId);
+  return withLocks(context.store, [`grant-undo:${grantId}`], async () => {
+    const state = await readState(context, parsed);
+    if (!state) throw new CoreError(404, 'unit_not_found', 'The unit does not exist.');
+    const ended = (await revocationResults(context)).find((result) => result.unitId === parsed.id && result.grantId === grantId && result.state === 'revoked' && result.grant);
+    if (!ended) throw new CoreError(404, 'grant_not_found', 'No taken-back permission has this id.');
+    const notePath = path.join(context.paths.localDirectory, 'grant-restores', `${String(grantId).replace(/[^A-Za-z0-9-]/g, '_')}.json`);
+    if (await readBytes(context.store, notePath)) throw new CoreError(409, 'grant_restored', 'The permission was already given back.');
+    if (headerValue(state.bytes, 'machine') !== context.paths.machine) throw new CoreError(409, 'remote_session', 'The permission is given back on the computer that runs the agent.');
+    if (revisionOf(state.bytes) !== input?.expectedRevision) throw new CoreError(409, 'revision_conflict', 'The unit changed before the permission was given back.');
+    const tombstones = await readTombstones(context);
+    const id = freshGrantId(tombstones.ids);
+    const { action, pattern, grantedAt, grantedBy } = ended.grant;
+    const grants = grantsOf(state.bytes).filter((grant) => !tombstones.ids.has(grant.id));
+    grants.push({ id, action, pattern, grantedAt, grantedBy });
+    const next = replaceHeader(state.bytes, 'approvals', canonicalJson(grants));
+    const note = { format: 'onem1nd-grant-restore-v1', unitId: parsed.id, grantId, restoredAs: id, by: context.principal?.unitId ?? 'root:master', at: stamp(context) };
+    await commitFiles(context, [
+      { resource: `grant-restore:${grantId}`, recordPath: notePath, beforeRevision: null, afterBytes: jsonBytes(note), private: true },
+      entry(context, state.relative, revisionOf(state.bytes), next),
+    ], [
+      { name: 'approval.grant.changed', data: { unitId: parsed.id, grantId: id, operation: 'granted', revision: hashBytes(next) } },
+      { name: 'unit.changed', data: { unit: { id: parsed.id } } },
+    ]);
+    return { unitId: parsed.id, grantId: id, restoredFrom: grantId, state: 'granted', revision: hashBytes(next) };
+  });
+}
+
+async function revocationResults(context) {
+  const directory = path.join(context.paths.mind, 'user', 'relay', 'grant-revocation-results');
+  const names = (await listDurableDirectory(directory)).filter((name) => name.endsWith('.json'));
+  const results = [];
+  for (const name of names) {
+    try { const value = await readJson(context, `user/relay/grant-revocation-results/${name}`); if (value) results.push(value); }
+    catch (error) { if (durableFileFailure(error)) throw error; /* An invalid result grants nothing. */ }
+  }
+  return results;
+}
+
 export async function consumeRevocations(context) {
   await reconcileGrants(context);
   const results = [];
@@ -310,15 +367,97 @@ export async function consumeRevocations(context) {
   return results;
 }
 
+// The cards a session of this service asked for and nobody has answered, so that closing them reads no other card.
+const openCards = new WeakMap();
+function sessionCards(context, sessionId) {
+  let sessions = openCards.get(context.store);
+  if (!sessions) openCards.set(context.store, sessions = new Map());
+  let cards = sessions.get(sessionId);
+  if (!cards) sessions.set(sessionId, cards = new Map());
+  return cards;
+}
+function forgetCard(context, sessionId, id) {
+  const sessions = openCards.get(context.store), cards = sessions?.get(sessionId);
+  cards?.delete(id);
+  if (cards && !cards.size) sessions.delete(sessionId);
+}
+export const heldSessions = context => openCards.get(context.store)?.size ?? 0;
+
+// The ids of the cards nobody has answered, kept on this machine so a start of the service reads those and no other. With
+// no list yet, the first start reads every card once and writes it.
+const indexFile = context => path.join(context.paths.localDirectory, 'open-cards.json');
+async function readIndex(context) {
+  const bytes = await readDurableFile(indexFile(context), { store: context.store, privateFile: true });
+  if (!bytes) return null;
+  try { const ids = JSON.parse(bytes).ids; return Array.isArray(ids) ? ids.filter(isUuid) : null; } catch { return null; }
+}
+const writeIndex = (context, ids) => writeDurableFile(indexFile(context), JSON.stringify({ format: 'onem1nd-open-cards-v1', ids }), { store: context.store, privateFile: true });
+async function noteCard(context, id, open) {
+  if (!context.paths?.localDirectory) return;
+  await withLocks(context.store, ['approval-index'], async () => {
+    const ids = await readIndex(context);
+    if (ids && ids.includes(id) !== open) await writeIndex(context, open ? [...ids, id] : ids.filter(item => item !== id));
+  });
+}
+async function openIds(context) {
+  return withLocks(context.store, ['approval-index'], async () => {
+    const kept = await readIndex(context);
+    if (kept) return kept;
+    const ids = [];
+    await eachCard(await approvalIds(context), async id => { if (!(await loadApproval(context, id)).result) ids.push(id); });
+    await writeIndex(context, ids);
+    return ids;
+  });
+}
+
+// One card that cannot be read or closed does not keep the others open.
+async function eachCard(ids, work) {
+  for (const id of ids) {
+    try { await work(id); }
+    catch (error) { if (durableFileFailure(error)) throw error; }
+  }
+}
+
+// A card whose turn ended or was stopped is closed as cancelled, which is not an answer of the person: approving it later
+// would allow nothing.
+export async function cancelApproval(context, approvalId) {
+  return withLocks(context.store, [`approval:${approvalId}`], async () => {
+    const loaded = await loadApproval(context, approvalId);
+    if (loaded.result || !isOwner(context, loaded.binding)) return false;
+    await settle(context, loaded, null, 'cancelled');
+    return true;
+  });
+}
+
+export async function cancelSessionApprovals(context, sessionId, { actions = null } = {}) {
+  const cards = sessionCards(context, sessionId);
+  await eachCard([...cards].filter(([, action]) => !actions || actions.includes(action)).map(([id]) => id), async id => {
+    await cancelApproval(context, id);
+    forgetCard(context, sessionId, id);
+  });
+  if (!cards.size) openCards.get(context.store)?.delete(sessionId);
+}
+
+// At the start of the service no turn is waiting any more: the questions a turn asked are closed as cancelled.
+export async function closeOrphanedApprovals(context) {
+  let closed = 0;
+  await eachCard(await openIds(context), async id => {
+    const loaded = await loadApproval(context, id);
+    if (loaded.result || loaded.request.action !== 'file.write' || !isOwner(context, loaded.binding)) return;
+    if (await cancelApproval(context, id)) closed += 1;
+  });
+  return closed;
+}
+
 export async function recoverApprovals(context) {
   const outcomes = [];
-  for (const id of await approvalIds(context)) {
+  await eachCard(await openIds(context), async id => {
     const loaded = await loadApproval(context, id);
-    if (!isOwner(context, loaded.binding) || loaded.result) continue;
+    if (!isOwner(context, loaded.binding) || loaded.result) return;
     const delay = Date.parse(loaded.request.expiresAt) - context.now();
     if (delay <= 0) outcomes.push(await withLocks(context.store, [`approval:${id}`], () => settle(context, loaded, null, 'expired')));
     else arm(context, loaded.request);
-  }
+  });
   return outcomes;
 }
 
@@ -370,6 +509,8 @@ async function settle(context, loaded, answer, state, pending = null) {
     events.push({ name: 'unit.changed', data: { unit: { id: request.unitId } } });
   }
   await commitFiles(context, entries, events);
+  forgetCard(context, request.sessionId, request.id);
+  await noteCard(context, request.id, false);
   if (request.action === 'plan.message.extend') await import('./runs.mjs').then(module => module.settleRunExtension(context, approval));
   let child = null;
   if (state === 'approved' && request.action === 'session.open') {
@@ -378,6 +519,7 @@ async function settle(context, loaded, answer, state, pending = null) {
       const target = await validateChild(owner, request.pattern, request.sessionId);
       child = await enqueueStart(owner, { ...request.pattern, targetMachine: request.pattern.machine, stateRevision: hashBytes(target.bytes), approvalId: request.id });
     } catch (error) {
+      if (durableFileFailure(error)) throw error;
       child = { state: 'failed', error: { code: error.code ?? 'client_unavailable', message: 'The approved CLI could not be opened.' } };
     }
   }
@@ -413,6 +555,7 @@ async function recordLateAnswer(context, loaded, decision) {
 async function applyRevocation(context, state, request, { writeRequest }) {
   const tombstones = await readTombstones(context);
   tombstones.ids.add(request.grantId);
+  const ended = grantsOf(state.bytes).find((grant) => grant.id === request.grantId) ?? null;
   const grants = grantsOf(state.bytes).filter((grant) => !tombstones.ids.has(grant.id));
   const next = replaceHeader(state.bytes, 'approvals', canonicalJson(grants));
   const result = {
@@ -423,6 +566,8 @@ async function applyRevocation(context, state, request, { writeRequest }) {
     state: 'revoked',
     revision: hashBytes(next),
     at: stamp(context),
+    // The permission it ended, so Undo can give it back as it was (B21c, board frame 13.18).
+    ...(ended ? { grant: ended } : {}),
   };
   const records = [
     entry(context, `user/relay/grant-revocation-results/${request.id}.json`, null, jsonBytes(result)),
@@ -454,7 +599,7 @@ async function reconcileGrants(context) {
 
 function arm(context, request) {
   const delay = Date.parse(request.expiresAt) - context.now();
-  if (delay <= 0) return;
+  if (!(delay > 0)) return;
   const run = () => {
     recoverApprovals(context).catch(() => {});
   };
@@ -500,13 +645,7 @@ async function loadApproval(context, approvalId) {
 
 async function readAnswers(context, approvalId) {
   const directory = absolute(context, `user/relay/approvals/${approvalId}/answers`);
-  let names = [];
-  try {
-    names = (await readdir(directory)).filter((name) => name.endsWith('.json')).sort();
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = (await listDurableDirectory(directory)).filter((name) => name.endsWith('.json')).sort();
   const records = [];
   for (const name of names) records.push(await readBytes(context.store, path.join(directory, name)));
   return records.filter(Boolean);
@@ -514,13 +653,7 @@ async function readAnswers(context, approvalId) {
 
 async function readOutcomes(context, approvalId) {
   const directory = absolute(context, `user/relay/approvals/${approvalId}/answer-results`);
-  let names = [];
-  try {
-    names = (await readdir(directory)).filter((name) => name.endsWith('.json')).sort();
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = (await listDurableDirectory(directory)).filter((name) => name.endsWith('.json')).sort();
   const records = [];
   for (const name of names) {
     const bytes = await readBytes(context.store, path.join(directory, name));
@@ -552,19 +685,21 @@ async function resumeNative(context, request, grantId = null) {
 
 async function approvalIds(context) {
   const directory = path.join(context.paths.mind, 'user', 'relay', 'approvals');
-  try {
-    return (await readdir(directory)).sort();
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  return (await listDurableDirectory(directory)).sort();
 }
 
 async function readTombstones(context) {
-  const bytes = await readBytes(context.store, path.join(context.paths.localDirectory, 'grant-tombstones.json'));
-  if (!bytes) return { ids: new Set(), bytes: null };
-  const parsed = JSON.parse(bytes.toString('utf8'));
-  return { ids: new Set(Array.isArray(parsed.ids) ? parsed.ids : []), bytes };
+  const file = path.join(context.paths.localDirectory, 'grant-tombstones.json');
+  return retryDurableOperation(async () => {
+    const bytes = await readBytes(context.store, file);
+    if (bytes === null) return { ids: new Set(), bytes };
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (parsed?.format !== 'hivem1nd-grant-tombstones-v1' || !Array.isArray(parsed.ids)
+      || !parsed.ids.every(id => typeof id === 'string' && id.length > 0)) {
+      throw new CoreError(422, 'corrupt_resource', 'The stored grant revocation list is invalid.');
+    }
+    return { ids: new Set(parsed.ids), bytes };
+  });
 }
 
 async function readJson(context, relative) {
@@ -575,13 +710,7 @@ async function readJson(context, relative) {
 async function revocationRequests(context) {
   const found = [];
   async function walk(directory) {
-    let entries = [];
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if (error?.code === 'ENOENT') return;
-      throw error;
-    }
+    const entries = await listDurableDirectory(directory, { withFileTypes: true });
     for (const item of entries) {
       const full = path.join(directory, item.name);
       if (item.isDirectory()) await walk(full);

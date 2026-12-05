@@ -29,6 +29,25 @@ async function observePass(context, options = {}) {
   return result;
 }
 
+function onFirstBodyRead(t, matches, afterRead) {
+  const open = fsPromises.open;
+  const mock = t.mock.method(fsPromises, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (matches(file)) {
+      const read = handle.read;
+      handle.read = async function (...args) {
+        this.read = read;
+        const result = await read.apply(this, args);
+        await afterRead(file);
+        return result;
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+}
+
 function pngChunk(type, data) {
   const body = Buffer.concat([Buffer.from(type), data]), chunk = Buffer.alloc(data.length + 12);
   chunk.writeUInt32BE(data.length);
@@ -319,28 +338,24 @@ test('a scanner read overlapping a bridge save never emits the previous bytes as
   await observePass(context, { baseline: true });
   await utimes(file, new Date(), new Date(Date.now() + 10000));
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  const original = fsPromises.readFile;
   let intercepted = false;
-  fsPromises.readFile = async function (target, ...args) {
-    const result = await original.call(this, target, ...args);
-    if (String(target) === file && !intercepted) {
-      intercepted = true;
-      entered.resolve();
-      await release.promise;
-    }
-    return result;
-  };
-  syncBuiltinESMExports();
+  onFirstBodyRead(t, target => target === file, async () => {
+    if (intercepted) return;
+    intercepted = true;
+    entered.resolve();
+    await release.promise;
+  });
   let observing, saving;
   try {
     observing = observePass(context);
-    await entered.promise;
+    await Promise.race([entered.promise, observing.then(() => assert.fail('The scanner missed the file read.'))]);
     saving = blueprint('save', { board: boardDocument('overlap', 'Own'), revision: hashBytes(bytes) });
     // A correctly serialized writer waits until the scanner releases its read.
     const wroteBeforeReadCompleted = await Promise.race([saving.then(() => true), delay(500).then(() => false)]);
     assert.equal(wroteBeforeReadCompleted, false, 'The bridge write must wait for the overlapping scanner read.');
     release.resolve();
     await Promise.all([observing, saving]);
+    await observePass(context);
     const changes = events.filter(event => event.data.name === 'blueprint.changed');
     assert.equal(changes.length, 2, 'The stats-only baseline detects the touched file before the queued save.');
     assert.equal(changes[0].data.clientId, undefined);
@@ -348,8 +363,6 @@ test('a scanner read overlapping a bridge save never emits the previous bytes as
   } finally {
     release.resolve();
     await Promise.allSettled([observing, saving].filter(Boolean));
-    fsPromises.readFile = original;
-    syncBuiltinESMExports();
   }
 });
 
@@ -362,15 +375,9 @@ test('a project with more than 2000 text files remains observable and one direct
   while ((await observeAppFiles(context, { baseline: true })).pending) { /* Finish bounded slices. */ }
   const file = path.join(directory, '2000.md');
   await writeFile(file, 'Changed.');
-  const original = fsPromises.readFile;
   let textReads = 0;
-  fsPromises.readFile = async function (target, ...args) {
-    if (String(target).endsWith('.md')) textReads++;
-    return original.call(this, target, ...args);
-  };
-  syncBuiltinESMExports();
-  try { while ((await observeAppFiles(context)).pending) { /* Finish bounded slices. */ } }
-  finally { fsPromises.readFile = original; syncBuiltinESMExports(); }
+  onFirstBodyRead(t, target => String(target).endsWith('.md'), () => { textReads++; });
+  await observePass(context);
   assert.equal(textReads, 1, 'The rescan must reread only the text whose bytes changed.');
   assert.equal(events.some(event => event.data.name === 'void.files.changed' && event.data.params.some(item => item.path === 'texts/2000.md' && item.kind === 'changed')), true);
   assert.deepEqual((await voidCall('files.list', { path: 'texts' })).length, 2001);
@@ -461,18 +468,14 @@ test('observer skips projects without an open app and baselines open app files w
   const { context, project, call } = await setup(t);
   const file = path.join(project, 'docs/test.md');
   await writeFile(file, 'Content.');
-  const original = fsPromises.readFile;
   let reads = 0;
-  fsPromises.readFile = async function(target, ...args) { if (String(target) === file) reads++; return original.call(this, target, ...args); };
-  syncBuiltinESMExports();
-  try {
-    const idle = await observeAppFiles(context, { baseline: true });
-    assert.equal(reads, 0);
-    assert.equal(idle.entries, 0);
-    await call('void', 'hello', { app: 'void', protocol: 1, appVersion: '1' });
-    await observeAppFiles(context, { baseline: true });
-    assert.equal(reads, 0, 'The first open records stats without reading document bodies.');
-  } finally { fsPromises.readFile = original; syncBuiltinESMExports(); }
+  onFirstBodyRead(t, target => target === file, () => { reads++; });
+  const idle = await observeAppFiles(context, { baseline: true });
+  assert.equal(reads, 0);
+  assert.equal(idle.entries, 0);
+  await call('void', 'hello', { app: 'void', protocol: 1, appVersion: '1' });
+  await observeAppFiles(context, { baseline: true });
+  assert.equal(reads, 0, 'The first open records stats without reading document bodies.');
 });
 
 test('observer bounds each slice, continues and skips unreadable and rejected entries', async t => {
@@ -581,7 +584,7 @@ test('open Blueprint observes only flow files and open Void only its selected pr
 });
 
 test('app observer access failures never prevent service startup or a later ordinary file edit', async t => {
-  const { context, fixture, project, events } = await setup(t);
+  const { context, fixture, project } = await setup(t);
   await writeFile(path.join(project, 'blocked.md'), 'First.');
   const readable = path.join(project, 'readable.md');
   await writeFile(readable, 'First.');
@@ -597,11 +600,20 @@ test('app observer access failures never prevent service startup or a later ordi
   finally { fsPromises.opendir = original; syncBuiltinESMExports(); }
   t.after(() => core.http.close());
   assert.equal(core.lastError ?? null, null);
+  const events = [];
+  const subscription = core.bus.subscribe({ stableId: 'app-observer-access-test', audience: 'desktop' }, {}, frame => {
+    if (frame.name === 'app.bridge') events.push(frame.data);
+  });
+  t.after(() => core.bus.release(subscription));
+  const observer = { ...context, bus: core.bus };
   // Restart observation after the temporary root failure, then verify it still receives writes.
-  while ((await observeAppFiles(context, { baseline: true })).pending) { /* Finish bounded slices. */ }
+  await observePass(observer, { baseline: true });
   await writeFile(readable, 'Changed.');
-  while ((await observeAppFiles(context)).pending) { /* Finish bounded slices. */ }
-  assert.equal(events.some(event => event.data.name === 'void.files.changed' && event.data.params.some(item => item.path === 'readable.md')), true);
+  await observePass(observer);
+  const sawEdit = () => events.some(event => event.data.name === 'void.files.changed' && event.data.params.some(item => item.path === 'readable.md'));
+  const deadline = Date.now() + 10000;
+  while (!sawEdit() && Date.now() < deadline) await delay(25);
+  assert.equal(sawEdit(), true);
 });
 
 test('watcher completes app slices after one notification without another filesystem event', async t => {

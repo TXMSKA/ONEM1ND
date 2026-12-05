@@ -17,7 +17,7 @@ Every command also accepts `--kit-path`, `--mind-path`, `--home-dir` and
 
 `onem1nd check` writes nothing. It reports, one line each, the roles, commands
 and features in the mind that are not installed for an attached agent, a missing
-machine record, a newer version, a Git repository that is not a registered
+device record, a newer version, a Git repository that is not a registered
 project, and the unread messages and open tasks of the current project and of
 the executive roles. It prints nothing when there is nothing to report, and
 contacts the network only under the daily update check rule.

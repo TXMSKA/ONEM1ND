@@ -1,4 +1,5 @@
 ﻿import { createCipheriv, createDecipheriv, hkdfSync, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
+import { durableFileFailure } from '../relan/durable-files.mjs';
 import { CoreError } from '../service/identity.mjs';
 import { openPasswordEnvelope, PASSWORD_ALGORITHM } from './account-key.mjs';
 import { x25519Available } from './approval.mjs';
@@ -62,7 +63,7 @@ function described(record, kind) {
   } catch { return { present: true, format: 'unsupported', record: null }; }
 }
 
-export function createRelayPlusKeys({ client, loadState, saveState, deviceId, mindId, accountId, accountKeyStoreFile, existingMindKey, loadMindKey, saveMindKey, accountKeyStore = { readAccountKey, writeAccountKey } }) {
+export function createRelayPlusKeys({ client, loadState, saveState, deviceId, mindId, accountId, accountKeyStoreFile, existingMindKey, loadMindKey, installMindKey, saveMindKey, accountKeyStore = { readAccountKey, writeAccountKey } }) {
   let accountKey, mindKey, snapshot = null, migrated = false, locked = false;
   let requiredState = { state: 'key-required', code: 'account_key_unavailable', methods: { password: false, phrase: false, approval: false }, formats: {} };
   const storeOptions = { file: accountKeyStoreFile, writer: 'hivem1nd', origin: 'hivem1nd' };
@@ -87,12 +88,13 @@ export function createRelayPlusKeys({ client, loadState, saveState, deviceId, mi
   }
   async function migrate() {
     if (migrated) return;
+    const loaded = await loadState();
+    if (loaded && Object.hasOwn(loaded, 'pending')) {
+      const next = { ...loaded };
+      delete next.pending;
+      await saveState(next);
+    }
     migrated = true;
-    const loaded = await loadState() ?? {};
-    if (!loaded || !Object.hasOwn(loaded, 'pending')) return;
-    const next = { ...loaded };
-    delete next.pending;
-    await saveState(next);
   }
   async function selection(force) {
     if (snapshot && !force) return snapshot;
@@ -103,7 +105,7 @@ export function createRelayPlusKeys({ client, loadState, saveState, deviceId, mi
       const result = await client.request('/v1/key-approvers/availability');
       approval = result?.available === true;
     } catch (error) {
-      if (blocking(error)) throw error;
+      if (durableFileFailure(error) || blocking(error)) throw error;
       approval = false;
     }
     snapshot = {
@@ -117,13 +119,18 @@ export function createRelayPlusKeys({ client, loadState, saveState, deviceId, mi
   async function install(value) {
     const next = material(value);
     if (!mindKey) {
-      const retained = existingMindKey ?? await loadMindKey?.();
-      if (retained) mindKey = material(retained);
+      let retained = existingMindKey ?? await loadMindKey?.();
+      if (!retained) {
+        if (installMindKey) retained = await installMindKey(next);
+        else {
+          await saveMindKey?.(next);
+          retained = loadMindKey ? await loadMindKey() : next;
+        }
+      }
+      mindKey = material(retained);
     }
-    if (mindKey && (mindKey.keyId !== next.keyId || mindKey.relanId !== next.relanId || !mindKey.key.equals(next.key))) fail('mind_key_conflict', 'This M1ND already has a different key.');
-    if (mindKey) return { keyId: mindKey.keyId };
-    await saveMindKey?.(next); mindKey = next;
-    return { keyId: next.keyId };
+    if (mindKey.keyId !== next.keyId || mindKey.relanId !== next.relanId || !mindKey.key.equals(next.key)) fail('mind_key_conflict', 'This M1ND already has a different key.');
+    return { keyId: mindKey.keyId };
   }
   async function saveAccount(key) {
     if (locked) fail('operation_cancelled', 'The key operation was cancelled.');
@@ -137,22 +144,20 @@ export function createRelayPlusKeys({ client, loadState, saveState, deviceId, mi
       return { state: 'account-key-ready' };
     } catch (error) { retained.fill(0); throw error; }
   }
-  async function retainCopied(key) {
-    accountKey = Buffer.from(key);
-    key.fill(0);
-    const retained = existingMindKey ?? await loadMindKey?.();
-    if (retained) mindKey = material(retained);
-  }
   return {
     async unlock() {
-      await migrate();
       const key = await accountKeyStore.readAccountKey(accountId, storeOptions);
-      if (!key) {
-        await selection(false);
-        return false;
-      }
-      await retainCopied(key);
-      return true;
+      try {
+        const retained = key ? existingMindKey ?? await loadMindKey?.() : null;
+        await migrate();
+        if (!key) {
+          await selection(false);
+          return false;
+        }
+        accountKey = Buffer.from(key);
+        if (retained) mindKey = material(retained);
+        return true;
+      } finally { key?.fill(0); }
     },
     async refresh() { return selection(true); },
     async unlockPassword(password, { commit = action => action(), current = () => true } = {}) {

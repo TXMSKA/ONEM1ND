@@ -3,6 +3,7 @@ import { createServer } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { durableFileFailure } from '../engine/relan/durable-files.mjs';
 import { hashBytes, uuidV8 } from '../engine/service/identity.mjs';
 import { servicePaths } from '../engine/service/paths.mjs';
 import { createStore } from '../engine/service/store.mjs';
@@ -583,9 +584,12 @@ test('a missing dependency stays pending and a later copy does not charge twice'
   const head = {
     format: 'hivem1nd-head-v1', // Compatibility: stored schemas and wire contracts retain their existing identifiers.
     machine: 'LAPTOP',
-    sequence: 1,
+    sequence: 2,
     updatedAt: AT,
-    packs: [{ sequence: 1, file: '000000000001.pack', hash: hashBytes(base), bytes: base.length }],
+    packs: [
+      { sequence: 1, file: '000000000001.pack', hash: hashBytes(base), bytes: base.length },
+      { sequence: 2, file: '000000000002.pack', hash: hashBytes(later), bytes: later.length },
+    ],
   };
   await applyPack(desktop, base, { ledger: null });
   const pending = await applyPack(desktop, later, {
@@ -913,6 +917,51 @@ test('a revocation tombstone blocks an older grant and keeps a new grant id', as
   assert.deepEqual(saved.grants.map((grant) => grant.id), [fresh]);
 });
 
+test('143: sync rejects malformed grant tombstones before applying a revocation', async (t) => {
+  const { desktop } = await world(t);
+  const file = path.join(desktop.paths.localDirectory, 'grant-tombstones.json');
+  const format = 'hivem1nd-grant-tombstones-v1';
+  const requestId = uuidV8(['revoke', 'malformed tombstones']);
+  const grantId = uuidV8(['grant', 'malformed tombstones']);
+  const raw = Buffer.from(JSON.stringify({
+    format: 'hivem1nd-grant-revocation-result-v1', requestId, grantId,
+    unitId: 'project:shop:executor-shop', state: 'revoked', at: AT, machine: 'LAPTOP',
+  }));
+  const relative = 'user/relay/grant-revocation-results/malformed.json';
+  const packet = pack([put({ kind: 'mind', path: relative }, raw)], [{ hash: hashBytes(raw), raw }]);
+  const options = { bindings: { revocations: { [requestId]: { machine: 'LAPTOP' } } } };
+  for (const malformed of [
+    JSON.stringify({ format, ids: { [grantId]: true } }),
+    JSON.stringify({ format, ids: [null] }),
+    JSON.stringify({ format: 'unknown', ids: [] }),
+    'null',
+    '{',
+  ]) {
+    await writeFile(file, malformed);
+    await assert.rejects(applyPack(desktop, packet, options), durableFileFailure);
+    assert.equal(await readFile(file, 'utf8'), malformed);
+    await assert.rejects(readFile(path.join(desktop.paths.mind, relative)), { code: 'ENOENT' });
+  }
+  await writeFile(file, JSON.stringify({ format, ids: [] }));
+  assert.equal((await applyPack(desktop, packet, options)).status, 'applied');
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).ids, [grantId]);
+});
+
+test('157: a directory at the grant tombstone path blocks incoming grants', async t => {
+  const { desktop } = await world(t);
+  const file = path.join(desktop.paths.localDirectory, 'grant-tombstones.json');
+  await mkdir(file);
+  const marker = path.join(file, 'preserve');
+  await writeFile(marker, 'original');
+  const target = { kind: 'mind', path: 'user/grants.json' };
+  const destination = path.join(desktop.paths.mind, target.path);
+  const raw = Buffer.from(JSON.stringify({ grants: [{ id: uuidV8(['incoming', 'grant']) }] }));
+  const packet = pack([put(target, raw)], [{ hash: hashBytes(raw), raw }]);
+  await assert.rejects(applyPack(desktop, packet), durableFileFailure);
+  assert.equal(await readFile(marker, 'utf8'), 'original');
+  await assert.rejects(readFile(destination), { code: 'ENOENT' });
+});
+
 test('a state approval header drops tombstoned grants and keeps the rest of the record', async (t) => {
   const { fixture, desktop } = await world(t);
   const dropped = uuidV8(['grant', 'dropped']);
@@ -1091,6 +1140,7 @@ test('an applied pack restarts without republishing, including a marker that omi
     paths: fixture.paths,
     now: () => fixture.clock.now,
     userKey: 'apply-restart',
+    env: fixture.env,
     guardPort: port,
     listener: async () => ({ close: async () => {} }),
   };

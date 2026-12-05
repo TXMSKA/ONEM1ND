@@ -8,8 +8,9 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const FOLDERS = ['engine', 'cli', 'scripts', 'gui', 'features'];
 const STARTS = [/(['"`])(?:powershell|pwsh)(?:\.exe)?\1/i, /-EncodedCommand \$\{/];
-// Runtime recognition data only; this module never launches processes.
-const EXEMPT = new Set([path.join(ROOT, 'engine', 'service', 'addition-parts.mjs')]);
+// Names to recognize only; these modules never launch processes: the runtimes of an addition, and the commands and tool of
+// an agent that are judged before they run.
+const EXEMPT = new Set(['addition-parts.mjs', 'command-risk.mjs', 'native-permission.mjs'].map(name => path.join(ROOT, 'engine', 'service', name)));
 
 async function sources(folder) {
   const found = [];

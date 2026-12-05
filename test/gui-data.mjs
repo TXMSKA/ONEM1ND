@@ -6,6 +6,8 @@ import { isAbsolute, join, dirname, relative, resolve } from "node:path";
 export const DEFAULT_NOW = "2026-10-10T12:00:00.000Z";
 export const FIXTURE_HOME_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 export const FIXTURE_HOME_CODE = "234567";
+// The six-digit code a phone and the computer both show while the phone asks to connect (B21e, board frame 15.16).
+export const FIXTURE_PHONE_CODE = "615204";
 export const LOCAL_MACHINE = "DESKTOP";
 
 const FINAL_FLOW_ROWS = [

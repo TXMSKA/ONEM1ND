@@ -42,13 +42,14 @@ Usage:
   onem1nd relan peer <add|remove> <address>[:port] [options]
   onem1nd sign-in [--language en|es] [--json]
   onem1nd relay-plus <status|sign-out|unlock|recover|create-key|inbox|outbox|request-approval|inspect|accept> [options]
+  onem1nd relay-plus cancel-sign-in --attempt-id <id> [options]
   onem1nd uninstall [--dry-run] [--remove-mind] [options]
   onem1nd service <install|uninstall|status|run|launch> [--dry-run] [options]
   onem1nd task status <project> <id> <status> [--note <text>]
   onem1nd task undo <project> <id>
 
 Commands:
-  init       Configure this machine in four guided steps
+  init       Configure this device in four guided steps
   evolve     Update the M1ND and apply pending migrations
   check      Report what a new chat should know, without writing
   pylon      Attach a repository to the shared M1ND
@@ -56,7 +57,7 @@ Commands:
   view       Show chats, squads, what waits on the person, tasks, inbox and products
   relay     Send and read messages, link sessions in one thread, register sessions, or configure Relay clients
   relan      Show the pairing code, join the private network, manage peers, host here, or leave
-  uninstall  Remove what ONEM1ND wrote on this machine
+  uninstall  Remove what ONEM1ND wrote on this device
   service    Plan the user login service, or print its status
   task       Change a task status or undo the last change through the service
 
@@ -81,7 +82,7 @@ Relay options:
 Relay wake actions:
   relay wake attach --client <${Object.keys(WAKE_ADAPTERS).join('|')}> --unit <name> [--native-session-id <id>] [--hours <n>] [--extended] [--max-daily-handoffs <1-1000>] [--mind-path <path>]
   relay wake enable|disable|status --unit <name> --native-session-id <id> [options]
-  relay wake status ... --machine <name> reads the worker note of a binding that belongs to another machine
+  relay wake status ... --machine <name> reads the worker note of a binding that belongs to another device
   relay wake watch --unit <name> --native-session-id <id> [options] (internal worker)
   --max-handoffs <1-100> Maximum unanswered pointers (default 20)
   --max-daily-handoffs <1-1000> Maximum pointers per local calendar day (default 200)
@@ -136,7 +137,7 @@ Shared path options:
   --kit-path <path>     Path to the ONEM1ND kit (default: installed kit)
   --mind-path <path>    Path to the private M1ND
   --home-dir <path>     Agent configuration home
-  --hostname <name>     Machine name
+  --hostname <name>     Device name
 
 Lifecycle output:
   --json                Print the complete machine-readable result
@@ -387,6 +388,7 @@ function parseRelayPlusArgs(tokens) {
   const options = { action };
   const flags = new Map([['--mind-path', 'mindPath'], ['--cosmic-path', 'cosmicPath'], ['--home-dir', 'homeDir'],
     ['--hostname', 'hostname'], ['--language', 'language']]);
+  if (action === 'cancel-sign-in') flags.set('--attempt-id', 'attemptId');
   if (MESSAGE_ACTIONS.has(action)) {
     flags.set('--device-id', 'deviceId');
     flags.set('--message-id', 'messageId');
@@ -666,9 +668,9 @@ function modelTexts(mind) {
 
 function formatStatus(result) {
   const lines = [];
-  if (!result.machineRecord) lines.push(`This machine (${result.machine}) has no machine record in the M1ND. Run onem1nd init to set it up.`);
+  if (!result.machineRecord) lines.push(`This device (${result.machine}) has no device record in the M1ND. Run onem1nd init to set it up.`);
   if (result.missing?.length) {
-    lines.push(`Not installed on this machine: ${result.missing.map((asset) => asset.name).join(", ")}. Run /evolve to install.`);
+    lines.push(`Not installed on this device: ${result.missing.map((asset) => asset.name).join(", ")}. Run /evolve to install.`);
   }
   if (result.update?.updateAvailable) lines.push(`ONEM1ND ${result.update.latestVersion} is available. Run /evolve to update.`);
   if (result.repository) lines.push(`${result.repository} is a Git repository that is not a registered project.`);
@@ -1782,35 +1784,6 @@ export async function runCli(argv, dependencies = {}) {
       output.write(`${await helpText()}\n`);
       return 0;
     }
-    const upgradeCommand = !['check', 'swarm', 'view'].includes(parsed.command)
-      && !(parsed.command === 'service' && parsed.options?.action === 'status');
-    if (dependencies.upgrade && upgradeCommand && !parsed.options?.dryRun && !parsed.options?.checkOnly) {
-      const { migrate } = await import('../migrations/3.0.0-onem1nd.mjs');
-      const result = await migrate({ kitPath: KIT_PATH, nodePath: process.execPath, ...parsed.options });
-      for (const move of result.relocatedPaths ?? []) {
-        for (const key of ['mindPath', 'kitPath']) {
-          const selected = parsed.options?.[key] ?? (key === 'kitPath' ? KIT_PATH : null);
-          if (!selected) continue;
-          const relative = path.relative(move.source, path.resolve(selected));
-          if (relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) parsed.options[key] = path.join(move.destination, relative);
-        }
-        const cliRelative = path.relative(move.source, fileURLToPath(import.meta.url));
-        if (cliRelative !== '..' && !cliRelative.startsWith(`..${path.sep}`) && !path.isAbsolute(cliRelative)) {
-          const { spawn } = await import('node:child_process');
-          const forwarded = [...argv];
-          for (const key of ['mindPath', 'kitPath']) {
-            if (key === 'kitPath' && ['service', 'task', 'relan'].includes(parsed.command)) continue;
-            if (!parsed.options[key]) continue;
-            const flag = key === 'mindPath' ? '--mind-path' : '--kit-path', index = forwarded.indexOf(flag);
-            if (index < 0) forwarded.push(flag, parsed.options[key]); else forwarded[index + 1] = parsed.options[key];
-          }
-          return await new Promise((resolve, reject) => {
-            const child = spawn(process.execPath, [path.join(move.destination, cliRelative), ...forwarded], { stdio: 'inherit', windowsHide: true });
-            child.once('error', reject); child.once('exit', code => resolve(code ?? 1));
-          });
-        }
-      }
-    }
     if (parsed.command === "init") {
       return await runInit(parsed.options, dependencies, output);
     } else if (parsed.command === "service") {
@@ -1842,5 +1815,5 @@ export async function runCli(argv, dependencies = {}) {
 const isMain = (!process.versions.electron || process.defaultApp === true || process.env.ELECTRON_RUN_AS_NODE === '1') && process.argv[1]
   && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(path.resolve(process.argv[1]));
 if (isMain) {
-  process.exitCode = await runCli(process.argv.slice(2), { upgrade: true });
+  process.exitCode = await runCli(process.argv.slice(2));
 }

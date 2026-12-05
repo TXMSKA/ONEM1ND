@@ -1,11 +1,14 @@
+import { listDurableDirectory, durableFileFailure, readDurableFile, readRequiredDurableFile } from '../relan/durable-files.mjs';
 import { PRODUCT_VERSION } from '../version.mjs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
 import { repositoryCheckoutPath } from './addition-parts.mjs';
-import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-import { createConnection, createServer } from 'node:net';
+import { appendFile, lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import net, { createConnection, createServer, isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getSystemErrorName } from 'node:util';
 import { CoreError, canonicalJson, hashBytes, isUuid, uuidV8, validateName } from './identity.mjs';
 import { assertNoLinks, localCosmic, mindKeyFor, servicePaths } from './paths.mjs';
 import { atomicWrite, bindProjects, createProjectionCache, createStore, noteProjectionChange, readBytes, recoverTransactions } from './store.mjs';
@@ -15,14 +18,18 @@ import { closeOrigin, listMachineNames, openOrigin, readHead, readOriginPack, wa
 import { createPulse } from '../sync/pulse.mjs';
 import { validateHead } from '../sync/pack.mjs';
 import { createRelan } from '../relan/runtime.mjs';
+import { loadRelanKey } from '../relan/keys.mjs';
+import { ORIGIN_KINDS, openNetworkSettings } from './network-settings.mjs';
 import { createRelayPlus } from '../relay-plus/runtime.mjs';
 import { clearInboundFailure, openSync, readInboundFailure, recordInboundFailure } from '../sync/store.mjs';
 import { clientRecords, createNativeAdapter, ownsSessionExecution, probeClients } from './adapters.mjs';
+import { noteDelivery } from './turn-answer.mjs';
 import { ownChildProcess } from './process-handle.mjs';
 import { recoverContexts } from './context.mjs';
 import { createRelay, parseRoutes } from '../relay/store.mjs';
 import { machineRecordPath, parseMachineRecord } from '../records.mjs';
 import { createRelayWakeController } from '../relay/wake.mjs';
+import { acceptedHead, acceptedPolicy, acceptedRoster } from '../relay/record-auth.mjs';
 import { carryNativeConversation } from './mcp.mjs';
 import { closeBridge, createNativeLaunch, dispatchLocal, handleNativeHook, handleRelayPolicy, initializeNativeEntry, openBridge } from './bridge.mjs';
 import { bootstrapConfig } from './install.mjs';
@@ -30,7 +37,8 @@ import { aclRunnerFrom, createCredentialStore, protectBootstrapFiles, verifyBoot
 import { createEventBus, publishDomainEvents } from './events.mjs';
 import { projectChat, readDetail, readSync, viewBatch } from './projection.mjs';
 import { createHttpServer } from './http.mjs';
-import { consumeAnswers, consumeRevocations, recoverApprovals } from './approvals.mjs';
+import { closeOrphanedApprovals, consumeAnswers, consumeRevocations, recoverApprovals } from './approvals.mjs';
+import { sweepLaunchFiles } from './native-launch.mjs';
 import { deliverNotifications } from './chats.mjs';
 import { resolveActivity } from './watch.mjs';
 import { bytesAt, importedSidecarEvents } from './import-events.mjs';
@@ -39,8 +47,12 @@ import { migrateClusters } from './clusters.mjs';
 import { systemTerminal } from './accounts.mjs';
 import { createSettingsOwner, processSettingsRequests, publishMachineSettings, refreshClusterProjects } from './settings.mjs';
 import { drainRunLaunches, recoverRuns } from './runs.mjs';
+import { recoverService } from './recovery.mjs';
+import { armTurnWatch, turnAwaited } from './watchdog.mjs';
 import { closeRunProcesses } from './run-processes.mjs';
 import { openRunSupervisor, closeRunSupervisor } from './run-supervision.mjs';
+import { armLimitWaits } from './limit-waits.mjs';
+import { recordSyncConflicts } from './conflicts.mjs';
 
 export function guardPortFor(userKey) {
   const digest = createHash('sha256').update(String(userKey)).digest();
@@ -56,7 +68,7 @@ export async function startService(options, retained = null) {
     if (!retained) await listen(guard, port);
   } catch (error) {
     guard.close();
-    if (error?.code === 'EADDRINUSE') return attachOrStart({ ...options, userKey }, port);
+    if (error?.code === 'EADDRINUSE') return attachOrStart({ ...options, userKey }, port, { waitForHttp: true });
     throw error;
   }
   const nonce = randomUUID();
@@ -69,7 +81,10 @@ export async function startService(options, retained = null) {
     children: [],
     signaled: [],
     listener: null,
+    http: null,
+    runtime: null,
     bridge: null,
+    shutdown: null,
     beat: null,
     stopping: false,
     credentials: options.credentials ?? createCredentialStore({ now: options.now ?? (() => Date.now()) }),
@@ -96,20 +111,19 @@ export async function startService(options, retained = null) {
     await recoverTransactions(options.store, { beforeRecover: () => refreshClusterProjects(migrationOwner) });
     await refreshAdditionProjects(migrationOwner);
     await migrateClusters(migrationOwner);
-    handle.credentials.bindWake((record) => wakeBindingLive(paths.mind, record, options.now?.() ?? Date.now()));
+    handle.credentials.bindWake((record) => wakeBindingLive(paths.mind, record, options.now?.() ?? Date.now(), paths));
     await recoverApprovals({
       store: options.store,
       paths,
       now: options.now ?? (() => Date.now()),
       projects: options.projects ?? [],
     });
+    // Nothing of an earlier run of the service is still waiting for a card or for a file written for its launch.
+    await closeOrphanedApprovals({ store: options.store, paths, now: options.now ?? (() => Date.now()), projects: options.projects ?? [], bus });
+    await sweepLaunchFiles(paths.localDirectory);
     await applyQueuedDecisions({ store: options.store, paths, now: options.now ?? (() => Date.now()), projects: options.projects ?? [], bus });
-    await deliverNotifications({
-      store: options.store,
-      paths,
-      now: options.now ?? (() => Date.now()),
-    });
-    handle.runtime = await openServiceSync({ ...options, paths, bus }, paths, { migrate: false });
+    const { runtime, connectRelayPlus } = await openServiceSync({ ...options, paths, bus }, paths, { migrate: false });
+    handle.runtime = runtime;
     handle.runtime.settingsOwner.settingsHandlers = {
       ...handle.runtime.settingsOwner.settingsHandlers,
       restart: async () => {
@@ -117,8 +131,7 @@ export async function startService(options, retained = null) {
         return { state: 'restarting', machine: paths.machine };
       },
     };
-    handle.listener = options.listener ? await options.listener() : null;
-    handle.relay = await createRelay({ mindPath: paths.mind, hostname: paths.machine });
+    handle.relay = await createRelay({ mindPath: paths.mind, hostname: paths.machine, localDirectory: paths.localDirectory, aclRunner: options.aclRunner ?? options.store.aclRunner });
     handle.credentials.revokeAudience('agent');
     const bridgeRuntime = { adapters: options.adapters ?? null, ownedPids: options.ownedPids ?? new Set(), ownedExecutions: options.ownedExecutions ?? new Set() };
     handle.bridge = await openBridge({
@@ -160,11 +173,47 @@ export async function startService(options, retained = null) {
     options.ownedPids = bridgeRuntime.ownedPids;
     options.ownedExecutions = bridgeRuntime.ownedExecutions;
     options.store.ownedExecutions = bridgeRuntime.ownedExecutions;
-    handle.runtime.settingsOwner.adapters = { ...handle.runtime.settingsOwner.adapters, lyra: bridgeRuntime.adapters.lyra };
+    // The owner answers Settings and New conversation, so it holds every adapter the service opened: the sign-in probe of each client
+    // runs through them. The report built before they existed carries no client, so the next read builds the agents again.
+    handle.runtime.settingsOwner.adapters = bridgeRuntime.adapters;
+    handle.runtime.settingsOwner.agentsStale = true;
     handle.bridge.adapters = handle.adapters.adapters;
     await recoverContexts({ ...options, paths, bus, now: options.now ?? (() => Date.now()) });
-    handle.http = await createHttpServer({
+    // Before anything new starts: what the run before left open is settled, and offered to be resumed.
+    await recoverService({ ...options, paths, bus, now: options.now ?? (() => Date.now()), adapters: handle.adapters.adapters });
+    await recoverRuns({ ...options, paths, bus, now: options.now ?? (() => Date.now()), adapters: handle.adapters.adapters,
+      settingsOwner: handle.runtime.settingsOwner, sync: handle.runtime.sync, pulse: handle.runtime.pulse });
+    handle.bridge.onNativeHook = binding => handleNativeHook({
+      controller: handle.adopted?.controller?.wake,
+      credentials: handle.credentials,
+      binding,
+    });
+    handle.bridge.adoptWake = binding => handle.adopted?.controller?.wake.adopt(binding);
+    handle.bridge.carryConversation = (binding, hostSessionId) => carryNativeConversation({
+      store: options.store, paths, now: options.now, adapters: handle.adapters.adapters,
+      ownedPids: options.ownedPids, sync: handle.runtime.sync, pulse: handle.runtime.pulse,
+      wake: handle.adopted?.controller?.wake,
+    }, binding, hostSessionId);
+    handle.bridge.operations.policy = binding => handleRelayPolicy({
+      controller: handle.adopted?.controller?.wake,
+      bridge: handle.bridge,
+      binding,
+    });
+    handle.adopted = await adoptWake(options, { nonce, bus });
+    options.store.runWake = handle.adopted?.controller?.wake;
+    handle.runSupervisor = await openRunSupervisor({ ...options, paths, bus, now: options.now ?? (() => Date.now()), adapters: handle.adapters.adapters,
+      settingsOwner: handle.runtime.settingsOwner, sync: handle.runtime.sync, pulse: handle.runtime.pulse });
+    const startedAt = options.startedAt ?? options.now?.() ?? Date.now();
+    const shutdown = {
+      format: 'hivem1nd-shutdown-v1', endpoint: handle.bridge.endpoint, secret: handle.bridge.secret, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
+      mindPath: paths.mind, machine: paths.machine, startedAt: new Date(startedAt).toISOString(), nonce,
+    };
+    handle.shutdownBytes = Buffer.from(`${canonicalJson(shutdown)}\n`);
+    await atomicWrite(options.store, shutdownPath(options), handle.shutdownBytes);
+    await protectBootstrapFiles(paths.localDirectory, shutdownPath(options), { aclRunner: options.aclRunner, store: options.store });
+    handle.http = await openBootstrappedHttp({
       ...options,
+      startedAt,
       assetDir: options.assetDir ?? fileURLToPath(new URL('../../gui/app/', import.meta.url)),
       paths,
       bus,
@@ -185,42 +234,27 @@ export async function startService(options, retained = null) {
       recoveryHosts: handle.recoveryHosts,
       restartService: () => restartService(handle),
       afterFirstView: () => handle.runtime?.startSync?.(),
+    }, async () => {
+      handle.listener = options.listener ? await options.listener() : null;
+      await connectRelayPlus();
     });
     handle.bridge.origin = `http://127.0.0.1:${handle.http.port}`;
-    await recoverRuns({ ...options, paths, bus, now: options.now ?? (() => Date.now()), adapters: handle.adapters.adapters,
-      settingsOwner: handle.runtime.settingsOwner, sync: handle.runtime.sync, pulse: handle.runtime.pulse });
-    handle.bridge.onNativeHook = binding => handleNativeHook({
-      controller: handle.adopted?.controller?.wake,
-      credentials: handle.credentials,
-      binding,
-    });
-    handle.bridge.adoptWake = binding => handle.adopted?.controller?.wake.adopt(binding);
-    handle.bridge.carryConversation = (binding, hostSessionId) => carryNativeConversation({
-      store: options.store, paths, now: options.now, adapters: handle.adapters.adapters,
-      ownedPids: options.ownedPids, sync: handle.runtime.sync, pulse: handle.runtime.pulse,
-      wake: handle.adopted?.controller?.wake,
-    }, binding, hostSessionId);
-    handle.bridge.operations.policy = binding => handleRelayPolicy({
-      controller: handle.adopted?.controller?.wake,
-      bridge: handle.bridge,
-      binding,
-    });
     bindRuntime(handle);
-    handle.adopted = await adoptWake(options, { nonce, bus });
-    options.store.runWake = handle.adopted?.controller?.wake;
-    handle.runSupervisor = await openRunSupervisor({ ...options, paths, bus, now: options.now ?? (() => Date.now()), adapters: handle.adapters.adapters,
-      settingsOwner: handle.runtime.settingsOwner, sync: handle.runtime.sync, pulse: handle.runtime.pulse });
-    handle.bootstrap = await publishBootstrap(options, handle.http.port, handle.bootstrapState);
-    handle.shutdown = {
-      format: 'hivem1nd-shutdown-v1', endpoint: handle.bridge.endpoint, secret: handle.bridge.secret, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
-      mindPath: paths.mind, machine: paths.machine, startedAt: handle.bootstrap.startedAt, nonce,
-    };
-    handle.shutdownBytes = Buffer.from(`${canonicalJson(handle.shutdown)}\n`);
-    await atomicWrite(options.store, shutdownPath(options), handle.shutdownBytes);
-    await protectBootstrapFiles(paths.localDirectory, shutdownPath(options), { aclRunner: options.aclRunner, store: options.store });
+    handle.bootstrap = handle.bootstrapState.record;
     // The beat tells the other machines and the interface that this one answers, so it is written before the service is
     // offered; the settings report that goes with it waits for the deferred start.
     handle.beat = await armServiceBeat(handle.runtime, { settings: options.deferSync !== true });
+    // A wait for a usage limit to reset is kept by the service (B21c): armed again at every start, so the session resumes at the
+    // reset hour even when the app was closed or the service restarted in between.
+    handle.limitWaits = armLimitWaits({ ...options, paths, bus, now: options.now ?? (() => Date.now()), adapters: handle.adapters.adapters,
+      settingsOwner: handle.runtime.settingsOwner, sync: handle.runtime.sync, pulse: handle.runtime.pulse, principal: { unitId: 'root:master', audience: 'desktop' } });
+    handle.turnWatch = armTurnWatch({ ...options, paths, bus, now: options.now ?? (() => Date.now()) }, options.turnWatch);
+    await deliverNotifications({
+      store: options.store,
+      paths,
+      now: options.now ?? (() => Date.now()),
+    });
+    handle.shutdown = shutdown;
     if (options.deferSync === true) {
       // Nobody may ask for a view (an agent using the service alone), so the deferred work starts on its own soon after.
       handle.syncTimer = setTimeout(() => { handle.runtime?.startSync?.(); }, options.deferSyncMs ?? 5000);
@@ -235,21 +269,29 @@ export async function startService(options, retained = null) {
 
 export async function runConfiguredService(options = {}) {
   const located = await readConfiguredMind(options);
-  // Codec support alone must not let a service without encrypted publication send plaintext.
-  if (located.config.encryption?.algorithm === 'aes-256-gcm' && !['relan', 'relay-plus'].includes(located.config.origin.kind)) {
-    throw new CoreError(503, 'encryption_unavailable', 'Encrypted service publication is not configured.');
-  }
   const platform = options.platform ?? process.platform;
-  const paths = servicePaths({
+  const pathsFor = (originPath) => servicePaths({
     platform,
     env: options.env ?? process.env,
     home: options.home ?? options.homeDir ?? os.homedir(),
     mindPath: located.mindPath,
     cosmicPath: located.cosmic,
     machine: located.config.machine,
-    originPath: located.config.origin.path,
+    originPath,
   });
-  if (path.resolve(paths.localDirectory) !== path.dirname(located.configFile)) {
+  const kind = located.config.origin.kind;
+  const localDirectory = path.dirname(located.configFile);
+  // Every service carries the network envelope, so a folder is no longer a plaintext origin. A configuration that declares
+  // encryption on a folder still needs the key it names; one that declares nothing starts, and the network key is made
+  // when the service first needs it.
+  if (located.config.encryption?.algorithm === 'aes-256-gcm' && ['folder', 'onedrive'].includes(kind)) {
+    const key = await loadRelanKey({ localDirectory, store: options.store, aclRunner: options.aclRunner });
+    if (key?.keyId !== located.config.encryption.keyId) {
+      throw new CoreError(503, 'encryption_unavailable', 'Encrypted service publication is not configured.');
+    }
+  }
+  const paths = pathsFor(located.config.origin.path);
+  if (path.resolve(paths.localDirectory) !== localDirectory) {
     throw new CoreError(422, 'invalid_path', 'The configured machine directory does not match the M1ND.');
   }
   if (path.resolve(paths.staging) !== path.resolve(located.config.stagingPath)) {
@@ -257,12 +299,15 @@ export async function runConfiguredService(options = {}) {
   }
   const projects = options.projects ?? await configuredProjects(paths);
   const store = options.store ?? createRuntimeStore(paths, { ...options, projects });
+  const network = await openNetworkSettings({ config: located.config, platform, localDirectory, store });
   return startService({
     ...options,
     store,
     paths,
     projects,
-    originKind: located.config.origin.kind,
+    originKind: kind,
+    network,
+    medium: network.settings.medium,
     relayPlus: { ...located.config.relayPlus, ...options.relayPlus },
     port: options.port ?? located.config.port,
     userKey: options.userKey,
@@ -277,14 +322,10 @@ export async function runConfiguredService(options = {}) {
 
 async function configuredProjects(paths) {
   const readRecord = async (file) => {
-    await assertNoLinks(file, { root: paths.mind });
-    const state = await lstat(file).catch(error => {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    });
-    if (!state) return null;
-    if (!state.isFile()) throw new CoreError(422, 'invalid_path', 'A project registry record is not a regular file.');
-    return readFile(file, 'utf8');
+    const bytes = await readDurableFile(file, { store: { confineRoot: paths.mind }, validate(info) {
+      if (!info.isFile()) throw new CoreError(422, 'invalid_path', 'A project registry record is not a regular file.');
+    } });
+    return bytes?.toString('utf8') ?? null;
   };
   const routes = parseRoutes(await readRecord(path.join(paths.mind, 'user', 'routes.md')) ?? '');
   if (routes.projects.length === 0) return [];
@@ -321,8 +362,7 @@ async function configuredProjects(paths) {
       const expected = repositoryCheckoutPath(path.join(paths.localDirectory, 'additions'), provenance.additionId, provenance.pin.digest);
       if (path.resolve(localPath) !== path.resolve(expected)) throw new CoreError(409, 'destination_changed', 'The owned checkout mapping changed.');
       const recoveryPath = path.join(paths.localDirectory, 'additions', 'repository-recovery', `${provenance.additionId}-${provenance.pin.digest}.json`);
-      await assertNoLinks(recoveryPath, { root: paths.localDirectory });
-      const recovery = JSON.parse(await readFile(recoveryPath));
+      const recovery = JSON.parse(await readRequiredDurableFile(recoveryPath));
       const expectedOwner = hashBytes(Buffer.from(canonicalJson([paths.mindKey, paths.machine, path.resolve(paths.localDirectory)])));
       if (recovery.format !== 'hivem1nd-addition-checkout-v1' || recovery.id !== provenance.additionId || recovery.ownerHash !== expectedOwner || canonicalJson(recovery.pin) !== canonicalJson(provenance.pin)) throw new CoreError(409, 'destination_changed', 'The checkout recovery ownership changed.'); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     }
@@ -332,7 +372,7 @@ async function configuredProjects(paths) {
   return projects;
 }
 
-export async function attachOrStart(options, port = options.guardPort) {
+export async function attachOrStart(options, port = options.guardPort, { waitForHttp = false } = {}) {
   const deadline = Date.now() + (options.attachTimeoutMs ?? 10000);
   let bootstrap = null;
   let active = null;
@@ -357,6 +397,17 @@ export async function attachOrStart(options, port = options.guardPort) {
   const digest = createHash('sha256').update(canonicalJson(identityOf(options, userKey, port, active.pid))).digest('hex');
   if (!lock || lock.pid !== active.pid || lock.digest !== digest || !pidAlive(active.pid)) {
     throw new CoreError(503, 'service_unavailable', 'The running service could not be verified.');
+  }
+  if (waitForHttp) {
+    const httpPort = Number(/^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(bootstrap.origin)?.[1]);
+    if (!Number.isInteger(httpPort) || httpPort > 65535) {
+      throw new CoreError(503, 'bootstrap_unavailable', 'The bootstrap file could not be protected.');
+    }
+    // The protected bootstrap can exist while the owner's HTTP socket is still bound but closed to connections.
+    while (!await guardOccupied(httpPort)) {
+      if (Date.now() >= deadline) throw new CoreError(503, options.attachTimeoutMs == null ? 'service_start_timeout' : 'service_unavailable', 'The service did not start listening.');
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
   }
   return { attached: true, port, bootstrap, active, mutated: false };
 }
@@ -389,6 +440,9 @@ export function restartService(handle) {
     for (const audience of ['desktop', 'phone', 'agent']) handle.credentials.revokeAudience(audience);
     await unlink(bootstrapPath(options)).catch(error => { if (error.code !== 'ENOENT') throw error; });
     await closeOwned(handle);
+    // The programs of this run are closed: the next one owns none of them, and its recovery settles what they left.
+    handle.options.ownedPids?.clear();
+    handle.options.ownedExecutions?.clear();
     for (const adapter of new Set(Object.values(handle.injectedAdapters ?? {}))) adapter.reopen?.();
     for (const file of [activePath(options), shutdownPath(options)]) await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
     // Keep the user guard and lock throughout replacement so contenders can only attach.
@@ -427,17 +481,12 @@ const WAKE_RESTART_MS = 30_000;
 export async function adoptWake(options, { nonce, bus } = {}) {
   const directory = path.join(options.paths.mind, 'user', 'relay', 'wake', 'policies');
   const skipped = [];
-  let names = [];
-  try {
-    names = (await readdir(directory)).filter((name) => name.endsWith('.json'));
-  } catch (error) {
-    if (error?.code === 'ENOENT') return finishWake([], options, nonce, skipped, directory);
-    throw error;
-  }
+  const names = (await listDurableDirectory(directory)).filter((name) => name.endsWith('.json'));
   const policies = [];
   for (const name of names) {
     try {
-      policies.push(await readPolicyFile(path.join(directory, name)));
+      const policy = await readPolicyFile(path.join(directory, name), options.paths);
+      if (policy) policies.push(policy);
     } catch (error) {
       // A policy that OneDrive is still syncing is truncated or locked: it is reported and read again later, and the others are adopted.
       skipped.push({ file: name, code: error?.code ?? error?.name ?? 'unreadable' });
@@ -447,19 +496,19 @@ export async function adoptWake(options, { nonce, bus } = {}) {
   return finishWake(policies, options, nonce, skipped, directory);
 }
 
-async function readPolicyFile(file) {
+async function readPolicyFile(file, paths) {
   const parsed = JSON.parse(await readFile(file, 'utf8'));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new SyntaxError('The wake policy is not an object.');
-  return parsed;
+  return acceptedPolicy(paths, path.basename(file, '.json'), parsed);
 }
 
 // The policies that could not be read at the start are read again, and a consent among them gets its worker once its file is whole.
 async function adoptSkipped(skipped, directory, options, controller) {
   for (const item of [...skipped]) {
     let policy;
-    try { policy = await readPolicyFile(path.join(directory, item.file)); } catch { continue; }
+    try { policy = await readPolicyFile(path.join(directory, item.file), options.paths); } catch { continue; }
     skipped.splice(skipped.indexOf(item), 1);
-    if (policy.kind !== 'relay-wake-policy' || policy.version !== 1 || policy.binding?.machine !== options.paths?.machine) continue;
+    if (policy?.kind !== 'relay-wake-policy' || policy.version !== 1 || policy.binding?.machine !== options.paths?.machine) continue;
     try {
       policy = await controller.wake.adopt(policy.binding) ?? policy;
       if (eligibleWake(policy, options, options.now?.() ?? Date.now())) controller.wake.start(policy.binding);
@@ -559,7 +608,15 @@ async function verifiedDelivery(options, runtime, binding, input = {}) {
   } catch {
     return { status: 'ambiguous', reason: 'SINK_AMBIGUOUS' };
   }
-  return classifySend(result);
+  const sent = classifySend(result);
+  // The turn that reads the waiting message is the one that answers its chat.
+  if (sent.status === 'submitted' && options.store) {
+    noteDelivery({ store: options.store, now: options.now ?? Date.now }, binding?.unitId);
+    // From now the turn is awaited: if the program says nothing, the watchdog says so.
+    if (binding?.unitId && binding?.nativeSessionId) turnAwaited({ store: options.store, now: options.now ?? (() => Date.now()) },
+      uuidV8(['session', binding.machine || options.paths?.machine, binding.client, binding.nativeSessionId, binding.unitId]));
+  }
+  return sent;
 }
 
 function classifySend(result) {
@@ -622,7 +679,10 @@ async function nativeSessionLive(options, runtime, binding) {
     if (!['open', 'stopping'].includes(run.state) || run.machine !== machine) continue;
     for (const attempt of run.attempts.filter(a => (!binding.runId ? a.role === 'coordinator' : run.id === binding.runId && a.role === binding.role) && !a.resolved)) {
       const file = path.join(options.paths.localDirectory, 'runs', id, 'intents', `${attempt.id}.json`);
-      const saved = await readOptionalJson(file), actor = saved?.binding;
+      const bytes = await readDurableFile(file);
+      let saved;
+      try { saved = JSON.parse(bytes); } catch { throw new CoreError(503, 'bootstrap_unavailable', 'The bootstrap file could not be protected.'); }
+      const actor = saved?.binding;
       if (actor?.nativeSessionId === binding.nativeSessionId && actor.client === binding.client && actor.unitId === binding.unitId
         && actor.sessionId === attempt.sessionId) return true;
     }
@@ -631,19 +691,14 @@ async function nativeSessionLive(options, runtime, binding) {
     ?? (binding.unitId ? uuidV8(['session', machine, binding.client, binding.nativeSessionId, binding.unitId]) : null);
   if (!sessionId) return false;
   const directory = path.join(options.paths.localDirectory, 'session-starts');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false;
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   const owned = runtime?.ownedPids ?? options.ownedPids;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    const bytes = await readDurableFile(path.join(directory, name));
     let journal;
     try {
-      journal = JSON.parse(await readFile(path.join(directory, name), 'utf8'));
+      journal = JSON.parse(bytes);
     } catch {
       continue;
     }
@@ -676,51 +731,58 @@ export async function composeCore(options) {
   const bus = options.bus ?? createEventBus({ now: options.now, machine: paths.machine, mind: paths.mind });
   const credentials = options.credentials ?? createCredentialStore({ now: options.now ?? (() => Date.now()) });
   const bootstrap = { valid: false, secret: null, secretBytes: null, file: null, record: null };
-  const runtime = await openServiceSync({ ...options, paths, bus }, paths);
-  await recoverContexts({ ...options, paths, bus, now: options.now ?? (() => Date.now()) });
-  const http = await createHttpServer({
-    ...options,
-    assetDir: options.assetDir ?? fileURLToPath(new URL('../../gui/app/', import.meta.url)),
-    paths,
-    bus,
-    credentials,
-    bootstrap,
-    handlers: options.handlers ?? {},
-    ledger: runtime.ledger,
-    sync: runtime.sync,
-    pulse: runtime.pulse,
-    relanControl: input => controlRelan(runtime, input),
-    relayPlusControl: input => runtime.relayPlus.control(input),
-    settingsOwner: runtime.settingsOwner,
-    additionOwner: runtime.settingsOwner,
-  });
-  bindRuntime({ http, runtime });
+  const { runtime, connectRelayPlus } = await openServiceSync({ ...options, paths, bus }, paths);
   const runContext = { ...options, paths, bus, now: options.now ?? (() => Date.now()), settingsOwner: runtime.settingsOwner };
-  await recoverRuns(runContext);
-  const runSupervisor = await openRunSupervisor(runContext);
-  const closeHttp = http.close.bind(http);
-  http.close = async () => {
-    http.stopAdmission();
+  let http;
+  async function closeRuns() {
+    http?.stopAdmission();
     await closeRunSupervisor(runContext);
-    await Promise.allSettled(Object.values(options.adapters ?? {}).map(adapter => adapter.close?.()));
-    await http.drainRequests();
+    await Promise.all(Object.values(options.adapters ?? {}).map(adapter => adapter.close?.()));
+    await http?.drainRequests();
     await drainRunLaunches(runContext);
     await closeRunProcesses(runContext);
-    return closeHttp();
-  };
+  }
   try {
-    await publishBootstrap({ ...options, paths }, http.port, bootstrap);
+    await recoverContexts(runContext);
+    await recoverRuns(runContext);
+    const runSupervisor = await openRunSupervisor(runContext);
+    http = await openBootstrappedHttp({
+      ...options,
+      assetDir: options.assetDir ?? fileURLToPath(new URL('../../gui/app/', import.meta.url)),
+      paths,
+      bus,
+      credentials,
+      bootstrap,
+      handlers: options.handlers ?? {},
+      ledger: runtime.ledger,
+      sync: runtime.sync,
+      pulse: runtime.pulse,
+      relanControl: input => controlRelan(runtime, input),
+      relayPlusControl: input => runtime.relayPlus.control(input),
+      settingsOwner: runtime.settingsOwner,
+      additionOwner: runtime.settingsOwner,
+    }, connectRelayPlus);
     await armServiceBeat(runtime);
+    bindRuntime({ http, runtime });
+    const closeHttp = http.close.bind(http);
+    http.close = async () => {
+      await closeRuns();
+      await closeHttp();
+    };
+    return { bus, credentials, http, bootstrap, runtime, runSupervisor };
   } catch (error) {
-    await http.close();
+    try { await closeRuns(); }
+    finally {
+      try { await closeServiceSync(runtime, { beat: false }); } finally { await http?.close(); }
+    }
     throw error;
   }
-  return { bus, credentials, http, bootstrap, runtime, runSupervisor };
 }
 
 function serviceInUse(handle) {
   // Viewer logout and native launch closure release the existing host/session leases.
-  return (handle.runSupervisor?.openCount ?? 0) > 0 || (handle.http?.viewers?.size ?? 0) > 0 || (handle.bridge?.launches?.size ?? 0) > 0 || (handle.options.store?.ownedExecutions?.size ?? 0) > 0;
+  return handle.runSupervisor?.countVerified === false || (handle.runSupervisor?.openCount ?? 0) > 0
+    || (handle.http?.viewers?.size ?? 0) > 0 || (handle.bridge?.launches?.size ?? 0) > 0 || (handle.options.store?.ownedExecutions?.size ?? 0) > 0;
 }
 
 export async function stopService(handle, { force = false } = {}) {
@@ -861,10 +923,10 @@ function quietTimer(fn, ms) {
 
 function bindRuntime(handle) {
   const closeHttp = handle.http.close.bind(handle.http);
-  handle.http.close = async () => {
+  handle.http.close = async ({ beat = true } = {}) => {
     try {
       await handle.http.drain();
-      await closeServiceSync(handle.runtime);
+      await closeServiceSync(handle.runtime, { beat });
     } finally {
       await closeHttp();
     }
@@ -877,16 +939,27 @@ async function openServiceSync(options, paths, { migrate = true } = {}) {
   const sync = openSync({ store: options.store, paths, now, projects: options.projects ?? [] });
   let relan = null;
   let relayPlus = null;
-  const usingRelan = options.originKind === 'relan' || options.relan?.enabled === true;
-  const usingRelayPlus = options.originKind === 'relay-plus' || options.relayPlus?.enabled === true;
+  let startupReady = false;
+  const startup = Promise.withResolvers();
+  let transportsReady = false;
+  // One service: a configured origin of any kind carries the local mirror and the member network, with no choice between them.
+  const usingRelan = ORIGIN_KINDS.includes(options.originKind) || options.relan?.enabled === true;
+  const explicitRelan = options.originKind === 'relan' || options.relan?.enabled === true;
+  // Every configured mirror can sync over the internet. The runtime starts its feed only
+  // with a saved Cosmic sign-in and closes it when that sign-in is removed.
+  const usingRelayPlus = ORIGIN_KINDS.includes(options.originKind) || options.relayPlus?.enabled === true;
+  // Only an eager watcher needs the implicit ReLAN's join state before it takes its baseline.
+  const deferImplicitRelan = usingRelan && !explicitRelan && options.deferSync === true;
+  const observationHeld = () => relan?.status().holding === true;
   const keyProvider = usingRelan || usingRelayPlus
     ? keyId => relayPlus?.keyProvider(keyId) ?? relan?.keyProvider(keyId) ?? null : null;
   const origin = openOrigin({ store: options.store, paths, now, machine: paths.machine, keyProvider });
   const ledger = openLedger({ store: options.store, paths, now, machine: paths.machine });
   const pulse = createPulse({ sync, origin, ledger, now, setTimeout: quietTimer, clearTimeout,
-    ...(usingRelayPlus ? { encryption: () => relayPlus?.ready() ? relayPlus.encryption() : relan.encryption(), keyProvider,
-      ready: () => relayPlus?.ready() === true || relan?.status().paired === true }
-      : usingRelan ? { encryption: () => relan.encryption(), keyProvider, ready: () => relan?.status().paired === true } : {}) });
+    ready: () => transportsReady && ((!usingRelan && !usingRelayPlus)
+      || (usingRelayPlus && relayPlus.ready()) || relan?.status().publishing === true),
+    ...(usingRelayPlus ? { encryption: () => relayPlus?.ready() ? relayPlus.encryption() : relan.encryption(), keyProvider }
+      : usingRelan ? { encryption: () => relan.encryption(), keyProvider } : {}) });
   const runtime = {
     sync,
     origin,
@@ -902,43 +975,93 @@ async function openServiceSync(options, paths, { migrate = true } = {}) {
     env: options.env ?? process.env,
     clientOptions: Array.isArray(options.clients) ? options.clients : null,
     startedAt: new Date(options.startedAt ?? now()).toISOString(),
+    releaseStartup: startup.resolve,
   };
   runtime.settingsOwner = createSettingsOwner({ ...options, paths, now, sync, pulse, ledger, bus: runtime.bus, startedAt: runtime.startedAt });
-  runtime.lockWatch = watchHeldLocks(options.store, paths.localDirectory);
-  await recoverTransactions(options.store, { beforeRecover: () => refreshClusterProjects(runtime.settingsOwner) });
-  await refreshAdditionProjects(runtime.settingsOwner);
-  if (migrate) await migrateClusters(runtime.settingsOwner);
-  await refreshClusterProjects(runtime.settingsOwner);
-  try {
-    relayPlus = await createRelayPlus({ ...options.relayPlus, enabled: usingRelayPlus, origin, machine: paths.machine,
+  function onReplicated() {
+    // A joining machine must apply the history it just received before ReLAN releases its local baseline.
+    if (!startupReady || ((!transportsReady || !runtime.syncStarted) && !observationHeld())) {
+      runtime.originWaiting = true;
+      return;
+    }
+    runtime.originWaiting = false;
+    return reconcileOrigin(runtime);
+  }
+  async function startRelan() {
+    relan = await createRelan({
+      ...options.relan,
+      // Every entry point keeps confined stores off the real LAN unless the caller supplies addresses.
+      addresses: options.relan?.addresses ?? (options.store.confineRoot ? () => [] : undefined),
+      medium: options.medium ?? options.relan?.medium,
+      entry: options.network?.entry,
+      originKind: options.originKind,
+      origin, localDirectory: paths.localDirectory, machine: paths.machine, store: options.store,
+      keyProvider: keyId => relayPlus?.keyProvider(keyId) ?? null,
+      aclRunner: options.aclRunner, now, startedAt: options.startedAt ?? now(),
+      onKey: (material) => {
+        if (runtime.closed) return;
+        options.network?.rememberKey(material?.relanId).catch(error => { runtime.lastError = error; });
+        if (transportsReady) runtime.startSync?.().then(() => pulse.resume()).catch(error => { runtime.lastError = error; });
+      },
+      onReplicated: async () => {
+        // ReLAN awaits this callback before marking the import complete.
+        if (!startupReady && relan?.status().join?.phase === 'importing') {
+          await startup.promise;
+          if (runtime.closed) throw new CoreError(503, 'service_unavailable', 'The service closed before the import was applied.');
+        }
+        return onReplicated();
+      },
+    });
+    runtime.relan = relan;
+  }
+  async function startOptionalRelan() {
+    try {
+      await startRelan();
+    } catch (error) {
+      runtime.lastError = error;
+      runtime.bus?.emit({ name: 'issue.changed', data: { issue: 'network_unavailable', code: error?.code ?? 'relan_unavailable' } });
+    }
+  }
+  function wakeTransports() {
+    if (!transportsReady) return;
+    relan?.wake();
+    if (usingRelayPlus) relayPlus.wake();
+  }
+  async function connectRelayPlus() {
+    startupReady = true;
+    startup.resolve();
+    if (options.deferSync !== true) await runtime.startSync();
+    const relayPlusOptions = { ...options.relayPlus, enabled: usingRelayPlus, origin, machine: paths.machine,
       localDirectory: paths.localDirectory, store: options.store, aclRunner: options.aclRunner,
       keyProvider, onKey: async () => {
-        if (runtime.closed) return;
+        if (!transportsReady || runtime.closed) return;
         await runtime.startSync?.();
         if (runtime.syncStarted) await pulse.resume();
       },
-      onReplicated: () => {
-        if (!runtime.syncStarted) { runtime.originWaiting = true; return; }
-        return reconcileOrigin(runtime);
-      } });
+      onReplicated };
+    // The id Relay+ shares between computers is resolved from the network identity when nobody configured one; a configured
+    // or already used id keeps its encryption context.
+    if (options.network) Object.defineProperty(relayPlusOptions, 'mindId', { enumerable: true, configurable: true,
+      get: () => options.network.mindId(relan?.status().relanId ?? null) ?? undefined });
+    relayPlus = await createRelayPlus(relayPlusOptions);
     runtime.relayPlus = relayPlus;
-    if (usingRelan) {
-      relan = await createRelan({
-        ...options.relan,
-        origin, localDirectory: paths.localDirectory, machine: paths.machine, store: options.store,
-        keyProvider: keyId => relayPlus?.keyProvider(keyId) ?? null,
-        aclRunner: options.aclRunner, now, startedAt: options.startedAt ?? now(),
-        onKey: () => {
-          if (runtime.closed) return;
-          runtime.startSync?.().then(() => pulse.resume()).catch(error => { runtime.lastError = error; });
-        },
-        onReplicated: () => {
-          if (!runtime.syncStarted) { runtime.originWaiting = true; return; }
-          return reconcileOrigin(runtime);
-        },
-      });
-      runtime.relan = relan;
-    }
+    if (deferImplicitRelan) await startOptionalRelan();
+    transportsReady = true;
+    if (runtime.syncStarted) await pulse.resume();
+    else if (options.deferSync !== true) await runtime.startSync();
+    wakeTransports();
+    if (runtime.originWaiting) onReplicated()?.catch(error => { runtime.lastError = error; });
+  }
+  try {
+    runtime.lockWatch = watchHeldLocks(options.store, paths.localDirectory);
+    await recoverTransactions(options.store, { beforeRecover: () => refreshClusterProjects(runtime.settingsOwner) });
+    await refreshAdditionProjects(runtime.settingsOwner);
+    if (migrate) await migrateClusters(runtime.settingsOwner);
+    await refreshClusterProjects(runtime.settingsOwner);
+    // Devices and the machine view need the removal list too. Without ReLAN status, their heartbeat fallback
+    // can show a removed computer as online even while publication is paused.
+    if (explicitRelan) await startRelan();
+    else if (usingRelan && !deferImplicitRelan) await startOptionalRelan();
     try {
       await recoverIncomingGroups(sync);
     } catch (error) {
@@ -948,11 +1071,15 @@ async function openServiceSync(options, paths, { migrate = true } = {}) {
     // A service that answers first (deferSync) starts its first pass over the files, the publication of what is staged and the
     // settings report when the first view has been served, instead of before it listens: on a large M1ND those took the
     // start from seconds to tens of seconds. startSync is that start, and it runs once.
-    const defer = options.deferSync === true || usingRelan || usingRelayPlus;
-    runtime.unwatchProject = await watchLocalChanges(runtime, changes => emitObserved(runtime, changes), { deferBaseline: defer });
+    const defer = options.deferSync === true;
+    runtime.unwatchProject = await watchLocalChanges(runtime, changes => emitObserved(runtime, changes), { deferBaseline: defer || observationHeld() });
     runtime.syncStarted = false;
     runtime.startSync = () => {
-      if ((usingRelan || usingRelayPlus) && !relayPlus.ready() && !relan?.status().paired) return Promise.resolve();
+      // A machine that is joining a network, or has not chosen between joining and creating one, observes nothing of its own yet:
+      // what it holds are provisional defaults, and the history of the network is applied before any of it can be taken for a
+      // change. The start is made again when the join completes or the person creates the network.
+      if (observationHeld()) return runtime.syncStart ?? Promise.resolve();
+      // Local observation and settings do not need a network key; the pulse gates encrypted publication itself.
       runtime.syncStart ??= (async () => {
         try {
           if (runtime.closed) return;
@@ -966,26 +1093,15 @@ async function openServiceSync(options, paths, { migrate = true } = {}) {
           runtime.bus?.emit({ name: 'issue.changed', data: { issue: 'sync_start_failed', code: error?.code ?? 'sync_failed' } });
         }
         runtime.syncStarted = true;
-        if (runtime.originWaiting && !runtime.closed) {
-          runtime.originWaiting = false;
-          reconcileOrigin(runtime).catch((error) => { runtime.lastError = error; });
-        }
+        if (runtime.originWaiting && !runtime.closed) onReplicated()?.catch(error => { runtime.lastError = error; });
       })();
       return runtime.syncStart;
     };
-    if (options.deferSync !== true) await runtime.startSync();
     runtime.unwatch = watchOrigin(origin, () => {
-      relan?.wake();
-      if (usingRelayPlus) relayPlus?.wake();
-      if (!runtime.syncStarted) {
-        runtime.originWaiting = true;
-        return;
-      }
-      reconcileOrigin(runtime).catch((error) => {
-        runtime.lastError = error;
-      });
+      wakeTransports();
+      onReplicated()?.catch(error => { runtime.lastError = error; });
     });
-    return runtime;
+    return { runtime, connectRelayPlus };
   } catch (error) {
     await closeServiceSync(runtime, { beat: false });
     throw error;
@@ -996,6 +1112,49 @@ async function controlRelan(runtime, input) {
   if (!runtime.relan) throw new CoreError(503, 'relan_unavailable', 'This service is not configured for ReLAN.');
   const relan = runtime.relan;
   if (input.action === 'status') return relan.status();
+  // Joining with the permission of a member (task 070, B13b). The desktop person asks, answers and chooses; nothing here reads a code.
+  if (input.action === 'request-join') {
+    if (input.host !== undefined && typeof input.host !== 'string') throw new CoreError(422, 'invalid_body', 'The member address must be a string.');
+    if (input.relanId !== undefined && typeof input.relanId !== 'string') throw new CoreError(422, 'invalid_body', 'The network identity must be a string.');
+    await relan.requestJoin({ ...(input.host !== undefined ? { host: input.host } : {}), ...(input.relanId !== undefined ? { relanId: input.relanId } : {}) });
+    return relan.status();
+  }
+  if (input.action === 'cancel-join') return relan.cancelJoin();
+  if (['approve', 'decline', 'cancel-enrollment'].includes(input.action)) {
+    if (typeof input.id !== 'string') throw new CoreError(422, 'invalid_body', 'The join request id is required.');
+    if (input.binding !== undefined && typeof input.binding !== 'string') throw new CoreError(422, 'invalid_body', 'The verification binding must be a string.');
+    if (input.action === 'approve') await relan.approveEnrollment({ id: input.id, binding: input.binding });
+    else if (input.action === 'decline') await relan.declineEnrollment({ id: input.id });
+    else await relan.cancelEnrollment({ id: input.id });
+    return relan.status();
+  }
+  if (input.action === 'choose') {
+    if (typeof input.choice !== 'string') throw new CoreError(422, 'invalid_body', 'The choice is required.');
+    await relan.chooseEntry(input.choice);
+    return relan.status();
+  }
+  // Putting a computer out (B21e correction): the host makes a new network key and hands it, sealed, to the computers that stay.
+  if (input.action === 'put-out') {
+    if (typeof input.machine !== 'string') throw new CoreError(422, 'invalid_body', 'The machine to put out is required.');
+    await relan.putOut(input.machine);
+    return relan.status();
+  }
+  // The person of this computer accepts that another computer took over as host while the host was away (B21e security).
+    if (input.action === 'handoff-host') {
+      if (typeof input.machine !== 'string') throw new CoreError(422, 'invalid_body', 'The next host computer is required.');
+      return relan.handoffHost(input.machine);
+    }
+    if (input.action === 'accept-host') {
+    if (typeof input.machine !== 'string') throw new CoreError(422, 'invalid_body', 'The computer that took over is required.');
+    await relan.acceptHost(input.machine);
+    return relan.status();
+  }
+  // The person rejects that host change (B21e security 5): the current host stays and the removals that take-over made end here.
+  if (input.action === 'reject-host') {
+    if (typeof input.machine !== 'string') throw new CoreError(422, 'invalid_body', 'The computer that offered to take over is required.');
+    await relan.rejectHost(input.machine);
+    return relan.status();
+  }
   if (input.action === 'code') {
     const pairing = await relan.showCode();
     return { ...relan.status(), pairing };
@@ -1011,7 +1170,7 @@ async function controlRelan(runtime, input) {
     if (input.host !== undefined && typeof input.host !== 'string') throw new CoreError(422, 'invalid_body', 'The ReLAN host address must be a string.');
     if (input.host === undefined) await relan.join(input.code);
     else await relan.join(input.code, { host: input.host });
-  } else if (input.action === 'host') await relan.host();
+  } else if (input.action === 'host') await relan.host({ takeover: input.choice === 'takeover' });
   else if (input.action === 'leave') {
     await runtime.pulse.flush();
     return relan.leave();
@@ -1070,13 +1229,19 @@ function watchHeldLocks(store, localDirectory) {
 async function closeServiceSync(runtime, { beat = true } = {}) {
   if (!runtime || runtime.closed) return;
   runtime.closed = true;
+  runtime.releaseStartup();
   if (runtime.lockWatch) clearInterval(runtime.lockWatch);
   if (runtime.beatTimer) clearInterval(runtime.beatTimer);
   runtime.beatTimer = null;
-  if (runtime.unwatch) await runtime.unwatch();
+  let closeError;
+  async function release(action) {
+    try { await action(); } catch (error) { closeError ??= error; }
+  }
+  if (runtime.unwatch) await release(runtime.unwatch);
   runtime.unwatch = null;
-  if (runtime.unwatchProject) await runtime.unwatchProject();
+  if (runtime.unwatchProject) await release(runtime.unwatchProject);
   runtime.unwatchProject = null;
+  await Promise.allSettled([runtime.syncStart, runtime.pendingBeat, runtime.settingsOwner.refreshing]);
   if (runtime.reconciling) await runtime.reconciling.catch(() => {});
   if (beat) {
     try {
@@ -1085,10 +1250,13 @@ async function closeServiceSync(runtime, { beat = true } = {}) {
       // A failed final beat must not leave the watcher or the pulse open.
     }
   }
-  await runtime.pulse.close().done;
-  await runtime.relan?.close();
-  await runtime.relayPlus?.close();
-  await closeOrigin(runtime.origin);
+  // A Settings report can return while its repository scan and Git reads are still running.
+  await release(() => runtime.settingsOwner.discoverySaved);
+  await release(() => runtime.pulse.close().done);
+  await release(() => runtime.relan?.close());
+  await release(() => runtime.relayPlus?.close());
+  await release(() => closeOrigin(runtime.origin));
+  if (closeError) throw closeError;
 }
 
 async function reconcileOrigin(runtime) {
@@ -1113,6 +1281,7 @@ async function reconcileIncoming(runtime) {
     if (previous) await publishSyncState(runtime);
   } catch (error) {
     runtime.lastError = error;
+    if (durableFileFailure(error)) throw error;
     await recordInboundFailure(runtime.sync, error);
     await publishSyncState(runtime);
     throw error;
@@ -1150,14 +1319,19 @@ async function receiveOrigin(runtime) {
   const bindings = await ownerBindings(runtime.sync);
   const provider = {
     keyProvider: runtime.origin.keyProvider,
-    async readHead(machine) { return readHead(runtime.origin, machine); },
+    async readHead(machine) {
+      const head = await readHead(runtime.origin, machine);
+      const roster = acceptedRoster(runtime.paths);
+      return !roster || acceptedHead(head, roster) ? head : null;
+    },
     async readPack(machine, sequence) { return readOriginPack(runtime.origin, machine, sequence); },
   };
   for (const machine of names) {
     if (runtime.closed) return;
     await mirrorBeat(runtime, machine);
     if (machine === runtime.origin.machine) continue;
-    const head = await readHead(runtime.origin, machine);
+    const head = await provider.readHead(machine);
+    if (!head) continue;
     const sequence = head?.sequence ?? 0;
     const receivedBytes = await readBytes(runtime.sync.store, path.join(runtime.paths.localDirectory, 'received', machine, 'head.json'));
     const received = receivedBytes ? validateHead(receivedBytes, { machine }) : null;
@@ -1170,11 +1344,14 @@ async function receiveOrigin(runtime) {
       if (!packed) continue;
       const applied = await applyPack(runtime.sync, packed, {
         provider,
+        expectedMachine: machine, expectedSequence: index,
         bindings,
         ledger: runtime.ledger,
         projects: runtime.sync.projects,
       });
+      if (applied.status === 'refused') break;
       await emitImported(runtime, applied);
+      await noteSyncConflicts(runtime);
     }
   }
   await retryPending(runtime, provider, bindings);
@@ -1191,32 +1368,31 @@ async function receiveOrigin(runtime) {
 
 async function retryPending(runtime, provider, bindings) {
   const root = path.join(runtime.paths.localDirectory, 'received', 'pending');
-  let machines = [];
-  try {
-    machines = await readdir(root, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
+  const machines = await listDurableDirectory(root, { withFileTypes: true });
   for (const machine of machines) {
     if (runtime.closed) return;
     if (!machine.isDirectory() || machine.isSymbolicLink()) continue;
-    const names = await readdir(path.join(root, machine.name));
+    const names = await listDurableDirectory(path.join(root, machine.name));
     for (const name of names) {
       if (runtime.closed) return;
       if (!name.endsWith('.json')) continue;
       const sequence = Number(name.slice(0, -'.json'.length));
       if (!Number.isInteger(sequence)) continue;
+      const head = await provider.readHead(machine.name);
+      if (!head || sequence > head.sequence) continue;
       const packed = await readOriginPack(runtime.origin, machine.name, sequence);
       if (!packed) continue;
       const applied = await applyPack(runtime.sync, packed, {
         provider,
+        expectedMachine: machine.name, expectedSequence: sequence,
         bindings,
         ledger: runtime.ledger,
         projects: runtime.sync.projects,
       });
+      if (applied.status === 'refused') continue;
       await applyImportedDecisions(runtime, applied);
       await emitImported(runtime, applied);
+      await noteSyncConflicts(runtime);
     }
   }
 }
@@ -1245,6 +1421,14 @@ async function applyImportedDecisions(runtime, result) {
   if (!ids.size && !revocations) return;
   const context = { store: runtime.sync.store, paths: runtime.paths, now: runtime.now, projects: runtime.sync.projects ?? [], bus: runtime.bus };
   await applyQueuedDecisions(context, ids.size ? [...ids] : [], revocations);
+}
+
+// A file of this M1ND changed on two computers while they were apart: sync keeps the other version beside it and leaves an
+// event; each becomes one conflict ask in the Overseer's conversation (B21c). The copy stays whatever happens here.
+async function noteSyncConflicts(runtime) {
+  if (!(runtime.sync?.store?.events ?? []).some(event => event?.type === 'sync.conflict')) return;
+  const context = { store: runtime.sync.store, paths: runtime.paths, now: runtime.now, bus: runtime.bus, projects: runtime.sync.projects ?? [] };
+  try { await recordSyncConflicts(context, runtime.sync.store.events); } catch { /* the copies stay; the next pack tries again */ }
 }
 
 async function emitImported(runtime, result) {
@@ -1478,11 +1662,11 @@ function editorKind(file) {
 
 async function catalogResourceId(runtime, project, file, kind) {
   try {
-    const catalog = JSON.parse(await readFile(path.join(runtime.paths.mind, 'user', 'gui', 'resources.json'), 'utf8'));
+    const catalog = JSON.parse(await readDurableFile(path.join(runtime.paths.mind, 'user', 'gui', 'resources.json')));
     const entry = (catalog?.resources ?? []).find((item) => item?.project === project && item?.path === file && typeof item.id === 'string');
     if (entry) return entry.id;
   } catch (error) {
-    if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    if (!(error instanceof SyntaxError)) throw error;
   }
   return uuidV8(['editor', kind, project, file]);
 }
@@ -1523,13 +1707,7 @@ async function ownerBindings(sync) {
 }
 
 async function readJsonTree(directory, visit) {
-  let entries = [];
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const full = path.join(directory, entry.name);
@@ -1539,7 +1717,7 @@ async function readJsonTree(directory, visit) {
     }
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     try {
-      await visit(JSON.parse(await readFile(full, 'utf8')));
+      await visit(JSON.parse(await readRequiredDurableFile(full, 'utf8')));
     } catch (error) {
       if (error instanceof SyntaxError) continue;
       throw error;
@@ -1551,7 +1729,33 @@ function assertReady(options) {
   if (!options?.paths?.mind || !options?.store) throw new CoreError(503, 'service_unavailable', 'The service needs a configured M1ND.');
 }
 
-async function publishBootstrap(options, httpPort, state) {
+async function openBootstrappedHttp(options, activate) {
+  const host = options.host ?? '127.0.0.1';
+  const ipFamily = isIP(host);
+  const { address, family } = ipFamily ? { address: host, family: ipFamily } : await lookup(host);
+  const port = Number(options.port ?? 0);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('The HTTP port must be between 0 and 65535.');
+  // Reserve the OS-assigned port without listening. Node 22 has no public bound-socket API.
+  const socket = net._createServerHandle(address, port, family);
+  const bound = {};
+  const errno = typeof socket === 'number' ? socket : socket.getsockname(bound);
+  if (errno) {
+    if (typeof socket !== 'number') socket.close();
+    const code = getSystemErrorName(errno);
+    throw Object.assign(new Error(`bind ${code} ${address}:${port}`), { code, errno, syscall: 'bind', address, port });
+  }
+  try {
+    return await publishBootstrap(options, bound.port, options.bootstrap, async () => {
+      await activate();
+      return createHttpServer({ ...options, port: { handle: socket } });
+    });
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
+}
+
+async function publishBootstrap(options, httpPort, state, openHttp) {
   const now = options.now ?? (() => Date.now());
   const startedAt = new Date(options.startedAt ?? now()).toISOString();
   const origin = `http://127.0.0.1:${httpPort}`;
@@ -1568,7 +1772,6 @@ async function publishBootstrap(options, httpPort, state) {
   const local = { format: 'hivem1nd-service-local-v1', pid: process.pid, origin, startedAt }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
   const file = bootstrapPath(options);
   try {
-    await writeDescriptor(options.store, activePath(options), Buffer.from(`${canonicalJson(active)}\n`));
     await atomicWrite(options.store, path.join(options.paths.localDirectory, 'service.json'), Buffer.from(`${canonicalJson(local)}\n`));
     await atomicWrite(options.store, file, Buffer.from(`${canonicalJson(record)}\n`));
     state.file = file;
@@ -1581,8 +1784,9 @@ async function publishBootstrap(options, httpPort, state) {
       store: options.store,
       fail: options.bootstrapFail === true,
     });
+    await writeDescriptor(options.store, activePath(options), Buffer.from(`${canonicalJson(active)}\n`));
     state.valid = true;
-    return record;
+    return await openHttp();
   } catch (error) {
     state.valid = false;
     state.secret = null;
@@ -1691,23 +1895,17 @@ async function readConfiguredMind(options) {
   const cosmic = options.cosmicPath ? path.resolve(options.cosmicPath) : localCosmic({ platform, env, home });
   const mindPath = path.resolve(options.mindPath);
   const root = path.join(cosmic, 'onem1nd-service', mindKeyFor(mindPath, platform));
-  let entries = [];
-  try {
-    entries = await readdir(root, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') throw new CoreError(503, 'mind_not_configured', 'The M1ND has no service configuration.');
-    throw error;
-  }
+  const entries = await listDurableDirectory(root, { withFileTypes: true });
   const found = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     const file = path.join(root, entry.name, 'config.json');
-    await assertNoLinks(file);
+    const bytes = await readDurableFile(file);
+    if (bytes === null) continue;
     let parsed;
     try {
-      parsed = JSON.parse(await readFile(file, 'utf8'));
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
+      parsed = JSON.parse(bytes);
+    } catch {
       throw new CoreError(422, 'invalid_body', 'The service configuration is not valid.');
     }
     found.push({ machine: entry.name, file, parsed });
@@ -1743,6 +1941,7 @@ function createRuntimeStore(paths, options) {
 async function startWakeController(options, nonce) {
   const wake = await createRelayWakeController({
     mindPath: options.paths.mind,
+    localDirectory: options.paths.localDirectory, aclRunner: options.aclRunner ?? options.store?.aclRunner,
     hostname: options.paths.machine,
     pollIntervalMs: 1000,
     clock: {
@@ -1803,7 +2002,7 @@ export function openNativeAdapters(env = process.env, hooks = {}) {
   return {
     adapters,
     async close() {
-      await Promise.all(Object.values(adapters).map((adapter) => adapter.close()));
+      await Promise.all(Object.values(adapters).map((adapter) => adapter.close?.()));
     },
   };
 }
@@ -1812,9 +2011,9 @@ async function armServiceBeat(runtime, { settings = true } = {}) {
   if (!runtime || runtime.closed || runtime.beatTimer) return runtime?.beat ?? null;
   runtime.beat = await publishServiceBeat(runtime, 'running', { settings });
   runtime.beatTimer = setInterval(() => {
-    publishServiceBeat(runtime, 'running').catch((error) => {
+    runtime.pendingBeat ??= publishServiceBeat(runtime, 'running').catch((error) => {
       runtime.lastError = error;
-    });
+    }).finally(() => { runtime.pendingBeat = null; });
   }, 60000);
   runtime.beatTimer.unref?.();
   return runtime.beat;
@@ -1822,6 +2021,8 @@ async function armServiceBeat(runtime, { settings = true } = {}) {
 
 async function closeOwned(handle, { beat = true } = {}) {
   if (handle.syncTimer) clearTimeout(handle.syncTimer);
+  handle.limitWaits?.close();
+  handle.turnWatch?.close();
   handle.http?.stopAdmission();
   let runContext;
   if (handle.options?.store) {
@@ -1829,10 +2030,14 @@ async function closeOwned(handle, { beat = true } = {}) {
     await closeRunSupervisor(runContext);
   }
   await handle.adopted?.controller?.close?.();
-  if (handle.adapters?.close) await handle.adapters.close().catch(() => {});
+  if (handle.adapters?.close) await handle.adapters.close();
   await handle.http?.drainRequests();
-  if (runContext) { await drainRunLaunches(runContext); await closeRunProcesses(runContext); }
-  if (handle.http?.close) await handle.http.close().catch(() => {});
+  if (runContext) {
+    await drainRunLaunches(runContext); await closeRunProcesses(runContext);
+    // A clean close leaves no marker; a run that ended without one is what leaves copies behind (E:9.5).
+    await import('./work-copies.mjs').then(module => module.markCleanClose(runContext)).catch(() => {});
+  }
+  if (handle.http?.close) await handle.http.close({ beat }).catch(() => {});
   else if (handle.runtime && !handle.runtime.closed) await closeServiceSync(handle.runtime, { beat }).catch(() => {});
   if (handle.listener?.close) await handle.listener.close().catch(() => {});
   await closeBridge(handle.bridge).catch(() => {});

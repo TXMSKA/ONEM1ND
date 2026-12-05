@@ -1,8 +1,9 @@
+import { durableFileFailure } from '../relan/durable-files.mjs';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CoreError, canonicalJson, hashBytes, validateMachineName } from '../service/identity.mjs';
 import { decodePack, validateHead } from '../sync/pack.mjs';
-import { classifyRelayFailure } from './client.mjs';
+import { classifyRelayFailure, readRelayBody, RelayHeadListingChanged, relayRetryAfter, syncRetryPolicy } from './client.mjs';
 
 const SEGMENT = /^[A-Za-z0-9_-]{1,64}$/;
 const HEAD = /^writers\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{1,64})\/heads\/([0-9]{1,20})\.enc$/;
@@ -48,7 +49,11 @@ export function openRelayPlusTransport({ client, computerId, machine, generation
     do {
       let page;
       try { page = await request(`${DATASET}/objects?limit=1000${after ? `&after=${encodeURIComponent(after)}` : ''}`); }
-      catch (error) { if (error.status === 404 || error.code === 'not_found') return []; throw error; }
+      catch (error) {
+        if (error.status !== 404 && error.code !== 'not_found') throw error;
+        if (after) throw new RelayHeadListingChanged();
+        return [];
+      }
       result.push(...page.objects);
       if (page.after && page.after === after) throw new CoreError(502, 'invalid_response', 'The object listing cursor did not advance.');
       after = page.after;
@@ -132,7 +137,8 @@ export function openRelayPlusTransport({ client, computerId, machine, generation
       const nextLocations = new Map();
       for (const [namespace, candidate] of candidates) {
         const bytes = await read(candidate.path);
-        if (!bytes) continue; // A writer may remove an old head between listing and download; the held feed retries.
+        // Pruning can race discovery. The caller must retry before treating the dataset as empty.
+        if (!bytes) throw new RelayHeadListingChanged();
         if (hashBytes(bytes) !== candidate.object.sha256 || bytes.length !== candidate.object.size) throw new CoreError(422, 'corrupt_resource', 'The Relay+ head checksum does not match.');
         const head = await openHead(bytes, candidate.path);
         if (!head) continue;
@@ -159,7 +165,7 @@ export function openRelayPlusTransport({ client, computerId, machine, generation
       return bytes;
     },
     async writePack(owner, sequence, value) {
-      if (owner !== machine) throw new CoreError(403, 'writer_forbidden', 'Only this computer may publish its writer namespace.');
+      if (owner !== machine) throw new CoreError(403, 'writer_forbidden', 'Only this device may publish its writer namespace.');
       const bytes = Buffer.from(value);
       const decoded = decodePack(bytes, { machine: owner, keyProvider });
       if (decoded.header.sequence !== sequence || decoded.header.encryption.algorithm !== 'aes-256-gcm' || decoded.header.encryption.keyId !== keyId) throw new CoreError(422, 'invalid_pack', 'Relay+ requires a pack encrypted with the M1ND key.');
@@ -201,17 +207,24 @@ export function openRelayPlusTransport({ client, computerId, machine, generation
 
 // The caller connects applyPage/rebuild to Smart Pulse; the feed adds no periodic sync timer.
 export function createRelayPlusFeed({ client, loadCursor = async () => null, saveCursor,
-  applyPage, rebuild, onState = () => {}, wait = delay } = {}) {
+  applyPage, rebuild, onState = () => {}, onFailure, wait = delay, now = Date.now } = {}) {
   let running = null;
   let controller = null;
   const pause = async (seconds, signal) => { if (seconds > 0) await wait(seconds * 1000, undefined, { signal }); };
   const page = async (cursor, signal) => {
     const response = await client.response(`/v1/changes?limit=1000${cursor ? `&after=${encodeURIComponent(cursor)}` : ''}`, { signal });
-    return { value: await response.json(), retryAfter: Number(response.headers.get('retry-after')) || 0 };
+    signal.throwIfAborted();
+    const cooling = pause(relayRetryAfter(response.headers.get('Retry-After'), now()), signal);
+    const body = response.text ? readRelayBody(response) : response.json();
+    // Drain the body during the wait. A cut body must also respect the header before retrying.
+    const [value] = await Promise.all([body, cooling]).catch(async error => { await cooling; throw error; });
+    signal.throwIfAborted();
+    return value;
   };
   const run = async signal => {
     let cursor = await loadCursor();
     let recovering = false;
+    let failures = 0;
     while (!signal.aborted) {
       try {
         if (recovering) {
@@ -219,19 +232,20 @@ export function createRelayPlusFeed({ client, loadCursor = async () => null, sav
           const fresh = await page(null, signal);
           const bootstrap = await client.request('/v1/bootstrap', { signal });
           await rebuild(bootstrap, { signal });
-          await saveCursor(fresh.value.cursor);
-          cursor = fresh.value.cursor;
+          await saveCursor(fresh.cursor);
+          cursor = fresh.cursor;
           recovering = false;
-          await pause(fresh.retryAfter, signal);
+          failures = 0;
           continue;
         }
         const result = await page(cursor, signal);
-        await applyPage(result.value.changes, { signal });
-        await saveCursor(result.value.cursor);
-        cursor = result.value.cursor;
-        await pause(result.retryAfter, signal);
+        await applyPage(result.changes, { signal });
+        await saveCursor(result.cursor);
+        cursor = result.cursor;
+        failures = 0;
       } catch (error) {
         if (signal.aborted) break;
+        if (durableFileFailure(error)) throw error;
         if (error.code === 'cursor_expired') {
           recovering = true;
           continue;
@@ -245,8 +259,11 @@ export function createRelayPlusFeed({ client, loadCursor = async () => null, sav
           }
           break;
         }
+        if (onFailure) { onFailure(error); break; }
         onState({ state: 'offline', code: error.code ?? 'network_unavailable' });
-        await pause(Math.max(1, error.retryAfter ?? 5), signal);
+        const policy = syncRetryPolicy(error, failures++, now());
+        if (!policy) break;
+        await wait(policy.delay, undefined, { signal });
       }
     }
   };

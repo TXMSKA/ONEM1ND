@@ -5,8 +5,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCredentialStore } from '../engine/service/security.mjs';
 import { encodeQr, formatBits, matrixText, penalty, toSvg } from '../engine/service/qr.mjs';
-import { closeHome, eligibleAddresses, exchange, openHome, pollHome } from '../engine/service/home.mjs';
+import { closeHome, eligibleAddresses, openHome, pollHome } from '../engine/service/home.mjs';
 import { advanceClock, dispose, makeCoreFixture } from './core-fixture.mjs';
+import { pairPhone } from './phone-pairing.mjs';
 
 const SAMPLE = 'http://192.168.1.23:43123/#home=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 
@@ -37,7 +38,7 @@ test('every mask keeps function cells, format bits and a quiet SVG', () => {
   assert.equal(svg.includes('onem1nd'), false);
 });
 
-test('home grants expire exactly, revoke tokens and hide secrets', async (t) => {
+test('home grants expire exactly, revoke tokens and hand out no key, code or link', async (t) => {
   const fixture = await makeCoreFixture();
   t.after(() => dispose(fixture));
   const credentials = createCredentialStore({ now: () => fixture.clock.now });
@@ -53,32 +54,23 @@ test('home grants expire exactly, revoke tokens and hide secrets', async (t) => 
   };
   const grant = await openHome(context, {});
   assert.equal(Date.parse(grant.expiresAt) - Date.parse(grant.openedAt), 43200000);
-  assert.equal(grant.links[0], `http://192.168.1.23:${grant.links[0].split(':')[2].split('/')[0]}/#home=${grant.key}`);
-  assert.equal(grant.qrPayloads[0], grant.links[0]);
-  assert.equal(JSON.stringify(events).includes(grant.key), false);
+  assert.equal(grant.addresses[0].origin.startsWith('http://192.168.1.23:'), true);
+  for (const field of ['key', 'shortCode', 'links', 'qrPayloads']) assert.equal(Object.hasOwn(grant, field), false, field);
   assert.equal(events[0].data.reason, 'opened');
-  const phone = await exchange(context, { code: grant.shortCode.toLowerCase() }, '192.168.1.23');
+  const phone = await pairPhone(context, { peer: '192.168.1.23' });
   assert.equal(phone.expiresAt, grant.expiresAt);
-  await assert.rejects(() => exchange(context, { key: 'wrong-key' }, '192.168.1.23'), (error) => error.code === 'invalid_home_key');
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    await assert.rejects(() => exchange(context, { code: '000000' }, '192.168.1.40'), { status: 401, code: 'invalid_home_key', details: { triesLeft: 4 - attempt } });
-  }
-  const lockedUntil = new Date(fixture.clock.now + 600000).toISOString();
-  await assert.rejects(() => exchange(context, { code: '000000' }, '192.168.1.40'), {
-    status: 429, code: 'pairing_locked', details: { triesLeft: 0, lockedUntil }, retryAt: lockedUntil,
-  });
-  await assert.rejects(() => exchange(context, { code: grant.shortCode }, '192.168.1.40'), { status: 429, code: 'pairing_locked' });
   const replacement = await openHome(context, {});
   await assert.rejects(async () => credentials.verify(phone.token), (error) => error.status === 401);
-  const second = await exchange(context, { key: replacement.key }, '192.168.1.23');
-  await assert.rejects(() => exchange(context, { code: '000000' }, '192.168.1.40'), { status: 401, code: 'invalid_home_key', details: { triesLeft: 4 } });
-  assert.equal((await exchange(context, { code: replacement.shortCode }, '192.168.1.40')).audience, 'phone');
-  const liveKey = replacement.key;
+  const second = await pairPhone(context, { peer: '192.168.1.23' });
+  assert.equal(second.expiresAt, replacement.expiresAt);
   advanceClock(fixture, 43200000);
-  await assert.rejects(() => exchange(context, { key: liveKey }, '192.168.1.23'), { code: 'home_expired' });
+  // The next read of home access after the twelfth hour closes it as expired.
+  assert.equal((await pollHome(context)).enabled, false);
+  await assert.rejects(() => pairPhone(context, { peer: '192.168.1.24' }), { code: 'home_closed' });
   await assert.rejects(async () => credentials.verify(second.token), { status: 401, code: 'invalid_session' });
-  assert.equal(events.at(-1).data.reason, 'expired');
-  assert.equal(events.at(-1).data.home.enabled, false);
+  const homeEvents = events.filter(event => event.name === 'home.changed');
+  assert.equal(homeEvents.at(-1).data.reason, 'expired');
+  assert.equal(homeEvents.at(-1).data.home.enabled, false);
   const addresses = eligibleAddresses({
     beta: [{ address: '10.1.1.1', netmask: '255.0.0.0', family: 'IPv4', internal: false }],
     alpha: [{ address: '192.168.0.2', netmask: '255.255.255.0', family: 'IPv4', internal: false }, { address: '8.8.8.8', netmask: '255.255.255.0', family: 'IPv4', internal: false }, { address: 'fe80::1', netmask: 'ffff::', family: 'IPv6', internal: false }],
@@ -109,8 +101,8 @@ test('a failed second bind leaves no listener and a lost interface closes the gr
   assert.equal(context.grant, null);
   context.listen = (address) => listenLoopback(address, []);
   context.interfaces = () => [{ name: 'a', address: '192.168.1.10', netmask: '255.255.255.0', internal: false }];
-  const opened = await openHome(context, { addresses: ['192.168.1.10'] });
-  const token = (await exchange(context, { key: opened.key }, '192.168.1.10')).token;
+  await openHome(context, { addresses: ['192.168.1.10'] });
+  const token = (await pairPhone(context, { peer: '192.168.1.10' })).token;
   context.interfaces = () => [];
   await pollHome(context);
   assert.equal(context.grant, null);
@@ -126,7 +118,7 @@ test('a failed second bind leaves no listener and a lost interface closes the gr
   await closeHome(context);
 });
 
-test('the home listener is the shared dispatcher and a correct key stays blocked', async (t) => {
+test('the home listener is the shared dispatcher', async (t) => {
   const addresses = eligibleAddresses();
   assert.ok(addresses.length > 0);
   let hits = 0;
@@ -135,7 +127,6 @@ test('the home listener is the shared dispatcher and a correct key stays blocked
     now: () => now,
     credentials: createCredentialStore({ now: () => now }),
     bus: { emit() {} },
-    bucket: { peers: new Map(), grantFailures: [] },
     interfaces: () => addresses.map((item) => ({ ...item, internal: false })),
     serve(req, res) {
       hits += 1;
@@ -155,14 +146,6 @@ test('the home listener is the shared dispatcher and a correct key stays blocked
   });
   assert.equal(body, 'dispatcher');
   assert.equal(hits, 1);
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    await assert.rejects(() => exchange(context, { key: 'wrong-key' }, '192.168.1.40'), { code: 'invalid_home_key' });
-  }
-  await assert.rejects(() => exchange(context, { key: grant.key }, '192.168.1.40'), { code: 'auth_rate_limited' });
-  for (let peer = 41; peer <= 65; peer += 1) {
-    await assert.rejects(() => exchange(context, { code: '000000' }, `192.168.1.${peer}`), { code: 'invalid_home_key' });
-  }
-  await assert.rejects(() => exchange(context, { code: grant.shortCode }, '192.168.1.66'), { status: 429, code: 'auth_rate_limited' });
   await closeHome(context);
 });
 
@@ -184,14 +167,14 @@ test('home close ends an open phone stream before the request deadline', async (
   };
   t.after(() => closeHome(context));
   const grant = await openHome(context, { addresses: [address.address] });
-  const stream = await openPhoneStream(grant.links[0]);
+  const stream = await openPhoneStream(grant.addresses[0].origin);
   const started = Date.now();
   const replaced = await openHome(context, { addresses: [address.address] });
   assert.equal(Date.now() - started < 2000, true);
   assert.equal(replaced.enabled, true);
   assert.equal(events.some((event) => event.data.reason === 'replaced'), true);
   await ended(stream);
-  const next = await openPhoneStream(replaced.links[0]);
+  const next = await openPhoneStream(replaced.addresses[0].origin);
   const closing = Date.now();
   const status = await closeHome(context);
   assert.equal(Date.now() - closing < 2000, true);

@@ -1,21 +1,9 @@
-// Flow board, row 7: the phone. The phone opens the home listener the way a handset does and types the code.
-// The code stays in memory; the cells and the field are masked before the PNG is stored.
+// Flow board, row 7: the phone. The phone opens the home listener the way a handset does, asks to connect, and is let in once
+// the person approves it on the computer beside the same code (B21e). With the code entry gone, 7.1 to 7.3 show the ask itself:
+// waiting with its code, declined on the computer, and cancelled on the phone. The code is drawn per ask, so it is masked.
+import { closeHome } from '../../../engine/service/home.mjs';
 import { until } from '../chrome.mjs';
-import { openPairing, openPhoneAccess, pairWithCode, presentLikeViewer, seedPhoneWorld, typeCode, wrongCode } from '../phone-helpers.mjs';
-
-const PAIRING = { en: 'Open your M1ND', es: 'Abrir la M1ND' };
-
-function maskCode(ctx) {
-  ctx.mask('[data-home-code]', '.phone-code-cell');
-}
-
-// Pairing is drawn before a viewer exists. The capture presents the stored language, else the browser languages,
-// before the page scripts run. Signed-in screens still read the language set on the shared Settings.
-async function requirePairingLanguage(ctx) {
-  const wanted = ctx.es ? PAIRING.es : PAIRING.en;
-  const shown = await ctx.page.eval(() => document.querySelector('.phone-gate h1')?.textContent?.trim() ?? '');
-  if (shown !== wanted) throw new Error(`The pairing screen is shown as "${shown}", not "${wanted}".`);
-}
+import { answerInPage, askInPage, openPhoneAccess, pairPhoneInPage, presentLikeViewer, seedPhoneWorld } from '../phone-helpers.mjs';
 
 async function prepare(ctx, options = {}) {
   await seedPhoneWorld(ctx, options);
@@ -28,15 +16,8 @@ export const cases = {
     entry: 'none',
     seed: ctx => prepare(ctx, { ask: false, review: false }),
     async reach(ctx) {
-      let release;
-      const held = new Promise(resolve => { release = resolve; });
-      ctx.defer(() => release());
-      await ctx.page.route(request => request.method === 'POST' && new URL(request.url).pathname === '/api/v1/auth/home', () => held.then(() => 'continue'));
-      await openPairing(ctx);
-      await requirePairingLanguage(ctx);
-      await typeCode(ctx, ctx.home.grant.shortCode);
-      await ctx.visible('.phone-code-form button[aria-busy="true"]', { timeout: 15000 });
-      maskCode(ctx);
+      await askInPage(ctx);
+      ctx.mask('.ph-code .ask-vc');
     },
   },
 
@@ -44,12 +25,8 @@ export const cases = {
     entry: 'none',
     seed: ctx => prepare(ctx, { ask: false, review: false }),
     async reach(ctx) {
-      await openPairing(ctx);
-      await requirePairingLanguage(ctx);
-      await typeCode(ctx, wrongCode(ctx));
-      const copy = ctx.es ? 'El código no coincide.' : 'That code does not match.';
-      await ctx.visible('[data-phone-state="error"]', { text: copy, timeout: 20000 });
-      maskCode(ctx);
+      await answerInPage(ctx, await askInPage(ctx), 'decline');
+      await ctx.visible('[data-phone-pair-end="declined"]', { timeout: 20000 });
     },
   },
 
@@ -57,14 +34,9 @@ export const cases = {
     entry: 'none',
     seed: ctx => prepare(ctx, { ask: false, review: false }),
     async reach(ctx) {
-      await openPairing(ctx);
-      await requirePairingLanguage(ctx);
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        await typeCode(ctx, wrongCode(ctx));
-        if (attempt < 4) await ctx.visible('[data-phone-state="error"]', { timeout: 20000 });
-      }
-      await ctx.visible('[data-phone-state="locked"]', { timeout: 20000 });
-      maskCode(ctx);
+      await askInPage(ctx);
+      await ctx.page.click('[data-action="phone-pair-cancel"]');
+      await ctx.visible('[data-phone-pair-end="cancelled"]', { timeout: 20000 });
     },
   },
 
@@ -72,7 +44,7 @@ export const cases = {
     entry: 'none',
     seed: ctx => prepare(ctx),
     async reach(ctx) {
-      await pairWithCode(ctx);
+      await pairPhoneInPage(ctx);
       await ctx.visible('.phone-nav', { text: ctx.es ? 'Jerarquía' : 'Hierarchy', timeout: 30000 });
       await ctx.visible('[data-row]');
     },
@@ -89,7 +61,7 @@ export const cases = {
       await openPhoneAccess(ctx);
     },
     async reach(ctx) {
-      await pairWithCode(ctx);
+      await pairPhoneInPage(ctx);
       await ctx.page.click('[data-action="phone-chats"]');
       await ctx.page.eval(id => document.querySelector(`[data-row][data-id="${id}"]`)?.scrollIntoView({ block: 'center' }), ctx.chat.id);
       try {
@@ -107,7 +79,7 @@ export const cases = {
     entry: 'none',
     seed: ctx => prepare(ctx),
     async reach(ctx) {
-      await pairWithCode(ctx);
+      await pairPhoneInPage(ctx);
       await ctx.page.click('[data-action="phone-waiting"]');
       await ctx.visible('[data-waiting-item]', { timeout: 30000 });
       await ctx.page.click('[data-waiting-item]');
@@ -123,9 +95,9 @@ export const cases = {
       ctx.page.on('Network.responseReceived', ({ response }) => {
         if (response.status === 200 && new URL(response.url).pathname === '/api/v1/events') streamConnected = true;
       });
-      await pairWithCode(ctx);
+      await pairPhoneInPage(ctx);
       await until(() => streamConnected, { timeout: 30000, message: 'the phone event stream to connect' });
-      await ctx.world.call('POST', '/settings/home-network', { enabled: false }, { key: ctx.world.key() });
+      await closeHome(ctx.world.core.http.home, { reason: 'closed' });
       try {
         await ctx.visible('[data-phone-state="ended"]', { timeout: 20000 });
       } catch (error) {

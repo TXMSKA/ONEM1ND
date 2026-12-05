@@ -71,3 +71,31 @@ function textOf(node) {
   return (node.children ?? []).map(textOf).join("");
 }
 
+
+// N6: in a chat an address written on its own is a link too, and every link opens outside the app.
+test("a bare address becomes a link in a chat, without moving any offset", () => {
+  const source = "See https://a.test/x_y_(z), then (https://b.test/q?a=1). Also <https://c.test>.\n`https://code.test` [named](https://d.test) not xhttps://e.test nor https://user.\n```\nhttps://pre.test\n```";
+  const links = tokenizeMarkup(source, { autolink: true }).filter((token) => token.tag === "a" && token.action === "open").map((token) => token.href);
+  assert.deepEqual(links, ["https://a.test/x_y_(z)", "https://b.test/q?a=1", "https://c.test", "https://d.test", "https://user"]);
+  assert.equal(tokenizeMarkup(source).filter((token) => token.tag === "a").length, 2, "an editor keeps them as words");
+  assert.equal(textOf(renderMarkup(fakeDocument(), source, { autolink: true })), plainText(source));
+  const visible = plainText(source);
+  const tokens = tokenizeMarkup(source, { autolink: true });
+  assert.equal(tokens.filter((token) => token.type === "text").map((token) => token.text).join(""), visible);
+});
+
+test("a chat link opens outside the app, and only a safe address is one", () => {
+  const drawn = renderMarkup(fakeDocument(), "[site](https://example.test) [bad](javascript:run()) https://plain.test", { autolink: true, external: true });
+  const anchors = [];
+  const walk = (node) => { if (node.tagName === "A") anchors.push(node); for (const child of node.children ?? []) walk(child); };
+  walk(drawn);
+  assert.deepEqual(anchors.map((node) => [node.getAttribute("href"), node.getAttribute("target"), node.getAttribute("rel")]),
+    [["https://example.test", "_blank", "noopener noreferrer"], ["https://plain.test", "_blank", "noopener noreferrer"]]);
+  assert.match(textOf(drawn), /\[bad\]\(javascript:run\(\)\)/);
+});
+
+test("the caller's own words are drawn by it outside code and links", () => {
+  const seen = [];
+  renderMarkup(fakeDocument(), "@Lead see `@Lead` and [@Lead](https://a.test) **@Lead**", { decorate: (value) => { seen.push(value); return []; } });
+  assert.deepEqual(seen, ["@Lead see ", " and ", " ", "@Lead"]);
+});

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { CoreError, validateMachineName } from './identity.mjs';
+import { durableFileFailure, lstatDurableFile, retryDurableOperation } from '../relan/durable-files.mjs';
 
 const ONE_DRIVE_ENV = ['OneDrive', 'OneDriveConsumer', 'OneDriveCommercial'];
 export const COSMIC_ROOT_NAME = 'Cosmic';
@@ -61,7 +62,7 @@ export function servicePaths({ platform, env = {}, home, mindPath, machine, orig
   const cosmic = cosmicPath ? lib.resolve(cosmicPath) : localCosmic({ platform, env, home });
   const mind = lib.resolve(mindPath ?? defaultMind({ platform, env, home }));
   const mindKey = mindKeyFor(mind, platform);
-  if (!['onem1nd-service', 'hivem1nd-service'].includes(serviceDirectoryName)) throw new CoreError(422, 'invalid_path', 'The service directory is not supported.'); // Compatibility: the legacy service directory is accepted only to stop its authenticated runtime during migration.
+  if (serviceDirectoryName !== 'onem1nd-service') throw new CoreError(422, 'invalid_path', 'The service directory is not supported.');
   const serviceRoot = lib.join(cosmic, serviceDirectoryName);
   const localDirectory = lib.join(serviceRoot, mindKey, machineName);
   const staging = lib.join(localDirectory, 'staging');
@@ -112,25 +113,35 @@ export async function resolveExisting(target, lib = path) {
   const missing = [];
   let current = resolved;
   while (true) {
-    try {
-      const real = await realpath(current);
-      return missing.length ? lib.join(real, ...missing.reverse()) : real;
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-      const parent = lib.dirname(current);
-      if (parent === current) return resolved;
-      missing.push(lib.basename(current));
-      current = parent;
-    }
+    const real = await retryDurableOperation(async () => {
+      try { return await realpath(current); }
+      catch (error) {
+        if (error?.code === 'ENOENT' && !await lstatDurableFile(current)) return null;
+        throw error;
+      }
+    });
+    if (real !== null) return missing.length ? lib.join(real, ...missing.reverse()) : real;
+    const parent = lib.dirname(current);
+    if (parent === current) return resolved;
+    missing.push(lib.basename(current));
+    current = parent;
   }
 }
 
-export async function assertNoLinks(target, { root = null, lib = path, cache = null, stat = lstat } = {}) {
+export async function assertNoLinks(target, { root = null, lib = path, cache = null, stat = lstatDurableFile } = {}) {
   const resolved = lib.resolve(target);
   if (root && !inside(lib.resolve(root), resolved, lib)) {
     throw new CoreError(422, 'invalid_path', 'The path must stay inside its root.');
   }
   if (cache?.has(resolved)) return resolved;
+  // A folder whose real path is its own path, spelled the same, has no link or junction on the way to it: one realpath answers
+  // for every ancestor, and only the last name is looked at. Every other answer takes the walk below, which decides.
+  const parent = lib.dirname(resolved);
+  const quick = !cache && lib === path && parent !== resolved ? await resolvesToItself(parent) : { same: false, fault: null };
+  if (quick.same) {
+    await refuseLink(resolved, stat, null);
+    return resolved;
+  }
   const stop = lib.parse(resolved).root;
   const chain = [];
   let current = resolved;
@@ -141,17 +152,44 @@ export async function assertNoLinks(target, { root = null, lib = path, cache = n
   }
   for (const item of chain.reverse()) {
     if (cache?.has(item)) continue;
-    let stats;
-    try {
-      stats = await stat(item);
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      throw error;
-    }
-    if (stats.isSymbolicLink()) throw new CoreError(422, 'unsafe_path', 'Refusing to follow a link.');
-    if (cache && stats.isDirectory()) cache.add(item);
+    await refuseLink(item, stat, cache);
   }
+  // A lookup that failed through its whole retry budget on a folder that is there is not a pass: once the walk found no link, the
+  // fault (already recorded as a durable failure) is thrown, as a failed lstat in the walk is.
+  if (quick.fault) throw quick.fault;
   return resolved;
+}
+
+// realpath follows every link and junction of the chain, so a folder that resolves to its own spelling holds none. Another
+// spelling or a short name, a missing folder, or a chain realpath cannot answer for takes the walk; any other error is a fault.
+const WALK_INSTEAD = new Set(['ELOOP', 'ENOTDIR', 'EINVAL', 'ENOTSUP', 'EISDIR', 'ENAMETOOLONG', 'UNKNOWN']);
+// The lookup is retried like lstatDurableFile: a failure other than "walk instead" or "the folder is absent" is thrown inside the
+// operation, so a folder that appeared between realpath and lstat is answered by the next attempt. A budget used up is the fault,
+// which the caller of assertNoLinks gets after the walk.
+async function resolvesToItself(directory) {
+  try {
+    return await retryDurableOperation(async () => {
+      try { return { same: await realpath(directory) === directory, fault: null }; }
+      catch (error) {
+        if (WALK_INSTEAD.has(error?.code)) return { same: false, fault: null };
+        if (error?.code === 'ENOENT' && !await lstatDurableFile(directory)) return { same: false, fault: null };
+        throw error;
+      }
+    });
+  } catch (error) { return { same: false, fault: error }; }
+}
+
+async function refuseLink(item, stat, cache) {
+  let stats;
+  try {
+    stats = await stat(item);
+  } catch (error) {
+    if (error?.code === 'ENOENT' && !durableFileFailure(error)) return;
+    throw error;
+  }
+  if (!stats) return;
+  if (stats.isSymbolicLink()) throw new CoreError(422, 'unsafe_path', 'Refusing to follow a link.');
+  if (cache && stats.isDirectory()) cache.add(item);
 }
 
 export async function assertLocalStaging(staging, { platform = process.platform, origin = null, syncedRoots = [], oneDrive = [], env = null, lib = path } = {}) {
@@ -187,7 +225,7 @@ export async function resolveTarget(paths, target, { projects = [] } = {}) {
     const relative = safeRelative(target.path);
     const project = projects.find((item) => item.name === target.project);
     if (!project?.localPath || project.eligible === false) {
-      throw new CoreError(409, 'project_unavailable', 'The project is not registered on this machine.');
+      throw new CoreError(409, 'project_unavailable', 'The project is not registered on this device.');
     }
     const absolute = path.resolve(project.localPath, ...relative.split('/'));
     if (!inside(project.localPath, absolute, path)) throw new CoreError(422, 'invalid_path', 'The path must stay inside its root.');

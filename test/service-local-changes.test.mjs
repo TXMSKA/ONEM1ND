@@ -15,14 +15,35 @@ import { hashBytes } from '../engine/service/identity.mjs';
 import { withLocalChanges } from '../engine/service/store.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 
-// Reconciliation waits on the staged record. The ceiling only covers a loaded suite.
+// The service replaces its files (the document, its history) by renaming over them. On Windows it holds each destination open without
+// sharing for that moment, so a read of the same file from here can fail with EBUSY, EPERM or EACCES, and a file can be missing between
+// two replacements (ENOENT).
+const BUSY = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+// Reconciliation waits on the staged record. The ceiling only covers a loaded suite. A check that meets a busy or a missing file has not
+// seen the change yet: it is polled again until the deadline. Any other error fails at once.
 async function until(check) {
   const deadline = Date.now() + 30000;
+  let last = null;
   while (Date.now() < deadline) {
-    if (await check()) return;
+    try { if (await check()) return; last = null; } catch (error) {
+      if (!BUSY.has(error?.code) && error?.code !== 'ENOENT') throw error;
+      last = error;
+    }
     await delay(25);
   }
-  assert.fail('The local filesystem change was not reconciled.');
+  assert.fail(`The local filesystem change was not reconciled.${last ? ` The last read failed with ${last.code}.` : ''}`);
+}
+
+// A read once the service has written: a file still busy is read again briefly (40 tries, 50 ms apart). A missing file, any other error,
+// or a file still busy after the last try fails the test.
+async function readSettled(file, encoding) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await readFile(file, encoding); } catch (error) {
+      if (!BUSY.has(error?.code) || attempt >= 40) throw error;
+      await delay(50);
+    }
+  }
 }
 
 async function boot(t, setup) {
@@ -86,12 +107,12 @@ test('external Void A to B to A records both transitions in atomic document/hist
   await core.runtime.pulse.close().done;
   const file = path.join(localPath, 'docs', 'reverted.json');
   const history = path.join(localPath, 'docs', 'reverted.versions.jsonl');
-  const original = await readFile(file);
+  const original = await readSettled(file);
   const alternate = Buffer.from(JSON.stringify({ ...JSON.parse(original), pages: [{ k: 'p', en: 'B' }] }));
   for (const [index, bytes] of [alternate, original].entries()) {
     fixture.clock.now += 1000;
     await writeFile(file, bytes);
-    await until(async () => (await readFile(history, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).length === index + 1);
+    await until(async () => (await readFile(history, 'utf8')).trim().split('\n').filter(Boolean).length === index + 1);
     await until(async () => {
       const staged = await listStaged(core.runtime.sync);
       const documents = staged.filter(change => change.target.path === 'docs/reverted.json').sort((left, right) => left.at.localeCompare(right.at));
@@ -99,7 +120,7 @@ test('external Void A to B to A records both transitions in atomic document/hist
         && staged.some(change => change.transactionId === document.transactionId && change.target.path === 'docs/reverted.versions.jsonl'));
     });
   }
-  const lines = (await readFile(history, 'utf8')).trim().split('\n').map(JSON.parse);
+  const lines = (await readSettled(history, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.deepEqual(lines.map(line => [line.before, line.after, line.by]), [['A', 'B', 'outside'], ['B', 'A', 'outside']]);
   const changes = await listStaged(core.runtime.sync);
   const documents = changes.filter(change => change.target.path === 'docs/reverted.json').sort((left, right) => left.at.localeCompare(right.at));
@@ -151,12 +172,12 @@ test('external Void replacement records one atomic document/history group, prese
   fixture.clock.now += 1000;
   await writeFile(`${file}.tmp`, JSON.stringify({ title: 'Note', rev: 0, pages: [{ k: 'p', en: 'Outside' }] }));
   await rename(`${file}.tmp`, file);
-  await until(async () => (await readFile(history, 'utf8').catch(() => '')).includes('"by":"outside"'));
-  const lines = (await readFile(history, 'utf8')).trim().split('\n').map(JSON.parse);
+  await until(async () => (await readFile(history, 'utf8')).includes('"by":"outside"'));
+  const lines = (await readSettled(history, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(lines.length, 1);
   assert.equal(lines[0].before, 'Before');
   assert.equal(lines[0].after, 'Outside');
-  const currentHash = hashBytes(await readFile(file));
+  const currentHash = hashBytes(await readSettled(file));
   // The two files of a group are written one after the other; the group is checked once both are staged.
   await until(async () => {
     const staged = await listStaged(core.runtime.sync);
@@ -169,15 +190,15 @@ test('external Void replacement records one atomic document/history group, prese
   assert.ok(changes.some(change => change.transactionId === body.transactionId && change.target.path === 'docs/note.versions.jsonl'));
   await writeFile(path.join(fixture.paths.mind, 'user', 'rescan.md'), 'rescan');
   await delay(200);
-  assert.equal((await readFile(history, 'utf8')).trim().split('\n').length, 1);
+  assert.equal((await readSettled(history, 'utf8')).trim().split('\n').length, 1);
   await writeFile(file, '{');
   await until(() => core.runtime.lastError !== null);
-  assert.equal(await readFile(file, 'utf8'), '{');
-  assert.equal((await readFile(history, 'utf8')).trim().split('\n').length, 1);
+  assert.equal(await readSettled(file, 'utf8'), '{');
+  assert.equal((await readSettled(history, 'utf8')).trim().split('\n').length, 1);
   fixture.clock.now += 1000;
   await writeFile(file, JSON.stringify({ title: 'Note', rev: 0, pages: [{ k: 'p', en: 'Recovered' }] }));
   await until(async () => (await readFile(history, 'utf8')).includes('Recovered'));
-  assert.equal((await readFile(history, 'utf8')).trim().split('\n').length, 2);
+  assert.equal((await readSettled(history, 'utf8')).trim().split('\n').length, 2);
   assert.equal((await readEditor(context, created.id)).document.pages[0].en, 'Recovered');
 });
 
@@ -189,7 +210,7 @@ test('own saves and incoming application do not create outside history or republ
   const own = await replaceText(context, created.id, { expectedRevision: created.revision, document: { ...created.document, pages: [{ k: 'p', en: 'Own save' }] } });
   await delay(200);
   const history = path.join(localPath, 'docs', 'note.versions.jsonl');
-  assert.equal((await readFile(history, 'utf8')).includes('"by":"outside"'), false);
+  assert.equal((await readSettled(history, 'utf8')).includes('"by":"outside"'), false);
   const incoming = Buffer.from(JSON.stringify({ ...own.document, pages: [{ k: 'p', en: 'Imported' }] }));
   const change = {
     format: 'hivem1nd-change-v1', id: randomUUID(), machine: 'OTHER', // Compatibility: stored schemas and wire contracts retain their existing identifiers.
@@ -200,15 +221,49 @@ test('own saves and incoming application do not create outside history or republ
   const applied = await applyPack(core.runtime.sync, packed, { projects: context.projects });
   assert.equal(applied.status, 'applied');
   await until(async () => (await readEditor(context, created.id)).document.pages[0].en === 'Imported');
-  assert.equal((await readFile(history, 'utf8')).includes('"by":"outside"'), false);
+  assert.equal((await readSettled(history, 'utf8')).includes('"by":"outside"'), false);
   assert.equal((await listStaged(core.runtime.sync)).some(item => item.hash === change.hash), false);
   assert.equal((await readEditor(context, created.id)).document.pages[0].en, 'Imported');
   fixture.clock.now += 2000;
   await writeFile(path.join(localPath, 'docs', 'note.json'), JSON.stringify({ ...own.document, pages: [{ k: 'p', en: 'Outside after import' }] }));
   await until(async () => (await readFile(history, 'utf8')).includes('Outside after import'));
-  const outside = (await readFile(history, 'utf8')).trim().split('\n').map(JSON.parse).filter(item => item.by === 'outside');
+  const outside = (await readSettled(history, 'utf8')).trim().split('\n').map(JSON.parse).filter(item => item.by === 'outside');
   assert.equal(outside.length, 1);
   assert.equal(outside[0].before, 'Imported', 'cached validation must not retain the document from before an import');
+});
+
+// Package G11. The editor shows an applied import as soon as it is written. An outside edit that lands before any pass of the watcher has
+// read the imported bytes still records the import as its "before". The test holds the local-observation lock, which every pass takes,
+// from the import to the outside write, so no pass can read the file in between: the race of the test above, forced every time.
+test('an outside edit made before the watcher reads an applied import records the imported document as before', async t => {
+  const { fixture, core, context, localPath, extra: created } = await boot(t, context => createText(context, {
+    project: 'shop', path: 'docs/note.json', document: { title: 'Note', pages: [{ k: 'p', en: 'Before' }] },
+  }));
+  fixture.clock.now += 1000;
+  const own = await replaceText(context, created.id, { expectedRevision: created.revision, document: { ...created.document, pages: [{ k: 'p', en: 'Own save' }] } });
+  const file = path.join(localPath, 'docs', 'note.json');
+  const history = path.join(localPath, 'docs', 'note.versions.jsonl');
+  const incoming = Buffer.from(JSON.stringify({ ...own.document, pages: [{ k: 'p', en: 'Imported' }] }));
+  const change = {
+    format: 'hivem1nd-change-v1', id: randomUUID(), machine: 'OTHER', // Compatibility: stored schemas and wire contracts retain their existing identifiers.
+    at: new Date(fixture.clock.now + 1000).toISOString(), target: { kind: 'project', project: 'shop', path: 'docs/note.json' },
+    operation: 'put', hash: hashBytes(incoming), size: incoming.length, baseHash: own.revision, messageId: null, transactionId: null,
+  };
+  const packed = encodePack({ machine: 'OTHER', sequence: 1, changes: [change], objects: [{ hash: change.hash, raw: incoming }] });
+  const outsideBytes = JSON.stringify({ ...own.document, pages: [{ k: 'p', en: 'Outside after import' }] });
+  await withLocalChanges(context.store, async () => {
+    const applied = await applyPack(core.runtime.sync, packed, { projects: context.projects });
+    assert.equal(applied.status, 'applied');
+    assert.equal((await readEditor(context, created.id)).document.pages[0].en, 'Imported');
+    fixture.clock.now += 2000;
+    await writeFile(file, outsideBytes);
+  });
+  await until(async () => (await readFile(history, 'utf8')).includes('Outside after import'));
+  const outside = (await readSettled(history, 'utf8')).trim().split('\n').map(JSON.parse).filter(item => item.by === 'outside');
+  assert.equal(outside.length, 1);
+  assert.equal(outside[0].after, 'Outside after import');
+  assert.equal(outside[0].before, 'Imported', 'the outside edit must record the applied import, not the own save before it');
+  assert.equal((await listStaged(core.runtime.sync)).some(item => item.hash === change.hash), false);
 });
 
 test('a replaced project root is rebound and its registered document is reconciled', async t => {
@@ -310,7 +365,7 @@ test('a restart reads only the M1ND files that changed since the last pass, and 
   await until(async () => (await listStaged(core.runtime.sync)).filter(change => ['user/kept.md', 'user/edited.md'].includes(change.target.path)).length === 2);
   await core.runtime.unwatchProject?.baseline?.();
   await core.http.close();
-  const signatures = JSON.parse(await readFile(path.join(fixture.paths.localDirectory, 'local-watch-signatures.json'), 'utf8'));
+  const signatures = JSON.parse(await readSettled(path.join(fixture.paths.localDirectory, 'local-watch-signatures.json'), 'utf8'));
   assert.equal(signatures.format, 'hivem1nd-local-signatures-v1'); // Compatibility: stored schemas and wire contracts retain their existing identifiers.
   assert.ok(Object.hasOwn(signatures.entries, targetKey({ kind: 'mind', path: 'user/kept.md' })));
   fixture.clock.now += 1000;

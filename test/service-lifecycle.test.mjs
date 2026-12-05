@@ -1087,3 +1087,28 @@ function call(origin, token) {
     req.end();
   });
 }
+
+// N7: the recovery pass runs as the service starts.
+test('a restarted service owns none of the programs the run before it started', async t => {
+  const { options, cleanup } = await optionsFor(t, await freePort());
+  options.ownedPids = new Set([4242]);
+  const first = await startService(options);
+  assert.equal(first.options.ownedPids.has(4242), true);
+  const next = await restartService(first);
+  cleanup(() => stopService(next, { force: true }));
+  assert.equal(next.options.ownedPids.size, 0);
+});
+
+test('starting the service settles the start an earlier run never tried, before it launches anything', async t => {
+  const { fixture, options, cleanup } = await optionsFor(t, await freePort());
+  const requestId = randomUUID();
+  const folder = path.join(options.paths.localDirectory, 'session-starts');
+  await mkdir(folder, { recursive: true });
+  await writeFile(path.join(folder, `${requestId}.json`), `${canonicalJson({ requestId, unitId: 'root:executor-shop', client: 'codex', phase: 'prepared', pid: null, sessionId: null, createAttempted: false, at: new Date(fixture.clock.now).toISOString() })}\n`);
+  const started = await startService(options);
+  cleanup(() => stopService(started, { force: true }));
+  assert.equal(JSON.parse(await readFile(path.join(folder, `${requestId}.json`), 'utf8')).phase, 'failed');
+  const results = path.join(options.paths.mind, 'user', 'relay', 'request-results', requestId);
+  const [result] = await Promise.all((await readdir(results)).map(async name => JSON.parse(await readFile(path.join(results, name), 'utf8'))));
+  assert.deepEqual([result.state, result.error.code], ['failed', 'service_restarted']);
+});

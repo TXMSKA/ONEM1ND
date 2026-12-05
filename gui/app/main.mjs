@@ -4,6 +4,7 @@ import {
   canSendBack,
   changeTaskStatus,
   connectUnits,
+  deleteBoard,
   removeUnit,
   setUnitAlias,
   undoChange,
@@ -32,54 +33,118 @@ import {
   retryMessage,
   retainThreadViewport,
   sentLineState,
+  queuedBehindTurn,
   postVisibleReads,
   updateNearBottom,
   uploadChatImage,
 } from "./chats.mjs";
-import { IMAGE_MAX_BYTES, IMAGE_TYPES, galleryState, messageParts, renderActions, renderAttachDialog, renderGallery, renderPendingParts } from "./chat-media.mjs";
-import { ApiError, clearCredentials, createApi, createOperation, dispose as disposeApi, fetchAsset, forgetSession, operationId, request } from "./api.mjs";
+import { IMAGE_MAX_BYTES, IMAGE_TYPES, appendMessageText, galleryState, messageParts, plainLine, previewLine, renderActions, renderAttachDialog, renderConsole, renderGallery, renderPendingParts, renderShots } from "./chat-media.mjs";
+import { openSketches, renderSketch, sketchBoard, sketchName, sketchText, sketchWords } from "./sketch.mjs";
+import { disposeWidgets, inlineWidget, parkWidgets, restoreWidgets, sentFromWidget } from "./widgets.mjs";
+import { createWidgetLayer, floatingParts } from "./widget-windows.mjs";
+import { reconcileAccess, renderFileCard, saveWidgetFile } from "./widget-access.mjs";
+import { ApiError, clearCredentials, createApi, createOperation, dispose as disposeApi, fetchAsset, forgetSession, operationId, perform, request } from "./api.mjs";
 import { applyLookTokens } from "./looks.mjs";
-import { clusterGlyph, element, icon, labelDialog, labeledField, pathIcon, progressMark, restoreRunning, runAction, showDialog, showError, skeletonMark } from "./components.mjs";
-import { activateUnit, buildHierarchy, collapseNewClusters, displayName, flattenVisibleHierarchy, hierarchyDisclosure, hierarchyIcon, listedWorktrees, openContextMenu, pathFolder, readableIdentity, revealGroup, toggleGroup, unitDisplayName, unitRoleName, unitsForTree, upperFirst } from "./hierarchy.mjs";
-import { checkoutFacts, openTaskDetail, renderApproval, renderGrants, renderMachine, renderSession, renderTask, renderUnit, renderWaiting, requestBrief, waitingSections } from "./inspector.mjs";
+import { clusterGlyph, element, icon, labelDialog, labeledField, pathIcon, progressMark, restoreRunning, restoreScrollTop, runAction, showDialog, showError, skeletonMark } from "./components.mjs";
+import { activateUnit, buildHierarchy, closeContextMenu, collapseNewClusters, displayName, flattenVisibleHierarchy, hierarchyDisclosure, hierarchyIcon, listedWorktrees, openContextMenu, pathFolder, readableIdentity, revealGroup, toggleGroup, unitDisplayName, unitRoleName, unitsForTree, upperFirst } from "./hierarchy.mjs";
+import { checkoutFacts, openTaskDetail, renderApproval, renderGrants, renderMachine, renderSession, renderTask, renderUnit, renderWaiting, requestBrief } from "./inspector.mjs";
 import { cardinal, formatClock, formatNumber, formatRecent, formatShortDate, formatShortTime, lookError, text } from "./i18n.mjs";
 import { collectPages, createPagedList, loadAll, loadNext, reloadList, renderWindow, setQuery } from "./lists.mjs";
 import { adoptInitialLayout, applyCanvasEvent, applyRemoteLayout, centerUnit, createMap, keepLocalPosition, renderMap, retrySavedLayout, settlePositions, useIncomingPosition } from "./map.mjs";
 import { conversationRows, renderConversationList } from './conversation-list.mjs';
+import { addressedTo, alsoReadIn, answerLine, insertMention, isRoom, mentionChoices, mentionQuery, mentionsIn, placeMentionPicker, renderAlsoRead, renderAnswerLine, renderMentionPicker, renderPassLine, renderProviderOffer, renderReadBy, renderRoomHeader,
+  renderRoomMembers, renderTeamCard, renderRoomTabs, renderRoomWork, renderSegments, roomAsks, roomLeader, roomListRows, roomMembers, roomText } from './room-view.mjs';
 import { renderConversationHeader, renderWorkspace as renderConversationWorkspace } from './workspace.mjs';
 import { dispose as disposeEmbed, publishDirty, publishReady, startEmbedChannel } from "./embed.mjs";
 import { disposeEmbeddedApps, embeddedName, embeddedOpenMode, forwardEmbeddedEvent, openBrowserApp, renderEmbeddedApp, startEmbeddedApps, syncEmbeddedApp } from "./embedded-apps.mjs";
-import { PHONE_NAV, exchangeCode, exchangeHomeFragment, logout, renderCodeEntry, renderPhone } from "./phone.mjs";
-import { applyAgent, applyIssueChange, applyServiceBeat, applySettingsRead, applySyncSnapshot, armExpiry, clearGrant, closeHome, LOOK_IDS, noteHomeChange, openHome, previewAgent, renderClientReview, renderReviewAll, renderSettings, saveSettings, takeGrant } from "./settings.mjs";
-import { acceptStreamEvent, createStore, isAfterCursor, loadSnapshot } from "./state.mjs";
+import { logout } from "./phone.mjs";
+import { createSettingsAccount } from './settings-account.mjs';
+import { applyAgent, applyIssueChange, applyServiceBeat, applySettingsRead, applySyncSnapshot, armExpiry, clearGrant, LOOK_IDS, noteHomeChange, previewAgent, renderClientReview, renderReviewAll, renderSettings, saveSettings } from "./settings.mjs";
+import { acceptStreamEvent, createStore, isAfterCursor, loadResource, loadSnapshot } from "./state.mjs";
 import { close as closeStream, resetCredentials, synchronize } from "./stream.mjs";
 import * as startApi from './start-api.mjs';
+import { STALE_CODES, agentOptions, defaultSelection, holdChoice, joinPending, readHeldChoice, releaseHeldChoice, renderFirstOpen, renderOffers } from './start-api.mjs';
 import { roleLabel, startText } from './start-copy.mjs';
-import { acceptedRepositoryCluster, catalogLabel, clientLabel, clusterLead, customRoleProblems, initialRunsIn, repositorySelection, renderAccountOffer, renderAgentForm, renderClusterForm, renderRepositoryOffer, renderRunsInPicker, runsInLabel, startDialog, supervisedClient } from './clusters.mjs';
+import { conversationErrorKey, conversationReady, conversationRequest, fillConversationModel, isStaleConversation, newConversationModel, openCreatedConversation, placeMenu, renderConversationDialog, selectedAgent, selectedRole, selectedWorks } from './conversation-dialog.mjs';
+import { acceptedRepositoryCluster, catalogLabel, clientLabel, clusterLead, customRoleProblems, initialRunsIn, repositorySelection, renderAgentForm, renderClusterForm, renderRunsInPicker, runsInLabel, startDialog, supervisedClient } from './clusters.mjs';
 import { renderAgentHeader, renderCluster, renderClusterChanges, renderClusterDetails } from './inspector.mjs';
+import { renderProjectPanel } from './project-panel.mjs';
+import { foldersNote, renderAgentFolders, renderPendingPanel } from './agent-details.mjs';
 import { fitMap, flyToCluster, isCollapsed, toggleCollapsed } from './map.mjs';
 import { changeContext, createSessionView, loadSessionView, loadTranscriptPage, renderContext, renderSessionTabs, renderSessionWork, renderStartedWith } from './session-work.mjs';
-import { PLAN_TASK_LIMIT, controlPlan, createPlanController, loadChatPlans, planBranch, refreshPlan, renderControlledPlan, runPlan, savePlanDraft, tasksFromVoidText } from './plan-controller.mjs';
+import { appendSessions, draftConversation, liveOf, patchFolders as startSessionFolders, pendingSetup, placeSessionLists, startUnitSession } from './session-view.mjs';
+import { liveRowText, sessionText } from './session-copy.mjs';
+import { PLAN_TASK_LIMIT, controlPlan, createPlanController, loadChatPlans, planBranch, planCardModel, refreshPlan, renderControlledPlan, runPlan, savePlanDraft, tasksFromVoidText } from './plan-controller.mjs';
+import { planChatModel, renderChatPlan } from './plan-chat-view.mjs';
 import { createAddController, openAdd, disposeAdd } from './add-controller.mjs';
-import { addButton, addText } from './add-view.mjs';
+import { addText } from './add-view.mjs';
 import { getAdditions, removeAddition } from './add-api.mjs';
 import { createQueue } from './queue.mjs';
 import { encodeHomeQr } from './qr.mjs';
 import { renderQr } from './qr-render.mjs';
-import { updateExpiry } from './settings.mjs';
+import { askStack, askText, clockText, conflictTitle, renderAskRecord, renderConflictAsk, renderJoinAsk, renderNativeAsk, renderWaitingAsks } from './ask-card.mjs';
+import { renderCopiesOffer, renderCopyConflict, renderGitOffer } from './copies-view.mjs';
+import { bannerToast, confirmIrreversible, liveToasts, noticeText, pickBanner, renderToast, resultUntil, systemNotice, trayCounts } from './notices.mjs';
+import { listText } from './list-copy.mjs';
+import { renderSweepPanel, sweepCount, sweepText } from './stop-all-view.mjs';
+import { computerOnly, phoneNote, phoneText, phoneWaitingRows, renderComputerOnly, renderPhoneBar, renderPhoneHeader, renderPhoneOffline, renderPhonePairing, renderPhoneTabs, renderPhoneWaiting } from './phone-view.mjs';
+import { applyFinal, finalHook } from './final-hooks.mjs';
+import { fillSetup, renderSetupBlock, setupChoice, setupModel, setupReady } from './session-setup.mjs';
+import './history-view.mjs';
+import { noteCheckEvent } from './checks-view.mjs';
+import './model-chip.mjs';
+import { settingsDevices, awayLine, deviceText, entryStep, hostTakenToast, machineAway, machinePreview, notAnsweringText, putOutSpec, renderJoinEnded, renderJoinImporting, renderJoinOffer, renderJoinRecord, renderJoinWaiting, runsOnText } from './devices-view.mjs';
+
+// A hook point (final-hooks.mjs): with no hook registered the node comes back as it was, and no context is built. A hook receives
+// the document, the language, the api, the unit, chat and session in view (null when there is none), rerender(), toast(spec) and,
+// on 'header' and 'conversationMenu', kind: 'agent' or 'room', and openFolder(path), which shows a folder in the computer's explorer.
+// toast(spec) shows the app's own result toast (the one of showMapToast, bottom right, leaves after 6 s):
+//   spec = { title: string, detail?: string, undo?: async (record) => void, until?: number }, or just the title as a string
+//   title is its words, detail a second line, undo (when given) adds an Undo button that runs it for 10 s, until is an epoch time in
+//   ms that shortens the stay. The shell is drawn again at once.
+function finalHooked(app, name, node, view = {}) {
+  if (!finalHook(name)) return node;
+  const unit = 'unit' in view ? view.unit : inspectorAgent(app);
+  const chat = 'chat' in view ? view.chat : app.thread?.chat;
+  const session = 'session' in view ? view.session : unit ? sessionForUnit(app, unit.id) : null;
+  const toast = given => {
+    const spec = typeof given === 'string' ? { title: given } : given;
+    showMapToast(app, String(spec?.title ?? spec?.label ?? ''), typeof spec?.undo === 'function' ? spec.undo : null, typeof spec?.until === 'number' ? spec.until : null, typeof spec?.detail === 'string' ? spec.detail : '');
+    if (!app.disposed) renderShell(app);
+  };
+  // openFolder(path) shows a folder in the computer's file explorer through the desktop host (the folder chip's menu, board 4-02e);
+  // it answers false when the window has no host that can.
+  const openFolder = path => { try { return typeof app.embeddedHost?.openFolder === 'function' ? app.embeddedHost.openFolder(path) : false; } catch { return false; } };
+  return applyFinal(name, node, { document: app.root.ownerDocument, language: app.language, api: app.api, unit: unit ?? null, chat: chat ?? null, session: session ?? null, rerender: () => renderShell(app), toast, openFolder,
+    ...(view.kind ? { kind: view.kind } : {}), ...(view.setup ? { setup: true } : {}) });
+}
 
 const DESKTOP_MODES = ["map", "blueprint", "document"];
 // Pixels from the top of a conversation at which its earlier messages start loading.
 const OLDER_EDGE = 120;
 const BAR_MODES = ["map", "blueprint", "document"];
-const PHONE_MODES = PHONE_NAV;
+// The clock of the board's Pending button and the three dots of its menu (dv-kit.mjs, P.clock and P.more).
+const MORE_GLYPH = "M5 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M17 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0";
+const PENDING_GLYPH = "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 7v5l3 2";
+// The marks of the board's Map menus (dv-kit.mjs P.open, P.info, P.trash, P.edit, P.chevup, P.move, P.stop, P.right) that the shared icon set lacks.
+const MENU_PATHS = { open: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6", info: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 11v5M12 8v.01", trash: "M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13",
+  edit: "M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4", pin: "M9 4h6l-1 6 3 3H7l3-3zM12 13v7", chevup: "M6 15l6-6 6 6", chevdown: "M6 9l6 6 6-6", move: "M4 12h13M13 8l4 4-4 4M20 5v14", stop: "M7 7h10v10H7z", right: "M9 6l6 6-6 6",
+  archive: "M4 5h16v4H4zM6 9v10h12V9M10 13h4", check: "M5 12l4.5 4.5L19 7", folder: "M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", chats: "M5 5h14v11H10l-5 4z" };
+// The phone has two tabs, Chats and Waiting (B21e); the Hierarchy and the map stay on the computer.
+const PHONE_MODES = ['chats', 'waiting'];
 const RECOVERY_COPY = {
   reconnecting: ['Reconnecting to the service. What you do is kept and sent when it answers.', 'Reconectando con el servicio. Las acciones se conservan y se envían cuando responde.'],
+  reconnectingTitle: ['Reconnecting to the service', 'Reconectando con el servicio'],
+  reconnectingDetail: ['What you do is kept and sent when it answers.', 'Las acciones se conservan y se envían cuando responde.'],
   retry: ['Retry now', 'Reintentar ahora'],
-  stopped: ['The Relay service stopped on {machine}.', 'El servicio Relay se detuvo en {machine}.'],
+  stopped: ['The ONEM1ND service stopped on {machine}.', 'El servicio de ONEM1ND se detuvo en {machine}.'],
+  stoppedTitle: ['The ONEM1ND service stopped on {machine}', 'El servicio de ONEM1ND se detuvo en {machine}'],
+  stoppedDetail: ['Nothing runs until it starts again. Messages written now are kept and sent then.', 'Nada se ejecuta hasta que vuelva a iniciar. Los mensajes escritos ahora se conservan y se envían entonces.'],
+  unavailableTitle: ['The service connection could not be restored', 'No se pudo restablecer la conexión con el servicio'],
+  unavailableDetail: ['The work is kept. Details says how to start it again.', 'El trabajo se conserva. Detalles indica cómo volver a iniciarlo.'],
   details: ['Details', 'Detalles'],
-  restart: ['Restart service', 'Reiniciar el servicio'],
-  instructions: ['Reopen ONEM1ND on this machine, or run: {command}', 'Volver a abrir ONEM1ND en esta máquina o ejecutar: {command}'],
+  restart: ['Restart', 'Reiniciar'],
+  instructions: ['Reopen ONEM1ND on this device, or run: {command}', 'Volver a abrir ONEM1ND en este dispositivo o ejecutar: {command}'],
   unavailable: ['The service connection could not be restored. Your work is kept.', 'No se pudo restablecer la conexión con el servicio. El trabajo se conserva.'],
 };
 
@@ -163,19 +228,19 @@ async function recoverSession(app) {
 const OPENING_COPY = {
   reading: ["Reading the M1ND", "Leyendo la M1ND"],
   failure: ["The M1ND cannot be read", "No se puede leer la M1ND"],
-  chooseFolder: ["Choose another folder", "Elegir otra carpeta"],
+  chooseFolder: ["Choose folder", "Elegir carpeta"],
   noUnits: ["No units yet", "Todavía no hay unidades"],
   first: ["The Overseer comes first; create it from the inspector.", "Crear primero el Overseer desde el inspector."],
   empty: ["Your M1ND is empty", "La M1ND está vacía"],
   coordinates: ["The Overseer coordinates every other unit. Create it first; then add Overlords and Executors from the Map.", "El Overseer coordina las demás unidades. Crearlo primero y agregar después Overlords y Executors desde el Mapa."],
-  create: ["Create the Overseer", "Crear el Overseer"],
+  create: ["Overseer", "Overseer"],
   timeout: ["{path} did not answer in 30 s. The drive may be offline, or another program may hold the folder.", "{path} no respondió en 30 s. La unidad puede estar desconectada o la carpeta puede estar bloqueada por otro programa."],
   counts: ["{units} units, {groups} groups, {chats} chats, {boards} boards", "{units} unidades, {groups} grupos, {chats} chats, {boards} tableros"],
   connecting: ["Connecting to the service", "Conectando con el servicio"],
   read: ["Reading", "Leyendo"],
   notRead: ["M1ND not read", "M1ND sin leer"],
   stoppedTitle: ["The service stopped", "El servicio se detuvo"],
-  stopped: ["ONEM1ND is not answering on this machine. Reopen ONEM1ND, or run: {command}", "ONEM1ND no responde en esta máquina. Volver a abrir ONEM1ND o ejecutar: {command}"],
+  stopped: ["ONEM1ND is not answering on this device. Reopen ONEM1ND, or run: {command}", "ONEM1ND no responde en este dispositivo. Volver a abrir ONEM1ND o ejecutar: {command}"],
 };
 
 function openingText(app, key, variables = {}) {
@@ -185,6 +250,7 @@ function openingText(app, key, variables = {}) {
 const SEND_COPY = {
   sending: ["Sending", "Enviando"],
   deliveredReceipt: ["Delivered {time}", "Entregado {time}"],
+  queuedReceipt: ["Queued", "En cola"],
   readReceipt: ["Read {time}", "Leído {time}"],
   storedReceipt: ["Sent, awaiting delivery", "Enviado, pendiente de entrega"],
   notConfirmed: ["Not confirmed: the service did not answer in 10 s.", "Sin confirmar: el servicio no respondió en 10 s."],
@@ -269,7 +335,6 @@ export async function mount(root, env = globalThis) {
     language: "en",
     layout: "unknown",
     inspectorOpen: false,
-    readAt: null,
     sync: "local",
     disposed: false,
     hierarchy: { shown: new Map(), collapsed: new Set() },
@@ -292,6 +357,11 @@ export async function mount(root, env = globalThis) {
     if (app.rendering) queueMicrotask(() => { if (!app.disposed) renderShell(app); }); else renderShell(app);
   } });
   const view = root.ownerDocument.defaultView;
+  // The last input decides how a menu opens (openFinalMenu): a pointer press, or a key.
+  view?.addEventListener?.("pointerdown", () => { app.inputMode = "pointer"; }, true);
+  view?.addEventListener?.("keydown", () => { app.inputMode = "keyboard"; }, true);
+  // Where the pointer is, for Esc: it stops the run of the chat under it (board 4-03j).
+  view?.addEventListener?.("pointermove", (event) => { app.pointerAt = { x: event.clientX, y: event.clientY }; }, true);
   view?.addEventListener?.("keydown", (event) => onEscapeKey(app, event));
   view?.addEventListener?.("keydown", (event) => onPickKey(app, event));
   root.addEventListener("click", (event) => closeBarPanels(app, event));
@@ -311,15 +381,6 @@ export async function mount(root, env = globalThis) {
   app.language = knownLanguage(app.startStorage, browserLanguages(env, document));
   restoreOpeningView(app);
   renderStatus(app, "loading");
-  if (!api.token && api.homeKey) {
-    try {
-      const credential = await exchangeHomeFragment(api);
-      return bootSession(app, credential, env);
-    } catch (error) {
-      renderPhoneError(app, error);
-      return app;
-    }
-  }
   if (!api.token) {
     renderSignedOut(app);
     return app;
@@ -344,7 +405,7 @@ async function bootSession(app, credential, env = {}) {
       app.phoneExpiryTimer.unref?.();
     }
     app.mode = "hierarchy";
-    app.tab = "hierarchy";
+    app.tab = "chats";
   }
   if (Number.isFinite(env.readyBudgetMs)) app.readyBudgetMs = env.readyBudgetMs;
   return runBoot(app);
@@ -392,12 +453,25 @@ async function runBoot(app) {
     });
     if (!early) await presentation;
     if (app.disposed || app.bootFailed) return app;
+    // The capabilities come with the stream's ready event, and that event reads the presentation again. When it arrived after the
+    // first view, the boot waited for its own presentation read, which the newer one can replace before it sets the layout: the layout
+    // then follows the capabilities already known, so the lists and the first open's reports are not skipped (B16, the first open
+    // that never showed its agent choice). If they are still unknown, the ready event catches the first open up (see firstOpenMissed).
+    if (app.layout === 'unknown') {
+      app.layout = shellLayout(app.store.capabilities, app.store.audience);
+      if (app.layout !== 'unknown') app.store.audience ??= app.layout;
+    }
+    app.firstOpenMissed = app.layout === 'unknown';
     const lists = early ? loadListData(app) : loadLists(app);
     const reports = app.layout === 'desktop' ? loadStartReports(app) : Promise.resolve();
+    // The first open needs only the presentation, the agents (is there an Overseer) and the start reports (which agent can run it).
+    // A slow read it does not need (the asks, the waiting list, the accounts found) never holds the agent choice back.
+    if (app.layout === 'desktop') Promise.all([presentation, app.unitListLoad, reports]).then(() => { if (!app.disposed && !app.bootFailed) settleOnboarding(app); }, () => {});
     await Promise.all([presentation, lists, reports]);
     if (app.disposed || app.bootFailed) return app;
-    // The accounts are asked about first, so the first agent can already be given one; the repository offer follows.
-    if (app.layout === 'desktop' && !await maybeOfferAccounts(app)) maybeStartDiscovery(app);
+    // The accounts found are offered in the Overseer's conversation, after the one agent choice; nothing opens a window.
+    if (app.layout === 'desktop') await loadAccountOffers(app);
+    settleOnboarding(app);
     startOwnEmbed(app);
   } catch (error) {
     if (!app.disposed) {
@@ -465,13 +539,15 @@ async function logoutOwnViewer(app) {
     app.homeState.expiryTimer = null;
     clearGrant(app.homeState);
   }
+  app.settingsAccount?.dispose();
+  if (app.devicesUi) stopDevicePolling(app.devicesUi);
   await logout(app.api);
   app.disposed = true;
   disposeEmbeddedApps(app);
   renderSignedOut(app);
 }
 
-export function navigate(app, mode) {
+export function navigate(app, mode, section = "account") {
   if (app.bootReading || app.bootFailed) return;
   if (openBrowserApp(app, mode)) return;
   if (app.layout === "phone") {
@@ -489,6 +565,14 @@ export function navigate(app, mode) {
   }
   const allowed = [...DESKTOP_MODES, "settings", "hierarchy", "chats"];
   if (!allowed.includes(mode)) return;
+  if (mode === "settings") {
+    const state = settingsState(app);
+    state.tab = ["projects", "content"].includes(section) ? "advanced" : section;
+    state.scrollTo = section;
+  } else if (app.mode === "settings") {
+    app.settingsAccount?.suspend();
+    if (app.devicesUi) stopDevicePolling(app.devicesUi);
+  }
   if (mode === "hierarchy" || mode === "chats") {
     app.tab = mode;
     if (app.mode === "settings") app.mode = "map";
@@ -508,6 +592,12 @@ const SCROLL_QUIET_MS = 250;
 // Time as the screen lives it, which keeps running when the app's clock is held still.
 const scrollClock = () => globalThis.performance?.now?.() ?? Date.now();
 
+function closePageMenus(app) {
+  if (app.devicesUi) { app.devicesUi.menu = null; app.devicesUi.addOpen = false; }
+  if (app.settingsState) app.settingsState.machineMenu = false;
+  closeContextMenu(app.root.ownerDocument);
+}
+
 export function renderShell(app) {
   if (app.actionNote && app.actionBuild) app.actionNote = app.actionBuild(app.language);
   const wait = (app.scrollingUntil ?? 0) - scrollClock();
@@ -526,6 +616,9 @@ export function renderShell(app) {
 }
 
 function paintShell(app) {
+  if (app.mode !== "settings" || app.layout === "phone") app.settingsAccount?.suspend();
+  // Each widget frame a chat draws is marked with this pass; the ones left unmarked after the swap belong to messages no longer shown.
+  app.widgetPass = (app.widgetPass ?? 0) + 1;
   captureInputs(app);
   if (!app.api.token && (app.layout === 'phone' || !app.recovery)) {
     if (app.store.audience === 'phone') endPhoneAccess(app);
@@ -533,13 +626,18 @@ function paintShell(app) {
     return;
   }
   const document = app.root.ownerDocument;
+  const menuPage = [app.layout, app.mode, app.tab, app.language].join("/");
+  if (app.menuPage !== menuPage) {
+    closePageMenus(app);
+    app.menuPage = menuPage;
+  }
   document.documentElement.lang = app.language;
   document.documentElement.dataset.look = app.look;
   document.documentElement.dataset.mode = app.mode;
   paintLookTokens(app);
   const t = (key, variables) => text(app.language, key, variables);
   const view = app.store.view;
-  const counts = view?.counts ?? {};
+  const counts = { ...view?.counts, waiting: app.asks?.total ?? app.asks?.items?.length ?? view?.counts?.waiting ?? 0 };
   const opening = app.layout !== "phone" && (app.bootReading || app.bootFailed);
   const empty = !opening && emptyMind(app);
   const shell = element(document, "div", { class: `shell${opening ? " shell-opening" : empty ? " shell-empty" : ""}`, "data-layout": app.layout === "phone" ? "phone" : "desktop", "data-mode": app.mode, "data-tab": app.tab, "data-boot": opening ? app.bootFailed ? "failed" : "reading" : "ready" });
@@ -552,21 +650,28 @@ function paintShell(app) {
   shell.append(
     element(document, "a", { class: "skip", href: "#workspace", text: t("skipToContent"), onclick: () => app.root.querySelector("[id='workspace']")?.focus() }),
     element(document, "h1", { class: "sr", text: heading }),
-    renderBar(app, t, counts),
+    app.layout === 'phone' ? phoneTop(app, t, counts) : renderBar(app, t, counts),
     workspace,
   );
   if (app.layout !== 'phone') shell.append(opening ? openingFooter(app) : renderFooter(app, t));
-  else if (app.store.stream?.state === 'error') shell.append(element(document, 'button', { type: 'button', class: 'btn phone-retry', 'data-action': 'retry-stream', text: t('retry'), onclick: () => startServiceStream(app) }));
-  if (app.layout === "phone") shell.append(renderPhoneNav(app, t));
-  clearPhoneDialog(app);
+  if (app.layout === "phone") { const nav = renderPhoneNav(app, t); if (nav) shell.append(nav); }
   const scrolled = captureScrolls(app.root);
+  const widgetMaps = widgetEntries(app);
+  // The frames of widgets are parked on the page while the shell is swapped, so replacing it does not destroy them.
+  parkWidgets(document, widgetMaps);
   app.root.replaceChildren(shell);
+  restoreWidgets(widgetMaps, app.widgetPass);
+  ensureWidgetLayer(app);
   restoreScrolls(app.root, scrolled);
+  if (app.mode === "settings" && app.settingsState?.scrollTo) {
+    moveSettingsView(app, app.settingsState.scrollTo);
+    app.settingsState.scrollTo = null;
+  }
   restoreRunning(app.root);
   const conversation = app.root.querySelector('.transcript');
-  if (conversation && app.thread) conversation.scrollTop = app.thread.nearBottom ? conversation.scrollHeight ?? 0 : app.thread.scrollTop ?? 0;
+  if (conversation && app.thread) restoreScrollTop(conversation, app.thread.nearBottom ? conversation.scrollHeight ?? 0 : app.thread.scrollTop ?? 0);
   const work = app.root.querySelector('[data-session-work]');
-  if (work) work.scrollTop = app.store.sessionViews.get(work.getAttribute('data-session-work'))?.scrollTop ?? 0;
+  if (work) restoreScrollTop(work, app.store.sessionViews.get(work.getAttribute('data-session-work'))?.scrollTop ?? 0);
   if (app.startDialog?.model && app.startDialog.model.language !== app.language) {
     app.startDialog.model.language = app.language; app.startDialog.paint();
   }
@@ -576,31 +681,28 @@ function paintShell(app) {
   syncLiveRegions(app);
   paintActivity(app, shell);
   paintQueue(app, shell);
-  paintPhonePanel(app, shell);
   paintServiceBanner(app, shell);
+  watchWindow(app);
+  watchHost(app);
+  syncSystemNotice(app);
   restoreInputFocus(app);
   finishList(app);
   finishMap(app);
+  placeProjectEdit(app);
+  placeSessionLists(app);
+  if (app.layout !== 'phone') { const panel = app.root.querySelector?.('[data-room-panel]'); if (panel) placeMentionPicker(panel); }
   if (app.aliasEdit?.focus && app.layout !== 'phone' && app.mode === 'map') {
     const input = app.root.querySelector?.(`[data-alias-input="${app.aliasEdit.id}"]`);
     if (input) { input.focus?.(); input.setSelectionRange?.(input.value.length, input.value.length); app.aliasEdit.focus = false; }
   }
   syncChatReads(app);
   armHomeExpiry(app);
-  const phoneDialog = app.root.querySelector("[data-phone-dialog]");
-  if (phoneDialog) {
-    phoneDialog.showModal?.();
-    if (!homeState(app).phoneDialogFocused) {
-      phoneDialog.querySelector("[data-action='phone-done']")?.focus();
-      homeState(app).phoneDialogFocused = true;
-    }
-  }
   syncEmbeddedApp(app);
 }
 
 // Every drawing replaces the whole shell. The panels that scroll keep where they were, so reading a long panel is not
 // interrupted by a retry, a refresh or a message arriving.
-const SCROLLING = ['.panel.side', '.panel.stage', '.panel.inspector', '.inspector-body', '.agent-controls', '.agent-details', '.chat-panel', '.settings-panel', '.workspace-settings', '.transcript', '.session-work'];
+const SCROLLING = ['.panel.side', '.panel.stage', '.panel.inspector', '.inspector-body', '.agent-controls', '.agent-details', '.chat-panel', '.settings-scroll', '.workspace-settings', '.transcript', '.session-work'];
 
 function captureScrolls(root) {
   const saved = [];
@@ -614,7 +716,7 @@ function captureScrolls(root) {
 function restoreScrolls(root, saved) {
   for (const [selector, top] of saved) {
     const node = root.querySelector?.(selector);
-    if (node) node.scrollTop = top;
+    if (node) restoreScrollTop(node, top);
   }
 }
 
@@ -743,6 +845,92 @@ function trackDisclosure(app, node, key) {
   return node;
 }
 
+// The widget frames of every conversation read so far, kept per message and widget in the conversation's own state.
+function widgetEntries(app) {
+  const maps = new Set();
+  for (const thread of [app.thread, ...(app.chatThreads?.values() ?? [])]) if (thread?.widgets) maps.add(thread.widgets);
+  return [...maps];
+}
+
+// What a widget sends is the person's own message in the widget's conversation, tagged with the widget it came from. A draft
+// being typed stays: posting clears the composer, and an answer from a widget is not what the person was writing.
+function sendFromWidget(app, thread, item, body) {
+  const chatId = thread.chat.id;
+  const draft = thread.composer;
+  const task = postMessage(app.api, thread, { body, attachments: [{ kind: 'widget-answer', path: item.assetId }] });
+  thread.composer = draft;
+  if (!app.disposed) renderShell(app);
+  task.then(() => {
+    syncViewerDirty(app);
+    clearMatchedError(app, `chat:${chatId}`);
+    if (!app.disposed) renderShell(app);
+  }).catch((error) => noteAction(app, error, `chat:${chatId}`));
+}
+
+// The sketch a person sends (boards 4-07a to 4-07c): the board or the text is made in the agent's project, attached to the agent, and the
+// person's message "Sketch: <name>" names it. Nothing is made when the agent is not in a project.
+async function sendSketch(app, thread, unit, offer, draft, offerId = null) {
+  const scope = unit?.scope;
+  if (!scope || scope.kind !== "project") throw new ApiError(409, "project_required", sketchWords(app.language, "sketchNoProject"));
+  const name = sketchName(offer.label, sketchWords(app.language, "sketchWidget"));
+  const requestId = crypto.randomUUID();
+  const screen = draft.mode !== "text";
+  const made = screen
+    ? await perform(app.api, { method: "POST", path: "/blueprint/boards", body: { project: scope.name, document: sketchBoard({ name, strokes: draft.strokes, ids: () => crypto.randomUUID(), requestId, size: draft.size }), attached: [unit.id] } })
+    : await (async () => {
+      const document = sketchText({ name, text: draft.text, language: app.language, requestId });
+      return perform(app.api, { method: "POST", path: "/void/texts", body: { project: scope.name, document, path: `docs/${document.id}.json`, attached: [unit.id] } });
+    })();
+  const id = made.data?.id;
+  const task = postMessage(app.api, thread, { body: sketchWords(app.language, "sketchMessage", { name }), attachments: [{ kind: screen ? "sketch-board" : "sketch-text", path: id, label: name, ...(offerId ? { offer: offerId } : {}) }] });
+  await task;
+  syncViewerDirty(app);
+}
+
+// The floating widgets live in one layer over the whole window, built once outside the shell that is drawn again and again.
+// It is fed only the widgets of messages the stream brings while the app is open; history never opens a window.
+function ensureWidgetLayer(app) {
+  const document = app.root.ownerDocument;
+  const view = document.defaultView;
+  if (app.widgetLayer) { app.widgetLayer.relabel(); return; }
+  if (!document.body?.append || !view) return;
+  const t = (key) => text(app.language, key);
+  try {
+    app.widgetLayer = createWidgetLayer(document, {
+      window: view, api: app.api, t, language: () => app.language,
+      onSend: (body, item) => {
+        const thread = widgetThread(app, item.chatId);
+        if (thread) sendFromWidget(app, thread, item, body);
+      },
+      workArea: () => {
+        const box = app.root.querySelector?.("#workspace")?.getBoundingClientRect?.();
+        return box && box.width > 0 ? { left: box.left, top: box.top, right: box.right, bottom: box.bottom } : null;
+      },
+      desktop: () => (app.embeddedHost ?? view.hivem1nd)?.widgets ?? null,
+      // A credential that cannot change settings (the phone) sees the request and the dialog with their controls off.
+      readOnly: () => !app.store.capabilities.includes("settings.write"),
+      storage: () => viewStorage(document),
+    });
+    document.body.append(app.widgetLayer.element);
+    app.widgetLayer.restore();
+  } catch (error) {
+    app.widgetLayer = null;
+    app.widgetLayerFailed = error;
+  }
+}
+
+// The conversation a widget answers in: the one read already, or an empty one for a chat that has not been opened yet.
+function widgetThread(app, chatId) {
+  app.chatThreads ??= new Map();
+  const known = app.chatThreads.get(chatId) ?? (app.thread?.chat?.id === chatId ? app.thread : null);
+  if (known) return known;
+  const chat = app.store.indexes.chats.get(chatId);
+  if (!chat) return null;
+  const thread = createThread(chat);
+  app.chatThreads.set(chatId, thread);
+  return thread;
+}
+
 export function dispose(app) {
   if (app?.addController) disposeAdd(app.addController);
   if (app.mapState) { app.mapState.disposed = true; app.mapState.flight = null; }
@@ -750,12 +938,17 @@ export function dispose(app) {
   app.startDialog?.dialog?.close();
   if (!app || app.disposed) return;
   app.disposed = true;
+  try { app.noticeOff?.(); } catch { /* the host is gone */ }
+  disposeWidgets(widgetEntries(app));
+  app.widgetLayer?.dispose();
+  app.widgetLayer = null;
   disposeEmbeddedApps(app);
   clearTimeout(app.workClock);
   clearTimeout(app.checkoutTimer);
   clearTimeout(app.readyTimer);
   clearTimeout(app.phoneExpiryTimer);
-  clearTimeout(app.phoneLockTimer);
+  clearTimeout(app.phonePairTimer);
+  clearTimeout(app.phonePairDeadline);
   clearTimeout(app.mapToastTimer);
   clearTimeout(app.scrollRedraw);
   for (const record of app.activity?.values() ?? []) record.cancel?.();
@@ -771,7 +964,8 @@ export function dispose(app) {
     app.homeState.expiryTimer = null;
     clearGrant(app.homeState);
   }
-  clearPhoneDialog(app);
+  app.settingsAccount?.dispose();
+  if (app.devicesUi) stopDevicePolling(app.devicesUi);
   app.settingsState?.dialog?.close();
   disposeEmbed(app.embed);
   app.liveStatus?.remove?.();
@@ -783,6 +977,8 @@ export function dispose(app) {
 
 async function onStream(app, event) {
   if (app.disposed || app.bootFailed) return;
+  // A check of a conversation changed (the agent answered Check or reported a step): read it again and draw it (boards 9-1, 9-2).
+  if (event?.name === 'check.changed') noteCheckEvent(app.api, dataOf(event).unitId, () => { if (!app.disposed) renderShell(app); });
   if (event?.name === 'app.bridge') {
     const mode = embeddedOpenMode(app, event);
     if (mode) navigate(app, mode);
@@ -828,6 +1024,8 @@ async function onStream(app, event) {
       return;
     }
   }
+  // A copy joined, or a conflict asked: the line of the open conversation is read again.
+  if (["unit.changed", "ask.changed", "stream.reset"].includes(event?.name) && app.store.selected.unitId) loadCopies(app, app.store.selected.unitId, { force: true });
   if (event?.name === "sync.changed") noteSync(app, dataOf(event));
   if (event?.name === "service.changed") noteService(app, dataOf(event));
   if (event?.name === "issue.changed") noteIssue(app, dataOf(event));
@@ -846,11 +1044,16 @@ async function onStream(app, event) {
   }
   if (event?.name === "stream.ready" || event?.name === "settings.changed") {
     await loadPresentation(app);
+    if (app.firstOpenMissed && app.layout === 'desktop' && !app.disposed && !app.bootFailed) {
+      app.firstOpenMissed = false;
+      Promise.all([loadStartReports(app), loadAccountOffers(app)]).then(() => { if (!app.disposed && !app.bootFailed) settleOnboarding(app); }, () => {});
+    }
     if (event?.name === "stream.ready") { await recheckTracked(app); retryTransient(app); }
     result?.consume?.();
     return;
   }
-  if (event?.name === "stream.reset") await recheckTracked(app);
+  // The service started again while this window was open (the stream's cursor was of an earlier run): what it found cut is offered (board 11-4).
+  if (event?.name === "stream.reset") { if (dataOf(event).reason === 'service_restarted') app.restartSeen = true; await recheckTracked(app); await loadStopAll(app); }
   if (event?.name === "unit.changed" || event?.name === "view.changed") {
     if (!deletionRunning(app)) {
       if (app.unitList) await reloadList(app.unitList);
@@ -880,7 +1083,11 @@ async function onStream(app, event) {
   if (event?.name === "session.changed") noteSession(app, dataOf(event));
   if (["session.changed", "session.work", "session.context"].includes(event?.name)) refreshCheckout(app, app.store.selected.unitId, event.name === "session.changed");
   if (event?.name === "approval.requested" || event?.name === "approval.answered") await noteApproval(app, dataOf(event));
+  // Every ask waits in one queue per conversation (B21a); what changes one reloads the queue, an answer its record lines.
+  if (["ask.changed", "ask.recorded", "approval.requested", "approval.answered", "task.changed", "run.alert", "view.changed"].includes(event?.name)) scheduleAsks(app, ["ask.recorded", "approval.answered", "task.changed"].includes(event.name));
   if (event?.name === "approval.grant.changed") await noteGrant(app, dataOf(event));
+  // What a widget package may reach changed (here or on another page or the phone): what is stored is read and every frame that shows it is told.
+  if (event?.name === "widget.access.changed") void reconcileAccess(app.api, [dataOf(event).hash]);
   if (event?.name === "message.read") {
     const data = dataOf(event);
     applyMessageRead(app.chatThreads?.get(data.chatId) ?? app.thread, data);
@@ -892,6 +1099,8 @@ async function onStream(app, event) {
     const thread = app.chatThreads?.get(data.chatId) ?? (app.thread?.chat?.id === data.chatId ? app.thread : null);
     const host = app.root.querySelector?.(".transcript");
     if (host && thread === app.thread) updateNearBottom(thread, host);
+    // A widget that floats opens when its message arrives, in any conversation; messages read from history never come here.
+    if (data.message?.attachments) app.widgetLayer?.arrive(data.chatId, floatingParts(messageParts(data.message.attachments)));
     if (thread) {
       if (data.message) incomingMessage(thread, data.message);
       else await loadMessages(app.api, thread);
@@ -903,6 +1112,8 @@ async function onStream(app, event) {
     const thread = app.chatThreads?.get(data.chatId) ?? (app.thread?.chat?.id === data.chatId ? app.thread : null);
     if (thread && data.message) incomingMessage(thread, data.message, true);
   }
+  // A room's rounds move with its messages (B21d).
+  if (['room.changed', 'message.created'].includes(event?.name) && app.rooms?.has(dataOf(event)?.chatId ?? event.chatId)) await loadRoom(app, dataOf(event)?.chatId ?? event.chatId);
   if (event?.name === "sync.conflict") noteSyncConflict(app, dataOf(event));
   if (app.layout !== "unknown") renderShell(app);
   result?.consume?.();
@@ -927,14 +1138,14 @@ async function loadPresentation(app, options = {}) {
   app.store.settings = settings.data;
   if (Array.isArray(settings.data.looks)) app.importedLooks = settings.data.looks;
   app.selectedFolder = settings.data.locations?.mind ?? app.selectedFolder;
-  app.readAt = settings.meta.readAt;
+  app.store.readAt = settings.meta.readAt;
   app.sync = settings.meta.sync;
   const viewerReadable = app.store.capabilities.includes("viewer.write");
   if (viewerReadable) {
     const viewer = await request(app.api, "GET", "/viewer");
     if (app.disposed || ticket !== app.presentationTicket) return;
     app.store.viewer = viewer.data;
-    app.readAt = viewer.meta.readAt;
+    app.store.readAt = viewer.meta.readAt;
     app.sync = viewer.meta.sync;
   }
   if (ticket !== app.presentationTicket) return;
@@ -995,7 +1206,7 @@ export function renderBar(app, t, counts) {
     "aria-pressed": String(app.mode === "map" && app.waitingOpen === true || app.mode === "waiting"),
     "aria-label": cardinal(app.language, "waitingOnYou", counts.waiting ?? 0),
     onclick: () => openWaiting(app),
-  }, icon(document, "waiting"), element(document, "span", { class: "pill-count", "aria-hidden": "true", text: formatNumber(app.language, counts.waiting ?? 0) }),
+  }, pathIcon(document, PENDING_GLYPH), element(document, "span", { class: "pill-count", "aria-hidden": "true", text: formatNumber(app.language, counts.waiting ?? 0) }),
   element(document, "span", { class: "pill-label", text: cardinal(app.language, "waitingOnYou", counts.waiting ?? 0) }));
   const settings = element(document, "button", {
     type: "button",
@@ -1005,42 +1216,25 @@ export function renderBar(app, t, counts) {
     "aria-label": t("settings"),
     onclick: () => navigate(app, "settings"),
   }, icon(document, "settings"));
-  const inspector = element(document, "button", {
-    type: "button",
-    class: "icon-button",
-    "data-action": "toggle-inspector",
-    "aria-label": t(app.inspectorOpen ? "closeInspector" : "openInspector"),
-    onclick: () => toggleInspector(app),
-  }, icon(document, "inspector"));
   const phone = element(document, "button", {
-    type: "button", class: "icon-button", "data-action": "open-phone", "aria-pressed": String(app.phonePanelOpen === true),
-    "aria-label": t("settingsOpenPhone"), onclick: () => openPhonePanel(app),
+    type: "button", class: "icon-button", "data-action": "open-phone",
+    "aria-label": deviceText(app.language, "pairCardTitle"), onclick: () => openPhonePairing(app),
   }, icon(document, "phone"));
-  // Below 1180 px Activity, the phone and Settings leave the bar for this menu, and below 987 px so does Details.
+  // The menu holds what the bar does not: Pending, Activity, Details, the phone and Settings (the board's bar menu, frame 11-4c).
   const more = element(document, "button", {
     type: "button", class: "icon-button bar-more", "data-action": "bar-more", "aria-haspopup": "menu",
     "aria-label": t("finalMore"), title: t("finalMore"), onclick: (event) => openBarMenu(app, event.currentTarget ?? event.target?.closest?.("button"), counts),
-  }, icon(document, "more"));
-  // The bell lists the background work: what waits, what runs, what failed and what finished.
-  const openJobs = app.queue?.open.length ?? 0;
-  const notifications = element(document, "button", {
-    type: "button", class: "icon-button queue-bell", "data-action": "open-notifications", "aria-pressed": String(app.queuePanelOpen === true),
-    "aria-label": openJobs ? t("queueOpen", { count: openJobs }) : t("queueTitle"), title: t("queueTitle"),
-    onclick: () => { app.queuePanelOpen = app.queuePanelOpen !== true; renderShell(app); },
-  }, icon(document, "bell"));
-  if (openJobs) notifications.append(element(document, "span", { class: "queue-badge", "aria-hidden": "true", text: String(openJobs) }));
+  }, pathIcon(document, MORE_GLYPH));
   const bar = element(document, "header", { class: "bar" }, app.layout === 'phone' ? brand(document).querySelector('.mark') : brand(document), modes);
   if (app.layout === 'phone') bar.append(element(document, 'h2', { 'data-phone-title': 'true', text: viewTitle(app, t) }));
-  // On the desktop Map the bar holds the modes, the phone and the menu; Waiting, Activity and Settings are reached from the menu.
-  const quietBar = app.layout !== 'phone' && app.mode === 'map';
-  if (app.layout !== 'phone' && !quietBar && !app.bootReading && !app.bootFailed && app.store.capabilities.includes('settings.write')) {
-    bar.append(addButton(document, app.language, () => openSharedAdd(app)));
-  }
-  if (counts.waiting && !quietBar) bar.append(waiting);
-  if (app.layout !== "phone") {
-    bar.append(...(quietBar ? [phone, more] : [phone, notifications, ...(app.mode === 'map' ? [] : [inspector]), settings, more]));
-  }
-  return bar;
+  // The final desktop bar (board dv-kit.mjs:84-88 and :207), the same in Map, Blueprint and Void: the mark, the modes, "Pending N" only
+  // when something waits, the phone and the menu. In Settings it is the phone, the pressed Settings icon and the menu, with no count.
+  // Activity, Details and Settings are menu entries; Add to the M1ND is in Settings, Advanced, Content.
+  if (app.layout === "phone") {
+    if (counts.waiting) bar.append(waiting);
+  } else if (app.mode === "settings") bar.append(phone, settings, more);
+  else bar.append(...(counts.waiting > 0 ? [waiting] : []), phone, more);
+  return finalHooked(app, 'bar', bar);
 }
 
 // The side panel opens as a drawer from a button on the stage, which each mode draws in its own stage.
@@ -1059,16 +1253,70 @@ function catalogToggle(app, t, name) {
 }
 
 function openBarMenu(app, anchor, counts = {}) {
-  const t = (key) => text(app.language, key);
+  const t = (key, values) => text(app.language, key, values);
+  const openJobs = app.queue?.open.length ?? 0;
   const box = anchor?.getBoundingClientRect?.() ?? { right: 0, bottom: 0 };
   const items = [
-    { id: "details", glyph: "inspector", label: t("details"), show: windowAtMost(app, SIDE_DRAWER_WIDTH), run: () => toggleInspector(app, true) },
-    { id: "waiting", glyph: "waiting", label: cardinal(app.language, "waitingOnYou", counts.waiting ?? 0), show: app.mode === "map" && Boolean(counts.waiting), run: () => openWaiting(app) },
-    { id: "activity", glyph: "bell", label: t("queueTitle"), run: () => { app.phonePanelOpen = false; app.queuePanelOpen = true; renderShell(app); } },
-    { id: "phone", glyph: "phone", label: t("settingsOpenPhone"), run: () => openPhonePanel(app, true) },
-    { id: "settings", glyph: "settings", label: t("settings"), run: () => navigate(app, "settings") },
+    // Map shows Details in the conversation's third tab, so the entry is the drawer's below 987 px; Blueprint and Void have no bar button for it.
+    { id: "details", glyph: "inspector", label: t("details"), show: app.mode !== "map" && app.mode !== "settings" || windowAtMost(app, SIDE_DRAWER_WIDTH), run: () => toggleInspector(app, true) },
+    { id: "waiting", glyph: "waiting", label: t("pendingMenu"), badge: counts.waiting > 0 ? formatNumber(app.language, counts.waiting) : null, accessibleLabel: cardinal(app.language, "waitingOnYou", counts.waiting ?? 0), run: () => openWaiting(app) },
+    { id: "activity", glyph: "bell", label: t("queueTitle"), badge: openJobs > 0 ? formatNumber(app.language, openJobs) : null, accessibleLabel: openJobs ? t("queueOpen", { count: openJobs }) : null, run: () => { app.queuePanelOpen = true; renderShell(app); } },
+    { id: "phone", glyph: "phone", label: deviceText(app.language, "pairTitle"), run: () => openPhonePairing(app) },
+    { id: "settings", glyph: "settings", show: app.mode !== "settings", label: t("settings"), run: () => navigate(app, "settings") },
+    ...sweepMenuItems(app),
   ].filter((item) => item.show !== false);
-  openContextMenu(app.root.ownerDocument, { x: box.right - 220, y: box.bottom + 6, items, label: t("finalMore") });
+  // The bar's menu is 252 px wide at the right edge, 4 px under the bar (board 11-4c, 11-4d, 11-4e); a narrow window keeps the menu beside its button.
+  const wide = (app.root.ownerDocument.defaultView?.innerWidth ?? 0) > 520;
+  openFinalMenu(app, { x: box.right - 220, y: box.bottom + (wide ? 4 : 6), items, label: t("finalMore"), ...(wide ? { fixedWidth: 252 } : {}) });
+}
+
+// The sessions running on this computer, for Stop all; a stop that was not resumed yet offers Resume all.
+function runningHere(app) {
+  const machine = startMachine(app);
+  return [...app.store.indexes.units.values()].filter(unit => ['working', 'ready', 'waiting'].includes(unit.live?.kind) && (!machine || !unit.machine || unit.machine === machine)).length;
+}
+
+function sweepMenuItems(app) {
+  if (app.layout === 'phone' || !app.store.capabilities.includes('session.stop')) return [];
+  const running = runningHere(app), record = app.stopAll;
+  const waiting = record?.stoppedAt && !record.resumedAt ? (record.sessions ?? []).filter(item => item.state === 'stopped').length : 0;
+  return [
+    { id: "stop-all", glyph: "stop", label: sweepText(app.language, 'menuStop'), hint: sweepCount(app.language, 'menuWorking', running), show: running > 0, danger: false, run: () => stopAllSessions(app) },
+    { id: "resume-all", glyph: "play", label: sweepText(app.language, 'menuResume'), hint: sweepCount(app.language, 'menuStopped', waiting), show: waiting > 0 && running === 0, run: () => { app.sweep = { open: true, phase: 'stopped' }; renderShell(app); } },
+  ];
+}
+
+async function loadStopAll(app) {
+  if (app.layout === 'phone' || !app.store.capabilities.includes('session.stop')) return;
+  try { app.stopAll = (await request(app.api, 'GET', '/stop-all')).data; } catch { /* the menu offers what the view shows */ }
+}
+
+async function stopAllSessions(app) {
+  app.sweep = { open: true, phase: 'stopped', busy: true }; renderShell(app);
+  try {
+    app.stopAll = (await perform(app.api, { method: 'POST', path: '/stop-all', body: {} })).data;
+    app.sweep = { open: true, phase: 'stopped', busy: false };
+  } catch (error) { app.sweep = null; noteAction(app, error); }
+  if (!app.disposed) renderShell(app);
+}
+
+async function resumeAllSessions(app) {
+  if (!app.sweep) return;
+  app.sweep.busy = true; renderShell(app);
+  try {
+    app.stopAll = (await perform(app.api, { method: 'POST', path: '/stop-all/resume', body: {} })).data;
+    app.sweep = { open: true, phase: 'resuming', busy: false };
+    const resumed = (app.stopAll.resumed ?? []).filter(item => ['resumed', 'repeating'].includes(item.state)).length;
+    showMapToast(app, sweepText(app.language, resumed === 1 ? 'resumedToastOne' : 'resumedToast', { count: resumed }), null);
+  } catch (error) { app.sweep.busy = false; noteAction(app, error); }
+  if (!app.disposed) renderShell(app);
+}
+
+function sweepPanel(app) {
+  const record = app.stopAll ?? { sessions: [] }, nameOf = id => { const unit = unitById(app, id); return unit ? unitDisplayName(unit) : readableIdentity(id, text(app.language, 'person')); };
+  return renderSweepPanel(app.root.ownerDocument, record, { language: app.language, phase: app.sweep.phase, busy: Boolean(app.sweep.busy), nameOf,
+    iconOf: id => ({ overseer: 'crown', overlord: 'lead' })[unitById(app, id)?.role] ?? 'agent',
+    onOpen: id => { const unit = unitById(app, id); app.sweep = null; if (unit) openUnitFromMenu(app, unit); else renderShell(app); }, onResume: () => resumeAllSessions(app), onClose: () => { app.sweep = null; renderShell(app); } });
 }
 
 function toggleInspector(app, open = !app.inspectorOpen) {
@@ -1109,6 +1357,14 @@ function selectOpeningConversation(app) {
 }
 
 function selectConversation(app, row) {
+  app.addAgent = null;
+  if (row.kind === 'draft') { renderShell(app); return; }
+  app.draftConversation = false;
+  // The Overseer that is not started yet has no conversation: its row brings the agent choice back in place of whatever was open.
+  if (row.kind === 'provisional') {
+    Object.assign(app.store.selected, { unitId: null, chatId: null, groupId: null }); app.thread = null; app.pendingChat = null;
+    renderShell(app); return;
+  }
   // A service nobody set up yet is a row that opens its set-up form; it selects nothing.
   if (row.kind === 'service') {
     if (serviceSetupAllowed(app)) openStartAgent(app, null, false, { service: row.role, anchor: null });
@@ -1118,6 +1374,7 @@ function selectConversation(app, row) {
   retainConversationViewport(app);
   app.openingConversationSelected = true;
   app.waitingOpen = false;
+  app.projectPanelId = null;
   app.store.selected.groupId = null;
   app.pendingChat = null;
   // A cluster's chat opens as the cluster, with its facts and plans; a cluster row from the old list shape does the same.
@@ -1128,10 +1385,26 @@ function selectConversation(app, row) {
   app.thread = null;
   app.store.selected.chatId = null;
   app.store.selected.unitId = row.unit.id;
-  if (app.mapState) app.mapState.selection = new Set(row.unit.role === 'overseer' ? [] : [row.unit.id]);
+  if (app.mapState) app.mapState.selection = app.keepMapSelection ?? new Set(row.unit.role === 'overseer' ? [] : [row.unit.id]);
   app.pendingChat = { unitId: row.unit.id, create: app.store.capabilities.includes('chat.manage') };
   loadInspector(app, row.unit.id);
+  // The phone opens the agent's conversation at once (B21e): its list and its chat share the screen.
+  if (app.layout === 'phone') takePendingChat(app);
   renderShell(app);
+}
+
+// Archived is offered when something is archived (board 3-1): one read of the archived chats, kept for five seconds. Until it answers there is no button.
+function archivedKnown(app) {
+  const probe = app.archivedProbe ??= { count: null, at: 0, busy: false };
+  if (!probe.busy && (probe.count === null || Date.now() - probe.at > 5000) && app.api) {
+    probe.busy = true;
+    request(app.api, 'GET', '/chats', { query: { archived: 'true', limit: '1' } }).then(result => {
+      const count = Number(result.data?.total ?? result.data?.items?.length ?? 0), changed = (count > 0) !== (probe.count > 0);
+      probe.count = count;
+      if (changed && !app.disposed) renderShell(app);
+    }, () => {}).finally(() => { probe.busy = false; probe.at = Date.now(); });
+  }
+  return (probe.count ?? 0) > 0;
 }
 
 function desktopConversations(app) {
@@ -1139,14 +1412,38 @@ function desktopConversations(app) {
   const units = [...new Map([...(app.unitList?.catalog ?? []), ...app.store.indexes.units.values()].map(unit => [unit.id, unit])).values()];
   const chats = [...new Map([...(app.chatList?.catalog ?? []), ...app.store.indexes.chats.values()].map(chat => [chat.id, chat])).values()];
   // Until the units are known a missing service does not mean it is not set up.
-  const loaded = Boolean(app.unitList?.catalog?.length) || app.unitList?.status === 'ready' || app.unitList?.status === 'empty';
-  const rows = conversationRows({ units, chats, query: state.query, language: app.language, archived: Boolean(app.archivedChats), offerServices: loaded });
+  // The first open with no provider (board 3-1) lists the Overseer alone: Incubator and Genesis wait for a provider too.
+  const loaded = (Boolean(app.unitList?.catalog?.length) || app.unitList?.status === 'ready' || app.unitList?.status === 'empty') && !(onboardingVisible(app) && !pickOptions(app).length);
+  const rows = conversationRows({ units, chats, query: state.query, language: app.language, archived: Boolean(app.archivedChats), offerServices: loaded, asks: app.asks?.byUnit });
+  // Before the Overseer exists its row stands first in the list, selected, with the agent choice in its conversation.
+  const provisional = onboardingVisible(app);
+  const entryWait = provisional && onboardingState(app).pick.held ? entryStep(app.entry) : null;
+  if (provisional) rows.unshift({ id: 'onboarding:overseer', kind: 'provisional', unit: { id: 'onboarding:overseer', role: 'overseer' }, title: startText(app.language, 'overseer'),
+    preview: entryWait?.step === 'waiting' ? deviceText(app.language, 'waitRow', { host: entryWait.host }) : startText(app.language, 'notStarted'), unread: 0 });
+  // A new conversation is in the list, selected, while its first session is being set up (B21b).
+  if (app.draftConversation) rows.push({ id: 'draft:new', kind: 'draft', unit: { id: 'draft:new', role: 'executor' }, title: startText(app.language, 'draftTitle'), preview: startText(app.language, 'notStarted'), unread: 0 });
+  for (const row of rows) if (row.kind === 'unit') row.live = liveOf(app, row.unit);
+  // An agent that runs on another computer of this M1ND names it on its row; one whose computer stopped answering says so (B21e).
+  const here = startMachine(app), beats = app.store.view?.machines ?? [];
+  for (const row of rows) if (row.kind === 'unit' && row.unit?.machine && here && row.unit.machine !== here) { row.elsewhere = row.unit.machine; row.away = Boolean(machineAway(beats, row.unit.machine)); }
+  // A room is a row with its agents under it (B21d); its agents are not rows of their own. On the phone it is one row (B21e).
+  const selectedRoomChat = app.store.indexes.groups.get(app.store.selected.groupId)?.chatId ?? app.store.selected.chatId;
+  const roomed = roomListRows(rows, { clusters: [...app.store.indexes.groups.values()], units, selectedUnitId: app.store.selected.unitId, selectedChatId: selectedRoomChat,
+    opened: app.openRooms ?? new Set(), language: app.language, live: unit => liveOf(app, unit), asks: app.asks?.byUnit, phone: app.layout === 'phone' });
+  rows.splice(0, rows.length, ...roomed);
+  // The new conversation's row comes into view once, when it opens.
+  if (app.draftConversation && !app.draftShown) { state.scrollTop = Math.max(0, rows.length * 56 - (state.height || 560)); app.draftShown = true; }
+  if (!app.draftConversation) app.draftShown = false;
   app.activeRows = rows;
   // A row given by id only is looked up; a cluster row from the old list shape carries a groupId and goes straight on.
   app.activeHandlers = { onActivate: row => selectConversation(app, row.chat || row.unit || row.groupId || row.id === undefined ? row : rows.find(item => item.chat?.id === row.id) ?? row) };
-  return renderConversationList(app.root.ownerDocument, { state, rows, language: app.language,
-    selectedUnitId: app.store.selected.unitId, selectedChatId: app.store.selected.chatId, canSetUp: serviceSetupAllowed(app),
-    canCreate: app.store.capabilities.includes('unit.create'), onCreate: () => openStartAgent(app),
+  return finalHooked(app, 'list', renderConversationList(app.root.ownerDocument, { state, rows, language: app.language,
+    selectedUnitId: provisional ? 'onboarding:overseer' : app.draftConversation ? 'draft:new' : app.store.selected.unitId, selectedChatId: app.draftConversation ? null : app.store.selected.chatId,
+    selectedGroupId: app.draftConversation ? null : app.store.selected.groupId, canSetUp: serviceSetupAllowed(app), phone: app.layout === 'phone',
+    onProject: name => { const group = [...app.store.indexes.groups.values()].find(item => !item.deleted && displayName(item.title) === name); if (group) openProject(app, group); },
+    hasArchived: archivedKnown(app),
+    onToggleRoom: row => { app.openRooms ??= new Set(); if (app.openRooms.has(row.room.id)) app.openRooms.delete(row.room.id); else app.openRooms.add(row.room.id); renderShell(app); },
+    canCreate: app.store.capabilities.includes('unit.create'), onCreate: () => openNewConversation(app),
     onSelect: row => selectConversation(app, row), onSearch: () => renderShell(app),
     archived: Boolean(app.archivedChats), onArchive: () => {
       app.archivedChats = !app.archivedChats;
@@ -1156,10 +1453,11 @@ function desktopConversations(app) {
       return reloadList(app.chatList);
     },
     status: [app.unitList, app.chatList].some(list => list?.status === 'error') ? 'error' : app.unitList?.status ?? 'ready',
-    onRetry: () => Promise.all([app.unitList, app.chatList].filter(Boolean).map(list => reloadList(list))) });
+    onRetry: () => Promise.all([app.unitList, app.chatList].filter(Boolean).map(list => reloadList(list))) }));
 }
 
 function renderWorkspace(app, t, view, counts) {
+  if (app.layout === 'phone') return phoneWorkspace(app, t, view, counts);
   if (app.layout !== "phone" && (app.bootReading || app.bootFailed)) return openingWorkspace(app, t);
   const document = app.root.ownerDocument;
   const embedded = embeddedName(app.mode);
@@ -1182,7 +1480,7 @@ function renderWorkspace(app, t, view, counts) {
     ? t("waiting")
     : app.tab === "chats"
       ? (app.thread?.chat?.title || t("chats"))
-      : t("hierarchy");
+      : t("chats");
   let side;
   if (app.layout === "phone") {
     const issues = trackDisclosure(app, element(document, "details", { class: "phone-issues", "data-phone-issues": "true" }), "phone-issues");
@@ -1264,25 +1562,56 @@ function renderWorkspace(app, t, view, counts) {
   }
   // Rows picked in the Hierarchy are the inspector's subject, instead of the agent or cluster that was open before the pick.
   const pick = app.layout !== "phone" ? pickedTargets(app) : null;
-  if (app.layout !== "phone" && app.waitingOpen) {
+  if (desktopMap && app.sweep?.open) {
+    // Stop all and resume all take the middle column while they are open (B21c).
+    inspectorBody.className += ' agent-inspector';
+    inspectorBody.append(sweepPanel(app));
+  } else if (desktopMap && app.addAgent && !app.waitingOpen) {
+    // Add agent (board 6-04): the project's panel, a new agent or one that is not in a project yet.
+    inspectorBody.className += ' agent-inspector';
+    inspectorBody.append(...addAgentPanel(app));
+  } else if (desktopMap && app.draftConversation && !app.waitingOpen) {
+    // A new conversation opens at once with the setup of its first session (B21b).
+    inspectorBody.className += ' agent-inspector';
+    inspectorBody.append(...draftConversation(app, sessionHost(app)));
+  } else if (desktopMap && onboardingVisible(app)) {
+    inspectorBody.append(renderOnboardingPick(app));
+  } else if (app.layout !== "phone" && app.waitingOpen) {
     inspectorBody.append(renderWaitingPanel(app, t));
   } else if (!desktopMap && pick && pick.units.length + pick.clusters.length > 1) {
     inspectorBody.append(pickInspector(app, t, pick));
+  } else if (app.layout !== "phone" && group && !group.deleted && app.projectPanelId === group.id) {
+    // The project's panel (board 6-08a to 6-08e), opened by the project's name: its folder, its agents, its boards and texts.
+    inspectorBody.className += ' agent-inspector';
+    inspectorBody.append(projectPanel(app, group));
+  } else if (app.layout !== "phone" && group && !group.deleted && (isRoom(group, roomUnits(app)) || group.chatId)) {
+    // A room (B21d), and a project's own chat (a group chat under its project): its header, then Chat, Work and Members.
+    inspectorBody.className += ' agent-inspector';
+    inspectorBody.append(roomHeader(app, group), roomPanel(app, t, group));
+  } else if (app.layout !== "phone" && desktopMap && !app.store.selected.unitId && app.thread?.chat && groupOfChat(app, app.thread.chat)) {
+    // A group chat made by Message all is a room (board 7-2d, 7-3a), with its name ready in the header. The service gives it its group record (P18b);
+    // a chat from before has none until it is opened, and is drawn from its members meanwhile.
+    const made = groupOfChat(app, app.thread.chat);
+    inspectorBody.className += ' agent-inspector';
+    inspectorBody.append(roomHeader(app, made), roomPanel(app, t, made));
   } else if (app.layout !== "phone" && group && !group.deleted) {
     inspectorBody.className += ' agent-inspector';
     inspectorBody.append(clusterInspector(app, group), clusterPanel(app, t, group));
-  } else if (app.layout !== "phone" && selection.length > 1) {
+  } else if (app.layout !== "phone" && !desktopMap && selection.length > 1) {
     // Several cards picked on the canvas: the middle column offers Message all until the canvas has its own selection bar.
     inspectorBody.append(selectionInspector(app, t, selection));
   } else {
     const agent = inspectorAgent(app);
     if (agent) {
       inspectorBody.className += ' agent-inspector';
-      inspectorBody.append(desktopMap ? renderConversationHeader(document, { unit: agent, session: sessionForUnit(app, agent.id), language: app.language,
+      const conversationHeader = desktopMap ? finalHooked(app, 'header', renderConversationHeader(document, { unit: { ...agent, live: liveOf(app, agent) }, session: sessionForUnit(app, agent.id), language: app.language,
+        place: displayName(app.store.indexes.groups.get(agent.clusterId)?.title ?? (agent.scope?.kind === 'project' ? agent.scope.name : '')),
+        runsOn: agent.machine && agent.machine !== startMachine(app) ? agent.machine : '',
         waiting: (view?.waiting ?? []).some(item => item.unitId === agent.id && item.state === 'pending' && (item.kind === 'approval' || item.approvalId)),
-        onMore: () => openAgentMore(app, agent) }) : renderAgentHeader(document, agent, sessionForUnit(app, agent.id), app.language, () => openAgentMore(app, agent)));
+        onMore: () => openAgentMore(app, agent) }), { unit: agent, kind: 'agent' }) : renderAgentHeader(document, agent, sessionForUnit(app, agent.id), app.language, () => openAgentMore(app, agent));
+      inspectorBody.append(conversationHeader);
       // Without the Hierarchy row, Rename edits the alias under the conversation header.
-      if (desktopMap && app.aliasEdit?.id === agent.id) inspectorBody.append(aliasField(app, agent));
+      if (desktopMap && app.aliasEdit?.id === agent.id) { const error = renameInHeader(app, conversationHeader, agent); if (error) inspectorBody.append(error); }
       const review = renderInspector(app, t, agent);
       const progress = review.querySelector('[data-session-progress]');
       if (progress) {
@@ -1290,14 +1619,20 @@ function renderWorkspace(app, t, view, counts) {
         inspectorBody.append(progress);
       }
       const panel = chatPanel(app, t);
+      if (desktopMap && agent.role === 'overseer') attachOnboardingOffers(app, panel);
       const details = agentDetails(app, t, agent, review, panel);
       const tab = panel.getAttribute('data-agent-tab');
-      // Details is the third tab: while it is open the conversation is hidden, not removed, so a draft and the scroll stay.
-      if (tab === 'details') {
-        for (const part of [...panel.children]) if (!part.matches?.('.session-tabs')) part.setAttribute('hidden', '');
-      } else details.setAttribute('hidden', '');
-      const tabs = panel.querySelector('.session-tabs');
-      if (tabs && typeof panel.insertBefore === 'function' && tabs.nextSibling) panel.insertBefore(details, tabs.nextSibling); else panel.append(details);
+      if (desktopMap && app.thread?.chat?.archived === true) {
+        // An archived conversation shows its header, its messages and the Restore bar: no tabs and no Details block (board 4-12d).
+        panel.querySelector('.session-tabs')?.remove();
+      } else {
+        // Details is the third tab: while it is open the conversation is hidden, not removed, so a draft and the scroll stay.
+        if (tab === 'details') {
+          for (const part of [...panel.children]) if (!part.matches?.('.session-tabs')) part.setAttribute('hidden', '');
+        } else details.setAttribute('hidden', '');
+        const tabs = panel.querySelector('.session-tabs');
+        if (tabs && typeof panel.insertBefore === 'function' && tabs.nextSibling) panel.insertBefore(details, tabs.nextSibling); else panel.append(details);
+      }
       inspectorBody.append(panel);
     } else {
       const heading = element(document, "h2", { text: selected ? unitDisplayName(selected) : t("nothingSelected") });
@@ -1313,10 +1648,6 @@ function renderWorkspace(app, t, view, counts) {
       }
     }
   }
-  if (app.mapToast) inspectorBody.append(mapToast(app, t));
-  if (app.startError && !failedCauses(app).has(String(app.startError.code ?? 'unknown')) && !(serviceDown(app) && transientFailure(app.startError))) inspectorBody.append(element(document, 'div', { class: 'notice notice-error', role: 'alert', 'data-start-error': 'true' },
-    element(document, 'p', { text: startErrorText(app) }),
-    mapButton(app, 'retry-start-reports', startText(app.language, 'retry'), async () => { await loadStartReports(app); maybeStartDiscovery(app); })));
   dropRepeatedNotices(inspectorBody);
   if (desktopMap) return renderConversationWorkspace(document, { list: desktopConversations(app), conversation: inspectorBody, language: app.language });
   // As a drawer the inspector has a header of its own with the way to close it; beside the Map the stylesheet hides that header.
@@ -1437,7 +1768,7 @@ function openingWorkspace(app, t) {
 
 function safeOpeningCause(app) {
   let cause = String(app.bootError?.message || text(app.language, "unavailable"));
-  for (const secret of [app.api.token, app.api.homeKey]) if (secret) cause = cause.split(secret).join("[redacted]");
+  if (app.api.token) cause = cause.split(app.api.token).join("[redacted]");
   return cause.replace(/Bearer\s+\S+|(?:session|home|token|secret|password)=[^\s&]+/gi, "[redacted]");
 }
 
@@ -1519,7 +1850,165 @@ async function loadListData(app) {
   }, () => {
     // Placement still runs when the layout route is unavailable.
   });
-  await Promise.all([placement, loadAll(unitList), loadAll(chatList), loadAll(waitingList)]);
+  // The agents' first read is kept apart: the first open settles on it without waiting for the other lists (runBoot).
+  app.unitListLoad = loadAll(unitList);
+  await Promise.all([placement, app.unitListLoad, loadAll(chatList), loadAll(waitingList), loadAsks(app), loadStopAll(app)]);
+}
+
+// ---- The ask (task 070, B21a): every pending ask in one contract, one at a time per conversation, each answer leaving its record line.
+function scheduleAsks(app, records = false) {
+  if (app.disposed) return;
+  app.asksRecords ||= records;
+  if (app.asksTimer) return;
+  app.asksTimer = setTimeout(() => {
+    app.asksTimer = null;
+    const withRecords = app.asksRecords; app.asksRecords = false;
+    loadAsks(app);
+    if (withRecords && app.store.selected.unitId) loadAskRecords(app, app.store.selected.unitId);
+  }, 120);
+  app.asksTimer.unref?.();
+}
+
+function loadAsks(app) {
+  if (app.disposed || app.api?.closed) return Promise.resolve();
+  const ticket = app.asksTicket = (app.asksTicket ?? 0) + 1;
+  return request(app.api, "GET", "/asks").then((result) => {
+    if (app.disposed || ticket !== app.asksTicket) return;
+    app.asks = result.data;
+    if (app.layout !== "unknown") renderShell(app);
+  }).catch(() => {});
+}
+
+function loadAskRecords(app, unitId) {
+  const unit = unitId ? unitById(app, unitId) : null;
+  if (!unit || app.disposed || app.api?.closed) return Promise.resolve();
+  const project = unit.scope?.kind === "project" ? unit.scope.name : "";
+  return request(app.api, "GET", "/ask-records", { query: { ...(project ? { project } : {}), unitId: unit.id, limit: "20" } }).then((result) => {
+    if (app.disposed) return;
+    (app.askRecords ??= new Map()).set(unit.id, result.data?.items ?? []);
+    if (app.layout !== "unknown") renderShell(app);
+  }).catch(() => {});
+}
+
+// The joins of the copy a conversation's agent works in (board 8-3, 8-4): read when the conversation shows, and again when the service
+// says a unit or an ask changed. A read that changes nothing draws nothing.
+function loadCopies(app, unitId, { force = false } = {}) {
+  if (!unitId || app.layout === "phone" || app.disposed || app.api?.closed) return;
+  const state = app.copiesState ??= { items: new Map(), busy: new Set(), at: new Map() };
+  const now = Date.now();
+  if (state.busy.has(unitId) || !force && now - (state.at.get(unitId) ?? 0) < 4000) return;
+  state.busy.add(unitId); state.at.set(unitId, now);
+  request(app.api, "GET", "/work-copies", { query: { unitId } }).then((result) => {
+    const changed = JSON.stringify(state.items.get(unitId) ?? null) !== JSON.stringify(result.data);
+    state.items.set(unitId, result.data);
+    if (changed && !app.disposed && app.layout !== "unknown") renderShell(app);
+  }).catch(() => {}).finally(() => state.busy.delete(unitId));
+}
+
+const askQueueOf = (app, unitId) => (app.asks?.items ?? []).filter((item) => item.unitId === unitId);
+const askMatches = (item, id) => item.id === id || item.approvalId === id || item.taskId === id || item.askId === id || item.enrollmentId === id;
+
+// Who asks, on which machine, when, and where the ask stands in its conversation's queue.
+function askMeta(app, unitId, id) {
+  const queued = askQueueOf(app, unitId).find((item) => askMatches(item, id));
+  const unit = unitById(app, unitId);
+  return { language: app.language, who: unit ? unitDisplayName(unit) : "", machine: queued?.machine ?? unit?.machine ?? "", time: clockText(app.language, queued?.since),
+    position: queued?.position, count: queued?.count };
+}
+
+function askWrite(app, key, path, params, body, after) {
+  return settle(app, key, text(app.language, "answering"), async () => {
+    const operation = createOperation({ method: "POST", path, params, body });
+    await request(app.api, "POST", path, { operation });
+    await after?.();
+  });
+}
+
+function answerNativeAsk(app, item, body) {
+  return askWrite(app, `ask:${item.askId}`, "/asks/:askId/answer", { askId: item.askId }, body, async () => {
+    app.askState?.delete(item.askId);
+    await loadAsks(app);
+    loadAskRecords(app, item.unitId);
+  });
+}
+
+const controlNativeAsk = (app, item, action) => askWrite(app, `ask:${item.askId}`, `/asks/:askId/${action}`, { askId: item.askId }, {}, () => loadAsks(app));
+
+// A join request keeps its own route; the service writes its record line.
+const answerJoin = (app, item, decision) => askWrite(app, `ask:${item.id}`, "/relan", {}, { action: decision, id: item.enrollmentId, binding: item.binding }, async () => {
+  await loadAsks(app);
+  loadAskRecords(app, item.unitId);
+});
+
+// A phone asking to connect (B21e): the approval names the code the person saw; the service writes its record line.
+const answerPhoneAsk = (app, item, decision) => askWrite(app, `ask:${item.id}`, "/devices/phone-requests/:requestId/answer", { requestId: item.phoneRequestId },
+  { decision, ...(decision === 'approve' ? { binding: item.binding } : {}) }, async () => {
+    await loadAsks(app);
+    loadAskRecords(app, item.unitId);
+    if (devicesState(app).data) loadDevices(app);
+  });
+
+// The asks the service keeps itself (choose, type, read) and the join requests, as cards for one conversation. The pending ones
+// go into the queue; a reading in progress, stopped or done stays as its card.
+function nativeAskCards(app, unit, phone) {
+  const document = app.root.ownerDocument;
+  const states = app.askState ??= new Map();
+  const who = unitDisplayName(unit);
+  const pending = [], shown = [];
+  for (const item of askQueueOf(app, unit.id)) {
+    if (item.kind === "join" || item.kind === "phone") {
+      pending.push({ id: item.id, node: renderJoinAsk(document, item, { language: app.language, phone, busy: activityPending(app, `ask:${item.id}`),
+        onAnswer: (decision) => item.kind === "phone" ? answerPhoneAsk(app, item, decision) : answerJoin(app, item, decision) }) });
+    } else if (item.kind === "ask" && item.shape === "conflict" && item.source === "copy") {
+      // A copy joined into its folder where both agents changed a file (8-4a, 8-4b): one row per file, each answered on its own.
+      pending.push({ id: item.askId, conflict: true, node: renderCopyConflict(document, item, { language: app.language, phone, copyName: who, busy: activityPending(app, `ask:${item.askId}`),
+        nameOf: (id) => { const other = unitById(app, id); return other ? unitDisplayName(other) : displayName(String(id).split(":").at(-1)); },
+        onAnswer: (body) => answerNativeAsk(app, item, body) }) });
+    } else if (item.kind === "ask" && item.shape === "offer") {
+      // What the service offers about folders and Git (8-2a, 8-5, the Offer of 12-4).
+      const names = (id) => { const other = unitById(app, id); return other ? unitDisplayName(other) : displayName(String(id).split(":").at(-1)); };
+      const answer = (body) => answerNativeAsk(app, item, body);
+      pending.push({ id: item.askId, node: item.offer === "copies" ? renderCopiesOffer(document, item, { language: app.language, phone, nameOf: names, busy: activityPending(app, `ask:${item.askId}`), onAnswer: answer })
+        : renderGitOffer(document, item, { language: app.language, phone, busy: activityPending(app, `ask:${item.askId}`), onAnswer: answer }) });
+    } else if (item.kind === "ask" && item.shape === "conflict") {
+      const state = states.get(item.askId) ?? {};
+      states.set(item.askId, state);
+      pending.push({ id: item.askId, conflict: true, node: renderConflictAsk(document, item, { language: app.language, who, state, phone, busy: activityPending(app, `ask:${item.askId}`),
+        onAnswer: (body) => answerNativeAsk(app, item, body), onChange: () => renderShell(app) }) });
+    } else if (item.kind === "ask") {
+      const state = states.get(item.askId) ?? {};
+      states.set(item.askId, state);
+      pending.push({ id: item.askId, node: renderNativeAsk(document, item, { language: app.language, who, state, phone, busy: activityPending(app, `ask:${item.askId}`),
+        onAnswer: (body) => answerNativeAsk(app, item, body), onChange: () => renderShell(app) }) });
+    }
+  }
+  // The Git offer after the answer: while winget runs, installed, or failed with Not now and Retry (8-2b, 8-2c).
+  for (const item of (app.asks?.recent ?? []).filter((entry) => entry.unitId === unit.id && entry.shape === "offer" && entry.offer === "git" && ["installing", "installed", "failed"].includes(entry.state))) {
+    shown.push(renderGitOffer(document, item, { language: app.language, phone, busy: activityPending(app, `ask:${item.askId}`), onAnswer: (body) => answerNativeAsk(app, item, body) }));
+  }
+  for (const item of (app.asks?.recent ?? []).filter((entry) => entry.unitId === unit.id && entry.shape === "pick" && ["reading", "stopped", "done"].includes(entry.state))) {
+    shown.push(renderNativeAsk(document, item, { language: app.language, who, phone, busy: activityPending(app, `ask:${item.askId}`),
+      onStop: () => controlNativeAsk(app, item, "stop"), onRetry: () => controlNativeAsk(app, item, "retry") }));
+  }
+  return { pending, shown };
+}
+
+// One ask at a time: the first in the conversation's queue shows, the rest wait hidden behind it and are counted under it.
+function queueAskEntries(app, unit, entries, host) {
+  const document = app.root.ownerDocument;
+  const order = askQueueOf(app, unit.id);
+  // The ask opened from Waiting comes first; the rest keep the conversation's order.
+  const focus = app.askFocus?.unitId === unit.id ? app.askFocus.id : null;
+  const rank = (entry) => { if (focus && entry.id === focus) return -1; const index = order.findIndex((item) => askMatches(item, entry.id)); return index < 0 ? order.length : index; };
+  entries.sort((left, right) => rank(left) - rank(right));
+  entries.forEach((entry, index) => {
+    if (index === 0) host.append(askStack(document, entry.node, entries.length - 1, app.language, { conflicts: entries.slice(1).every(item => item.conflict) }), ...(entry.extra ?? []));
+    else for (const node of [entry.node, ...(entry.extra ?? [])]) {
+      node.setAttribute("hidden", "");
+      node.className = `${node.className ?? ""} ask-queued`.trim();
+      host.append(node);
+    }
+  });
 }
 
 async function loadLists(app) {
@@ -1540,46 +2029,13 @@ function openWaiting(app) {
   if (!app.disposed) renderShell(app);
 }
 
-function openPhonePanel(app, open = app.phonePanelOpen !== true) {
-  app.phonePanelOpen = open;
-  if (open) app.queuePanelOpen = false;
-  renderShell(app);
-  if (open) app.root.querySelector("[data-phone-panel] button")?.focus?.();
-}
-
-// The panel under the bar's phone button: the code to scan while home access is open, how long it stays open, and the switch for it.
-function paintPhonePanel(app, shell) {
-  if (!app.phonePanelOpen || app.layout === "phone") return;
-  const document = app.root.ownerDocument, t = (key, values) => text(app.language, key, values);
-  const home = homeState(app);
-  const open = Boolean(home.home?.enabled) && !updateExpiry(home.home, Date.now()).expired;
-  const grant = open ? home.grant : null;
-  const index = home.selected ?? 0;
-  const panel = element(document, "section", { class: "phone-panel", "data-phone-panel": "true", role: "dialog", "aria-label": t("settingsOpenPhone") },
-    element(document, "header", { class: "phone-panel-head" }, element(document, "h2", { text: t("settingsOpenPhone") }), element(document, "span", { class: "phone-panel-esc", text: t("escCloses") })));
-  if (grant?.qrPayloads?.[index]) {
-    const link = grant.links?.[index];
-    const copy = element(document, "button", { type: "button", class: "btn ghost", "data-action": "phone-copy-link", text: t("phoneCopyLink") });
-    copy.addEventListener("click", async () => {
-      const clipboard = document.defaultView?.navigator?.clipboard;
-      if (!link || !clipboard?.writeText) return;
-      try { await clipboard.writeText(link); copy.textContent = t("phoneLinkCopied"); } catch { /* The link stays on the Settings page when the browser refuses the clipboard. */ }
-    });
-    panel.append(element(document, "div", { class: "phone-panel-grant", "data-secret": "true" },
-      element(document, "div", { class: "phone-panel-code" }, renderQr(document, encodeHomeQr(grant.qrPayloads[index]), t("qrTitle")),
-        element(document, "p", { "data-code": grant.shortCode, text: grant.shortCode })),
-      element(document, "div", { class: "phone-panel-scan" }, element(document, "p", { text: t("phoneScan") }), element(document, "p", { class: "phone-panel-fine", text: t("phoneAccessCloses") }), copy)));
-  } else panel.append(element(document, "p", { class: "phone-panel-note", text: t(open ? "noGrantSecret" : "finalPhoneHint") }));
-  const foot = element(document, "div", { class: "phone-panel-foot" },
-    element(document, "span", { class: "status-dot", "data-status": open ? "working" : "idle", "aria-hidden": "true" }),
-    element(document, "span", { class: "phone-panel-state", "data-phone-state": open ? "open" : "closed", text: open ? t("phoneOpenUntil", { time: formatShortTime(app.language, home.home.expiresAt) }) : t("phoneAccessClosed") }));
-  if (app.store.capabilities.includes("home.manage")) {
-    foot.append(open
-      ? element(document, "button", { type: "button", class: "btn ghost", "data-action": "phone-close-home", text: t("settingsCloseAccess"), onclick: () => endHome(app) })
-      : element(document, "button", { type: "button", class: "btn primary", "data-action": "phone-open-home", text: t("phoneOpenTwelve"), onclick: () => beginHome(app, "", false) }));
-  }
-  panel.append(foot);
-  shell.append(panel);
+// The bar's phone button: one way to pair a phone (B21e). It opens Ajustes, Folder and devices, with Add a device, A phone chosen,
+// as board frame b5-phone-add draws it: the pairing opens with its address and code to scan.
+function openPhonePairing(app) {
+  const ui = devicesState(app);
+  ui.addOpen = false; ui.menu = null; ui.hint = false;
+  navigate(app, "settings", "devices");
+  if (app.store.capabilities.includes("home.manage")) devicesWrite(app, "devices:pairing", "POST", "/devices/pairing", {}, { open: true });
 }
 
 function renderWaitingSurface(app, t) {
@@ -1633,113 +2089,79 @@ function renderWaitingSurface(app, t) {
   return surface;
 }
 
-// Waiting opens in the inspector's column, so the Map stays in view. Each row is one thing that waits on the person, and one row opens in place.
-const WAITING_GLYPH = { review: "document", approval: "waiting", message: "send", question: "chats", plan: "blueprint" };
-
-// The project an item belongs to, named as the Hierarchy names its cluster.
-function waitingProject(app, item) {
-  const [kind, name] = String(item.taskId ?? "").split(":");
-  const scope = unitById(app, item.unitId)?.scope;
-  const project = kind === "project" || kind === "env" ? name : scope?.kind === "project" || scope?.kind === "environment" ? scope.name : "";
-  if (!project) return "";
-  const cluster = [...app.store.indexes.groups.values()].find((group) => !group.deleted && group.link?.projectId === project);
-  return displayName(cluster?.title ?? project);
-}
-
 function waitingTitle(t, item) {
   return item.title || (item.taskId ? upperFirst(t("waitingTask", { number: String(item.taskId).split(":").at(-1) })) : t("unknown"));
 }
 
-// "Project, task 027, Oct 19" for a review, "Agent, Oct 19" for anything else. An open review also says who delivered it.
-function waitingMeta(app, t, item, delivered = false) {
-  const date = formatShortDate(app.language, item.since);
-  const unit = unitById(app, item.unitId);
-  const who = unit ? unitDisplayName(unit) : item.unitId ? readableIdentity(item.unitId, t("person")) : "";
-  const when = delivered && date && who ? t("waitingDelivered", { date, unit: who }) : date;
-  const parts = item.taskId ? [waitingProject(app, item), t("waitingTask", { number: String(item.taskId).split(":").at(-1) }), when] : [who, when];
-  if (item.state === "expired") parts.push(t("expiredAsk"));
-  return upperFirst(parts.filter(Boolean).join(", "));
-}
-
-// The projects behind what waits, three at most: "Reviews from Coffee cat page, TXMSKA and Guest or ghost".
-function waitingSub(app, t, items) {
-  const names = [...new Set(items.map((item) => waitingProject(app, item)).filter(Boolean))];
-  if (!names.length) return "";
-  const list = names.length > 3 ? t("listMore", { head: names.slice(0, 3).join(", "), count: names.length - 3 })
-    : names.length > 1 ? t("listAnd", { head: names.slice(0, -1).join(", "), last: names.at(-1) }) : names[0];
-  return t(items.every((item) => item.kind === "review") ? "waitingReviewsFrom" : "waitingFrom", { names: list });
-}
-
-function renderWaitingRow(app, t, item, open) {
-  const document = app.root.ownerDocument;
-  const row = element(document, "button", {
-    type: "button",
-    class: "waiting-row",
-    "aria-expanded": String(open),
-    "data-waiting-item": item.id,
-    "data-kind": item.kind ?? "",
-    "data-state": item.state ?? "pending",
-    "data-approval": item.approvalId ?? "",
-    "data-task": item.taskId ?? "",
-    "data-chat": item.chatId ?? "",
-    "data-message": item.messageId ?? "",
-    "data-unit": item.unitId ?? "",
-    onclick: () => {
-      if (!open) { openWaitingItem(app, item); return; }
-      app.waitingRecord = null;
-      renderShell(app);
-    },
-  }, icon(document, WAITING_GLYPH[item.kind] ?? "waiting"),
-  element(document, "span", { class: "waiting-row-text" },
-    element(document, "span", { class: "waiting-row-title", text: waitingTitle(t, item) }),
-    element(document, "span", { class: "waiting-row-meta", text: waitingMeta(app, t, item, open) })),
-  icon(document, open ? "chevron" : "chevronRight"));
-  if (!open) return row;
-  return element(document, "div", { class: "waiting-open", "data-waiting-open": item.id }, row,
-    element(document, "div", { class: "waiting-open-body" }, renderWaitingRecord(app, t, app.waitingRecord, true)));
-}
-
+// Waiting (B21a, frames 11.24 to 11.26): one row per conversation, its first ask, oldest first, with how many wait behind it; a row
+// opens the conversation where the ask is answered.
 function renderWaitingPanel(app, t) {
   const document = app.root.ownerDocument;
-  const list = app.waitingList;
-  const items = list?.items ?? [];
-  const count = app.store.view?.counts?.waiting ?? list?.total ?? 0;
+  const count = app.store.view?.counts?.waiting ?? app.waitingList?.total ?? 0;
   const title = cardinal(app.language, "waitingOnYou", count);
-  const sub = waitingSub(app, t, items.filter((item) => item.state !== "expired"));
   const panel = element(document, "section", { class: "waiting-panel", "data-waiting-panel": "true", "aria-label": title });
-  panel.append(element(document, "header", { class: "cluster-heading" },
-    element(document, "span", { class: "cluster-avatar", "aria-hidden": "true" }, icon(document, "waiting")),
-    element(document, "div", {}, element(document, "h2", { text: title }), sub ? element(document, "p", { text: sub }) : null),
-    element(document, "button", { type: "button", class: "icon-button", "data-action": "waiting-close", "aria-label": t("close"), title: t("close"),
-      onclick: () => { app.waitingOpen = false; renderShell(app); } }, icon(document, "close"))));
-  const body = element(document, "div", { class: "waiting-panel-list" });
-  panel.append(body);
-  if (!list) {
-    body.append(skeletonMark(document, t("loadingList")));
+  if (!app.asks) {
+    if (!app.asksTicket) loadAsks(app);
+    panel.append(skeletonMark(document, t("loadingList"), "rows", { "data-list-progress": "true" }));
     return panel;
   }
-  // A refresh under items already shown keeps them; the loading rows are only for an empty list.
-  if (list.status === "loading" && !items.length) body.append(skeletonMark(document, t("loadingList"), "rows", { "data-list-progress": "true" }));
-  if (list.status === "error") body.append(element(document, "p", { text: t("listError") }),
-    element(document, "button", { type: "button", class: "btn", "data-action": "retry-list", text: t("retry"), onclick: () => reloadList(list) }));
-  if (!items.length && list.status !== "loading" && list.status !== "error") {
-    body.append(element(document, "div", { class: "waiting-empty" },
-      element(document, "p", { "data-empty": "waiting", text: t("emptyWaiting") }),
-      element(document, "p", { class: "field-hint", "data-empty-next": "waiting", text: t("emptyWaitingNext") })));
-    return panel;
-  }
-  const openId = app.waitingRecord?.item?.id;
-  for (const section of waitingSections(items)) {
-    if (!section.items.length) continue;
-    body.append(element(document, "div", { class: "waiting-section" },
-      element(document, "h3", { class: "waiting-section-title", text: t(section.key) }),
-      element(document, "span", { text: String(section.items.length) })));
-    for (const item of section.items) body.append(renderWaitingRow(app, t, item, item.id === openId));
-  }
-  if (list.nextCursor) body.append(element(document, "button", { type: "button", class: "waiting-more", "data-action": "waiting-more",
-    text: startText(app.language, "more", { count: Math.max(0, (list.total ?? 0) - items.length) }),
-    onclick: () => loadNext(list).then(() => { if (!app.disposed) renderShell(app); }).catch((error) => noteAction(app, error)) }));
+  const items = (app.asks.items ?? []).map((item) => ({ ...item, machine: item.machine ?? unitById(app, item.unitId)?.machine ?? "" }));
+  // When every ask that waits is a permission, the panel is the board's (5-2b to 5-2d): one card for each, answered where it stands. The
+  // records are read once (`/approvals`); until they are here, and for any other kind of ask, the list below stands.
+  const pending = pendingCards(app, items);
+  if (pending) return pending;
+  panel.append(renderWaitingAsks(document, { items, total: app.asks.total ?? items.length, language: app.language, now: app.api.now(),
+    nameOf: (id) => { const unit = unitById(app, id); return unit ? unitDisplayName(unit) : id ? readableIdentity(id, t("person")) : ""; },
+    titleOf: (item) => askRowTitle(app, t, item), onOpen: (item) => openAskItem(app, item),
+    onClose: () => { app.waitingOpen = false; renderShell(app); }, closeLabel: t("close") }));
   return panel;
+}
+
+function pendingCards(app, items) {
+  if (app.layout === 'phone' || !items.length || !items.every(item => item.kind === 'approval' && item.approvalId && (item.state ?? 'pending') === 'pending')) return null;
+  const records = new Map((app.pendingApprovals ?? []).map(record => [record.id, record]));
+  if (!items.every(item => records.has(item.approvalId))) {
+    if (!app.pendingApprovalsLoading) {
+      app.pendingApprovalsLoading = true;
+      collectPages(app.api, '/approvals', { query: { state: 'pending' }, limit: 50 }).then(result => { app.pendingApprovals = result.items; }, () => {})
+        .finally(() => { app.pendingApprovalsLoading = false; if (!app.disposed && app.waitingOpen) renderShell(app); });
+    }
+    return null;
+  }
+  const t = (key, values) => text(app.language, key, values);
+  return renderPendingPanel(app.root.ownerDocument, { language: app.language, text: t, items: items.map(item => {
+    const approval = records.get(item.approvalId), unit = unitById(app, item.unitId);
+    return { approval, who: unit ? unitDisplayName(unit) : readableIdentity(item.unitId ?? '', t('person')), machine: item.machine && item.machine !== startMachine(app) ? item.machine : '',
+      busy: activityPending(app, `approval:${approval.id}`), allowAlways: app.store.audience !== 'phone' };
+  }) }, { onClose: () => { app.waitingOpen = false; renderShell(app); }, onAnswer: (approval, decision) => answerSelected(app, approval, decision) });
+}
+
+function askRowTitle(app, t, item) {
+  if (item.kind === "join") return askText(app.language, "joinTitle", { machine: item.machine ?? item.title });
+  if (item.kind === "phone") return askText(app.language, "phoneTitle");
+  if (item.kind === "ask" && item.shape === "pick") return askText(app.language, (item.items ?? []).length === 1 ? "readTitleOne" : "readTitle", { count: (item.items ?? []).length });
+  if (item.kind === "ask" && item.shape === "conflict") return conflictTitle(app.language, item);
+  if (item.kind === "approval") return [t(APPROVAL_TITLES[item.action] ?? "permissionAsk"), item.display].filter(Boolean).join(": ");
+  return waitingTitle(t, item);
+}
+const APPROVAL_TITLES = Object.freeze({ "process.run": "permissionRunCommand", "file.write": "permissionWrite", "network.request": "permissionNetwork", "session.open": "permissionSession",
+  "git.commit": "permissionCommit", "git.push": "permissionPush", "plan.message.extend": "permissionExtend" });
+
+// A row opens the conversation the ask belongs to; a plan's run opens its cluster, as before.
+function openAskItem(app, item) {
+  if (!item) return;
+  if (item.kind === "plan" || !item.unitId) { openWaitingItem(app, item); return; }
+  // A review is answered in the conversation of the agent that delivered the task.
+  const ownerId = item.kind === "review" ? app.store.indexes.tasks.get(item.taskId)?.toId ?? item.unitId : item.unitId;
+  const unit = unitById(app, ownerId);
+  app.askFocus = { unitId: ownerId, id: item.taskId ?? item.approvalId ?? item.askId ?? item.id };
+  // A cluster left selected would keep its own inspector over the agent.
+  app.store.selected.groupId = null;
+  app.waitingOpen = false;
+  app.waitingRecord = null;
+  if (item.taskId) app.openTaskId = item.taskId;
+  if (unit) openUnitFromMenu(app, unit);
+  else openWaitingItem(app, item);
 }
 
 // Open task: Waiting makes way for the agent the task belongs to, with the task in its inspector.
@@ -1820,7 +2242,7 @@ function renderWaitingRecord(app, t, record = app.waitingRecord, compact = false
     element(document, 'p', { 'data-extension-reason': 'true', text: extension.reason }));
   const caps = app.store.capabilities ?? [];
   if (record.kind === "approval" && record.approval && caps.includes("approval.answer")) {
-    block.append(renderApproval(document, record.approval, t, (item, decision) => answerSelected(app, item, decision), activityPending(app, `approval:${record.approval.id}`), app.store.audience !== 'phone'));
+    block.append(approvalCard(app, t, record.approval));
     return block;
   }
   if (record.kind === "review" && record.task && (caps.includes("task.status") || caps.includes("task.accept") || caps.includes("task.send-back"))) {
@@ -1831,7 +2253,7 @@ function renderWaitingRecord(app, t, record = app.waitingRecord, compact = false
       inputDrafts(app).notes.set(record.task.id, { value, start: Number.isInteger(start) ? start : value.length, end: Number.isInteger(end) ? end : value.length });
       syncViewerDirty(app);
     }, phone ? canAccept(record.task) : canSendBack(record.task), taskBusy, compact ? { request: requestBrief(record.task.request), onOpen: () => openWaitingTask(app, record),
-      noteShown: noteDraft != null, onReveal: () => inputDrafts(app).notes.set(record.task.id, { value: "", start: 0, end: 0 }) } : null));
+      noteShown: noteDraft != null, onReveal: () => inputDrafts(app).notes.set(record.task.id, { value: "", start: 0, end: 0 }) } : null, { language: app.language }));
     return block;
   }
   if (record.kind === "message" && record.message) {
@@ -1995,7 +2417,7 @@ function showMapButton(app, document, t) {
     type: "button",
     class: "btn",
     "data-action": "show-map",
-    text: t(app.layout === "phone" ? "hierarchy" : "showMap"),
+    text: t(app.layout === "phone" ? "chats" : "showMap"),
     onclick: () => navigate(app, "hierarchy"),
   });
 }
@@ -2034,27 +2456,39 @@ function onEscapeKey(app, event) {
   if (event.key !== 'Escape' || app.layout === 'phone' || event.defaultPrevented) return;
   if (event.target?.closest?.('[data-context-menu]') || app.root.ownerDocument.querySelector?.('dialog[open]')) return;
   let opener = null;
-  if (app.phonePanelOpen) { app.phonePanelOpen = false; opener = 'open-phone'; }
-  else if (app.queuePanelOpen) { app.queuePanelOpen = false; opener = 'open-notifications'; }
+  if (app.queuePanelOpen) { app.queuePanelOpen = false; opener = 'open-notifications'; }
   else if (app.waitingOpen) app.waitingOpen = false;
   else if (app.inspectorOpen && app.mode === 'map' && windowAtMost(app, INSPECTOR_DRAWER_WIDTH)) { app.inspectorOpen = false; opener = 'toggle-inspector'; }
   else if (app.catalogOpen && windowAtMost(app, SIDE_DRAWER_WIDTH)) { app.catalogOpen = false; opener = 'toggle-catalog'; }
-  else return;
+  else { stopChatUnderPointer(app, event); return; }
   event.preventDefault?.();
   renderShell(app);
   if (opener === 'toggle-inspector') refitBesideDrawer(app);
   restoreInvoker(app, opener);
 }
 
-// A click anywhere but on a panel and the button that opens it closes the phone and Activity panels.
+// Esc with nothing open to close stops the run of the chat panel the pointer is over, as that chat's own Stop does (a start being made is cancelled,
+// as in its field); with the pointer over no chat it does nothing, and so it does while the focus is in a text field of another chat (board 4-03j).
+export function stopChatUnderPointer(app, event) {
+  const document = app.root.ownerDocument, at = app.pointerAt;
+  if (!at || typeof document.elementFromPoint !== 'function') return false;
+  const panel = document.elementFromPoint(at.x, at.y)?.closest?.('[data-conversation-panel]');
+  if (!panel) return false;
+  const active = document.activeElement, editable = active && (['INPUT', 'TEXTAREA'].includes(active.tagName) || active.isContentEditable === true);
+  if (editable && !panel.contains(active) && active.closest?.('[data-conversation-panel]')) return false;
+  const stop = panel.querySelector('[data-action="stop"]');
+  if (!stop || stop.disabled) return false;
+  event.preventDefault?.();
+  stop.click();
+  return true;
+}
+
+// A click anywhere but on the Activity panel and the button that opens it closes the panel.
 function closeBarPanels(app, event) {
   if (app.layout === 'phone') return;
   const inside = selector => Boolean(event.target?.closest?.(selector));
-  const phone = app.phonePanelOpen && !inside("[data-phone-panel], [data-action='open-phone']");
   const queue = app.queuePanelOpen && !inside("[data-queue-panel], [data-action='open-notifications'], [data-action='open-queue']");
-  if (phone) app.phonePanelOpen = false;
-  if (queue) app.queuePanelOpen = false;
-  if (phone || queue) renderShell(app);
+  if (queue) { app.queuePanelOpen = false; renderShell(app); }
 }
 
 // The stylesheet turns the inspector into a drawer below this width, and the side panels below the next one.
@@ -2133,7 +2567,7 @@ function revealAcceptedCluster(app, cluster) {
 
 function confirmRemoveAddition(app, item) {
   let retained = null;
-  showDialog(app.root.ownerDocument, { title: addText(app.language, 'removeTitle', { name: item.title }),
+  confirmModal(app.root.ownerDocument, { title: addText(app.language, 'removeTitle', { name: item.title }),
     body: addText(app.language, 'removeContent'), confirm: addText(app.language, 'remove'), cancel: addText(app.language, 'cancel'), retry: addText(app.language, 'retry'),
     onConfirm: async () => {
       try {
@@ -2171,14 +2605,16 @@ function loadStartReports(app) {
 
 async function readStartReports(app, machine, ticket) {
   try {
-    const [projects, agents, clusters, additions] = await Promise.all([
+    const [projects, agents, clusters, additions, keys] = await Promise.all([
       request(app.api, 'GET', '/settings/projects', { query: { machine } }),
       request(app.api, 'GET', '/settings/agents', { query: { machine } }),
       collectPages(app.api, '/clusters', { limit: 200 }),
       app.store.capabilities.includes('settings.write') ? getAdditions(app.api, machine) : Promise.resolve({ data: { items: [] } }),
+      // The saved API keys give the setup card its key lines (board 4-01); a service without the route (404) gives none: `null`.
+      request(app.api, 'GET', '/settings/keys', { query: { machine } }).then(result => result.data?.items ?? [], () => null),
     ]);
     if (app.disposed || ticket !== app.startReportTicket) return;
-    app.startProjects = projects.data; app.startAgents = agents.data; app.startPermissionsStale = true;
+    app.startProjects = projects.data; app.startAgents = agents.data; app.startKeys = keys; app.startPermissionsStale = true;
     app.store.additions.report = additions.data;
     app.store.indexes.groups = new Map(clusters.items.map(cluster => [cluster.id, cluster]));
     app.startError = null;
@@ -2218,61 +2654,333 @@ function mindHasClusters(app) {
   return [...(app.store.indexes?.groups?.values?.() ?? [])].some(group => group && group.deleted !== true);
 }
 
-// The first start asks about each extra account home found on this machine, one at a time. Nothing is added without the person's answer.
-export async function maybeOfferAccounts(app) {
-  if (app.disposed || app.startDialog || app.layout !== 'desktop' || app.accountOfferBusy || !app.store.capabilities.includes('settings.write')) return false;
-  app.accountOfferBusy = true;
-  try {
-    let data;
-    try { data = (await request(app.api, 'GET', '/settings/accounts')).data; } catch { return false; }
-    if (app.disposed || app.startDialog || !data?.pending?.length) return false;
-    const offer = data.pending[0];
-    const model = { language: app.language, offer, folder: String(offer.home).split(/[\\/]/).pop(), label: offer.label };
-    let flow;
-    const answer = (action, body) => flow.run(`${action}-account`, async () => {
-      const path = `/settings/accounts/${action}`;
-      await request(app.api, 'POST', path, { operation: createOperation({ method: 'POST', path, body }) });
-      flow.dialog.close(); if (app.startDialog === flow) app.startDialog = null;
-      await loadStartReports(app);
-      app.accountOfferBusy = false; if (!await maybeOfferAccounts(app)) maybeStartDiscovery(app);
-    });
-    flow = startDialog(app.root.ownerDocument, { view: 'account-offer', language: app.language, onCancel: () => { if (!flow.busy) flow.dialog.close(); },
-      onClose: () => { if (app.startDialog === flow) app.startDialog = null; }, render: () => renderAccountOffer(app.root.ownerDocument, model, {
-        onLabel: value => { model.label = value; }, onSkip: () => answer('skip', { client: offer.client, home: offer.home }),
-        onConfirm: () => answer('confirm', { client: offer.client, home: offer.home, label: model.label.trim() || offer.label }),
-      }) });
-    flow.model = model; app.startDialog = flow;
-    return true;
-  } finally { app.accountOfferBusy = false; }
+// First open and the offers after it live in the conversation of the Overseer. Nothing opens a window: the agent choice stands where the
+// Overseer's first message will be, and what discovery found is offered as action cards under that conversation, one answer at a time.
+function onboardingState(app) {
+  return app.onboarding ??= { pick: { selected: null, busy: false, error: null, retained: null, held: false },
+    repository: { mode: 'summary', selected: null, busy: false, error: null, retained: null, last: null }, accounts: new Map(), accountOffers: [], notes: [] };
 }
 
-export function maybeStartDiscovery(app) {
-  if (app.disposed || app.startDialog || app.layout !== 'desktop' || !app.store.capabilities.includes('unit.create') || app.startError) return;
-  const offer = app.startProjects?.discoveryOffer;
-  // The import offer is the empty first run. A mind that already has a cluster keeps the map clear.
-  if (!mindHasClusters(app) && offer && !offer.dismissed && !app.answeredOffers?.has(offer.id) && repositorySelection(offer).size) {
-    const model = { language: app.language, offer, query: '', selected: repositorySelection(offer), expanded: new Set(offer.groups.slice(0, 1).map(group => group.id)) };
-    let retained = null, flow;
-    const answer = confirmed => flow.run(confirmed ? 'import-repositories' : 'dismiss-discovery', async () => {
-      try {
-        await startApi.answerRepositoryOffer(app.api, offer.id, { machine: startMachine(app), repositoryIds: confirmed ? [...model.selected] : [], confirmed, expectedRevision: offer.revision }, retained);
-      } catch (error) { retained = unconfirmedStartOperation(error); throw error; }
-      app.answeredOffers ??= new Set(); app.answeredOffers.add(offer.id);
-      flow.dialog.close(); await loadStartReports(app); maybeStartDiscovery(app);
-    });
-    flow = startDialog(app.root.ownerDocument, { view: 'discovery', language: app.language, onCancel: () => answer(false),
-      onClose: () => { if (app.startDialog === flow) app.startDialog = null; }, render: () => renderRepositoryOffer(app.root.ownerDocument, model, {
-        onFilter: query => { model.query = query; flow.paint(); }, onExpand: id => { toggleGroup({ collapsed: model.expanded }, id); flow.paint(); },
-        onRepository: (id, value) => { if (value) model.selected.add(id); else model.selected.delete(id); flow.paint(); },
-        onFolder: (id, value) => { for (const repo of offer.groups.find(group => group.id === id).repositories) { if (value) model.selected.add(repo.id); else model.selected.delete(repo.id); } flow.paint(); },
-        onDismiss: () => answer(false), onImport: () => answer(true),
-      }) });
-    flow.model = model; app.startDialog = flow; return;
-  }
-  const exists = overseerExists(app);
-  let dismissed = app.overseerOffered;
+// A person who answered Later in an earlier version keeps that answer; the explicit Create your Overseer button stays for them.
+function overseerDismissed(app) {
+  let dismissed = app.overseerOffered === true;
   try { dismissed ||= app.startStorage?.getItem(`hivem1nd:overseer:${app.selectedFolder}`) === 'dismissed'; } catch { /* In-memory dismissal still applies. */ } // Compatibility: retain persisted viewer preferences and the preload bridge identity.
-  if (!exists && !dismissed) openStartAgent(app, null, true);
+  return dismissed;
+}
+
+// The agent choice shows once the reads of the first open have ended and there is no Overseer in this M1ND.
+export function onboardingVisible(app) {
+  return app.layout !== 'phone' && app.mode === 'map' && app.onboardingReady === true && !app.disposed && app.store.capabilities.includes('unit.create')
+    && Boolean(app.startAgents) && !app.startError && !overseerExists(app) && !overseerDismissed(app) && !app.waitingOpen
+    && !app.store.selected.unitId && !app.store.selected.chatId && !app.store.selected.groupId && !app.thread?.chat
+    && !(app.mapState?.selection?.size > 0) && !['loading', 'idle', 'error'].includes(app.unitList?.status);
+}
+
+function pickOptions(app) {
+  return agentOptions({ clients: app.startAgents?.connectedClients ?? [], items: app.startAgents?.items ?? [], language: app.language });
+}
+
+function pickSelection(app, options) {
+  const pick = onboardingState(app).pick;
+  if (!options.some(option => option.id === pick.selected && option.available)) pick.selected = defaultSelection(options, app.startAgents?.defaultRunsIn);
+  return pick.selected;
+}
+
+function startFailure(app, error) {
+  const code = error?.code;
+  return code && Object.hasOwn(ACTION_COPY, code) && code !== 'service_unavailable' ? actionText(app.language, code) : startText(app.language, 'startFailed');
+}
+
+// First open with no provider found (board 3-1): the conversation column holds one centered line and one button, and the setup goes on in
+// Settings, Agents. A computer with a provider keeps the choice of the Overseer's agent below.
+function renderNoProvider(app) {
+  const document = app.root.ownerDocument;
+  return element(document, 'section', { class: 'o-panel o-chat o-noprovider', 'data-onboarding': 'no-provider', 'data-onboarding-empty': 'true' },
+    element(document, 'div', { class: 'o-noprovider-body' },
+      element(document, 'span', { class: 'o-av o-noprovider-mark', 'aria-hidden': 'true' }, icon(document, 'settings')),
+      element(document, 'p', { class: 'o-noprovider-text', text: text(app.language, 'setupNeedsProvider') }),
+      element(document, 'button', { type: 'button', class: 'o-btn primary', 'data-action': 'connect-agent', onclick: () => navigate(app, 'settings', 'agents') }, element(document, 'span', { text: text(app.language, 'setupContinue') }))));
+}
+
+function renderOnboardingPick(app) {
+  const options = pickOptions(app), pick = onboardingState(app).pick, selected = pickSelection(app, options);
+  if (!options.length) return renderNoProvider(app);
+  pick.held ||= Boolean(readHeldChoice(app.startStorage, app.selectedFolder));
+  const root = renderFirstOpen(app.root.ownerDocument, { language: app.language, options, selected, busy: pick.busy, held: pick.held, error: pick.error ? startFailure(app, pick.error) : null }, {
+    onSelect: (id, keyboard = false) => {
+      if (pick.selected !== id) { pick.selected = id; pick.retained = null; pick.error = null; }
+      renderShell(app);
+      // An arrow moves the choice and the focus with it, the way a radio group does.
+      if (keyboard) app.root.querySelector(`[data-onboarding-option="${id}"]`)?.focus?.();
+    },
+    onStart: () => startOverseer(app),
+    onConnect: () => { navigate(app, 'settings', 'agents'); },
+  });
+  // After Start, on a computer that found a M1ND on the network (B21e, B15): the offer, the request with its code, its end.
+  // It goes on in the same conversation, under the held choice, and the conversation shows its end.
+  const entry = entryNode(app), transcript = root.querySelector?.('.o-tr');
+  if (entry && transcript) {
+    transcript.className += ' has-entry';
+    transcript.append(entry);
+    queueMicrotask(() => { transcript.scrollTop = transcript.scrollHeight ?? 0; });
+  } else if (entry) root.append(entry);
+  return root;
+}
+
+// ---- the first open of a computer that may join a M1ND on its network (B21e, B15). The service's network says whether a M1ND
+// runs nearby; Start then chooses create when none does, or holds the agent choice and offers to join in the Overseer's
+// conversation. Joining asks the member; both computers show one code; the answer is given there.
+const ENTRY_POLL_MS = 3000;
+
+async function readEntry(app) {
+  if (app.layout === 'phone' || app.disposed || !app.store.capabilities.includes('home.manage')) return null;
+  // The asks list carries the entry of this computer when its service has a network; reading it writes nothing and draws nothing.
+  try { const result = await request(app.api, 'GET', '/asks'); app.asks = result.data; } catch { /* the asks read before stay */ }
+  app.entry = app.asks?.entry ?? null;
+  const step = entryStep(app.entry).step;
+  app.joinCandidate = ['offer', 'waiting', 'importing', 'ended'].includes(step);
+  return app.entry;
+}
+
+function entryNode(app) {
+  if (!app.entry || !onboardingState(app).pick.held) return null;
+  const document = app.root.ownerDocument, step = entryStep(app.entry), language = app.language, busy = app.entryBusy === true;
+  const self = app.entry.machine ?? startMachine(app);
+  if (step.step === 'offer') return renderJoinOffer(document, { language, host: step.host, at: app.entryOfferedAt ?? null, busy, onJoin: () => askToJoin(app, step), onCreate: () => startOwnMind(app) });
+  if (step.step === 'waiting') {
+    return element(document, 'div', { class: 'dv-entry', 'data-entry': 'waiting' },
+      renderJoinOffer(document, { language, host: step.host, at: app.entryOfferedAt ?? step.since }).firstChild,
+      renderJoinRecord(document, { language, host: step.host, self, askedAt: step.since, answeredAt: step.since }),
+      renderJoinWaiting(document, { language, host: step.host, self, verification: step.verification, since: step.since, expiresAt: step.expiresAt, busy, onCancel: () => entryAction(app, { action: 'cancel-join' }) }));
+  }
+  if (step.step === 'importing') return renderJoinImporting(document, { language, host: step.host });
+  if (step.step === 'ended') return renderJoinEnded(document, { language, host: step.host, phase: step.phase, busy, onAgain: () => askToJoin(app, entryStep({ ...app.entry, join: null })), onCreate: () => startOwnMind(app) });
+  return null;
+}
+
+async function entryAction(app, body) {
+  app.entryBusy = true; renderShell(app);
+  try { app.entry = (await perform(app.api, { method: 'POST', path: '/relan', body })).data ?? app.entry; await readEntry(app); }
+  catch (error) { noteAction(app, error); }
+  app.entryBusy = false;
+  pollEntry(app);
+  if (!app.disposed) renderShell(app);
+}
+
+// Ask to join: this computer chooses join, then asks the member it found; the code appears on both computers.
+async function askToJoin(app, step) {
+  const found = step?.host ? step : entryStep(app.entry);
+  if (app.entry?.entry?.choice !== 'join') await entryAction(app, { action: 'choose', choice: 'join' });
+  await entryAction(app, { action: 'request-join', ...(found.relanId ? { relanId: found.relanId } : {}), ...(found.address ? { host: found.address } : {}) });
+}
+
+// Start a new M1ND: this computer creates its own network, and the Overseer is created with the held choice.
+async function startOwnMind(app) {
+  await entryAction(app, { action: 'choose', choice: 'create' });
+  if (app.entry?.entry?.choice !== 'create') return;
+  const pick = onboardingState(app).pick;
+  app.joinCandidate = false; pick.held = false;
+  releaseHeldChoice(app.startStorage, app.selectedFolder);
+  await startOverseer(app);
+}
+
+// While a request waits or the M1ND is being received, the network is read again; once joined the lists are read again.
+function pollEntry(app) {
+  clearTimeout(app.entryTimer);
+  const step = entryStep(app.entry).step;
+  if (!['waiting', 'importing'].includes(step) || app.disposed) return;
+  app.entryTimer = setTimeout(async () => {
+    const before = entryStep(app.entry).step;
+    await readEntry(app);
+    const after = entryStep(app.entry).step;
+    if (before !== after && after === 'none' && app.entry?.paired) {
+      onboardingState(app).pick.held = false; app.joinCandidate = false;
+      if (app.unitList) await reloadList(app.unitList).catch(() => {});
+      if (!overseerExists(app)) { releaseHeldChoice(app.startStorage, app.selectedFolder); await startOverseer(app); }
+    }
+    if (!app.disposed) renderShell(app);
+    pollEntry(app);
+  }, ENTRY_POLL_MS);
+  app.entryTimer.unref?.();
+}
+
+// Start creates the Overseer through the same owner and runtime checks as any other agent. On a computer that may join a M1ND that
+// already exists (app.joinCandidate, set by the entry flow), the choice is only held here, and nothing is created or published.
+async function startOverseer(app) {
+  const pick = onboardingState(app).pick, option = pickOptions(app).find(item => item.id === pick.selected);
+  if (pick.busy || pick.held || pick.checking || !option?.available) return;
+  // An Overseer that appeared meanwhile is never started again, whoever owns it.
+  if (overseerExists(app)) { renderShell(app); return; }
+  // The first open chooses how this computer enters a M1ND: create when none runs nearby, otherwise the offer to join.
+  // Start answers at once: the choice shows busy while the network is read, as it does while the Overseer is created.
+  pick.checking = true; pick.busy = true; pick.error = null; renderShell(app);
+  let step;
+  try { step = entryStep(await readEntry(app)).step; } finally { pick.checking = false; }
+  if (step === 'create') {
+    try { app.entry = (await perform(app.api, { method: 'POST', path: '/relan', body: { action: 'choose', choice: 'create' } })).data ?? app.entry; }
+    catch (error) { pick.busy = false; pick.error = error; renderShell(app); return; }
+  }
+  if (joinPending(app)) {
+    pick.busy = false;
+    holdChoice(app.startStorage, app.selectedFolder, option.choice);
+    app.entryOfferedAt ??= new Date(app.api.now?.() ?? Date.now()).toISOString();
+    pick.held = true; renderShell(app); pollEntry(app); return;
+  }
+  // Still busy since Start: the creation goes on without drawing again, so the focus stays on the choice.
+  try {
+    const result = await startApi.createOverseer(app.api, { machine: startMachine(app), runsIn: option.choice, fresh: true, expectedRevision: null }, pick.retained);
+    const unit = result.data;
+    pick.busy = false; pick.retained = null;
+    rememberOverseerOffer(app); releaseHeldChoice(app.startStorage, app.selectedFolder);
+    app.store.indexes.units.set(unit.id, unit); app.store.selected.unitId = unit.id; app.store.selected.groupId = null; app.store.selected.chatId = null;
+    app.openingConversationSelected = true; app.thread = null;
+    app.pendingChat = { unitId: unit.id, create: app.store.capabilities.includes('chat.manage') };
+    if (app.unitList) await reloadList(app.unitList);
+    await Promise.all([loadStartReports(app), loadAccountOffers(app)]);
+    await loadInspector(app, unit.id); renderShell(app);
+  } catch (error) {
+    if (app.disposed) return;
+    pick.busy = false; pick.error = error ?? new Error('start');
+    pick.retained = unconfirmedStartOperation(error) ?? pick.retained;
+    renderShell(app);
+  }
+}
+
+// What the sessions of a conversation borrow from the shell (B21b): drawing again, notices, the machine, opening what was created.
+function sessionHost(app) {
+  return app.sessionHost ??= {
+    render: () => { if (!app.disposed) renderShell(app); },
+    note: error => noteAction(app, error),
+    errorText: error => actionText(app.language, error?.code),
+    machine: () => startMachine(app),
+    selectCreated: data => selectCreatedConversation(app, data),
+    refreshChoices: () => loadStartReports(app).catch(() => {}),
+    post: async body => { if (app.thread?.chat) await postMessage(app.api, app.thread, { body }); },
+    refresh: async unitId => { if (!app.disposed && unitId) await Promise.resolve(loadInspector(app, unitId)).catch(() => {}); },
+    openSettings: tab => { navigate(app, 'settings', tab === 'general' ? 'appearance' : tab); },
+    get pickFolder() { const host = app.folderPicker ?? app.embeddedHost; return typeof host?.browseFolder === 'function' ? () => host.browseFolder() : null; },
+    linkFolder: folder => linkPickedFolder(app, folder),
+    openWork: unit => { const view = sessionViewFor(app, sessionForUnit(app, unit.id)); if (view) selectSessionTab(app, view, 'work'); },
+    unitName: id => { const unit = unitById(app, id); return unit ? unitDisplayName(unit) : ''; },
+    focus: (selector, caret = null) => { const node = app.root.querySelector(selector); node?.focus?.(); if (caret !== null) node?.setSelectionRange?.(caret, caret); },
+  };
+}
+
+// A folder chosen in the computer's picker is linked to this M1ND: as a repository when it is one, otherwise as a folder.
+async function linkPickedFolder(app, folder) {
+  const machine = startMachine(app);
+  const linkAs = async kind => {
+    const report = (await request(app.api, 'GET', '/settings/projects', { query: { machine } })).data;
+    return (await startApi.createClusterLink(app.api, { machine, kind, path: folder, expectedReportRevision: report.revision })).data.link;
+  };
+  let link;
+  try { link = await linkAs('repository'); } catch (error) { if (error?.status !== 422) throw error; link = await linkAs('folder'); }
+  const title = String(folder).split(/[\\/]/).filter(Boolean).at(-1) ?? String(folder);
+  const operation = createOperation({ method: 'POST', path: '/clusters', body: { title, parentId: null, link, machine, confirmed: true } });
+  const result = await request(app.api, 'POST', '/clusters', { operation });
+  await loadStartReports(app);
+  return result.data;
+}
+
+// The accounts found on this machine that wait for an answer. They are read once the first open ends and again after each answer.
+export async function loadAccountOffers(app) {
+  if (app.disposed || app.layout === 'phone' || !app.store.capabilities.includes('settings.write')) return;
+  const state = onboardingState(app);
+  try { state.accountOffers = (await startApi.getAccountOffers(app.api)).data?.pending ?? []; } catch { return; }
+  for (const key of [...state.accounts.keys()]) if (!state.accountOffers.some(offer => offer.home === key)) state.accounts.delete(key);
+}
+
+// Called when the reads of the first open have ended: the agent choice or the offers can now be drawn.
+export function settleOnboarding(app) {
+  if (app.disposed || app.layout === 'phone') return;
+  app.onboardingReady = true;
+  if (app.api) renderShell(app);
+}
+
+function repositoryOfferVisible(app) {
+  const offer = app.startProjects?.discoveryOffer;
+  return Boolean(offer && !offer.dismissed && !app.answeredOffers?.has(offer.id) && repositorySelection(offer).size && !mindHasClusters(app));
+}
+
+function addNote(app, key, values = {}) {
+  const state = onboardingState(app);
+  state.notes = [...state.notes, { key, values }].slice(-3);
+}
+
+async function answerRepositories(app, confirmed, ids) {
+  const state = onboardingState(app).repository, offer = app.startProjects?.discoveryOffer;
+  if (!offer || state.busy) return;
+  state.busy = true; state.error = null; state.last = { confirmed, ids }; renderShell(app);
+  try {
+    await startApi.answerRepositoryOffer(app.api, offer.id, { machine: startMachine(app), repositoryIds: confirmed ? ids : [], confirmed, expectedRevision: offer.revision }, state.retained);
+    state.retained = null; state.mode = 'summary'; state.selected = null; state.last = null;
+    app.answeredOffers ??= new Set(); app.answeredOffers.add(offer.id);
+    if (confirmed) {
+      // "N repositories added in M folders." (board 3-2f): the folders are those the added repositories were found in.
+      const picked = new Set(ids), folders = (offer.groups ?? []).filter(group => (group.repositories ?? []).some(item => picked.has(item.id))).length;
+      addNote(app, ids.length === 1 ? 'repositoryAddedOne' : 'repositoriesAddedIn', { count: ids.length, folders: startText(app.language, folders === 1 ? 'offerFolderOne' : 'offerFolders', { count: folders }) });
+    }
+    state.busy = false;
+    await loadStartReports(app);
+  } catch (error) {
+    if (app.disposed) return;
+    state.busy = false;
+    if (STALE_CODES.includes(error?.code)) {
+      state.retained = null; state.mode = 'summary'; state.selected = null; state.last = null; addNote(app, 'offerStale');
+      await loadStartReports(app).catch(() => {});
+    } else { state.error = 'failed'; state.retained = unconfirmedStartOperation(error); }
+  }
+  renderShell(app);
+}
+
+async function answerAccount(app, offer, action) {
+  const state = onboardingState(app), card = state.accounts.get(offer.home) ?? { busy: false, error: null, retained: null, action };
+  if (card.busy) return;
+  state.accounts.set(offer.home, card);
+  card.busy = true; card.error = null; card.action = action; renderShell(app);
+  try {
+    await startApi.answerAccountOffer(app.api, action, { client: offer.client, home: offer.home, label: offer.label }, card.retained);
+    state.accounts.delete(offer.home);
+    addNote(app, action === 'confirm' ? 'accountAdded' : 'accountSkipped', { name: offer.label });
+    await Promise.all([loadAccountOffers(app), loadStartReports(app)]);
+  } catch (error) {
+    if (app.disposed) return;
+    card.busy = false;
+    if (STALE_CODES.includes(error?.code)) { state.accounts.delete(offer.home); addNote(app, 'offerStale'); await loadAccountOffers(app); }
+    else { card.error = 'failed'; card.retained = unconfirmedStartOperation(error); }
+  }
+  renderShell(app);
+}
+
+// The offers of the Overseer's conversation, placed under its transcript.
+function attachOnboardingOffers(app, panel) {
+  const state = onboardingState(app), transcript = panel.querySelector?.('.transcript');
+  if (!transcript || typeof panel.insertBefore !== 'function') return;
+  const offer = app.startProjects?.discoveryOffer, repository = state.repository;
+  const showRepository = repositoryOfferVisible(app);
+  const choose = () => { repository.mode = 'choose'; repository.selected ??= new Set(repositorySelection(offer)); renderShell(app); };
+  const block = renderOffers(app.root.ownerDocument, { language: app.language, notes: state.notes,
+    repository: showRepository ? { offer, mode: repository.mode, selected: repository.selected ?? new Set(), busy: repository.busy, error: repository.error } : repository.error ? { offer: null, error: repository.error } : null,
+    accounts: state.accountOffers.map(item => ({ offer: item, busy: state.accounts.get(item.home)?.busy === true, error: state.accounts.get(item.home)?.error ?? null })) }, {
+    repository: {
+      onAddAll: () => answerRepositories(app, true, [...repositorySelection(offer)]), onChoose: choose, onDismiss: () => answerRepositories(app, false, []),
+      onToggle: (id, value) => { repository.selected ??= new Set(); if (value) repository.selected.add(id); else repository.selected.delete(id); renderShell(app); },
+      onAddSelected: () => answerRepositories(app, true, [...(repository.selected ?? [])]), onBack: () => { repository.mode = 'summary'; renderShell(app); },
+      onRetry: () => repository.last && answerRepositories(app, repository.last.confirmed, repository.last.ids),
+    },
+    account: item => ({ onAdd: () => answerAccount(app, item, 'confirm'), onSkip: () => answerAccount(app, item, 'skip'), onRetry: () => answerAccount(app, item, state.accounts.get(item.home)?.action ?? 'confirm') }),
+  });
+  if (block) panel.insertBefore(block, transcript.nextSibling ?? null);
+  // An Overseer with no message yet opens with the approved greeting (key moments, offer), not with an empty notice above its offers.
+  const empty = transcript.querySelector?.('[data-empty="chat"]');
+  if (empty && app.onboardingReady) {
+    const document = app.root.ownerDocument;
+    const greeting = element(document, 'article', { class: 'bubble', 'data-from': 'root:overseer', 'data-own': 'false', 'data-greeting': 'overseer' },
+      element(document, 'p', { class: 'bubble-meta' }, element(document, 'strong', { class: 'bubble-from', text: startText(app.language, 'overseer') })),
+      element(document, 'p', { text: startText(app.language, 'overseerGreeting') }));
+    if (typeof empty.replaceWith === 'function') empty.replaceWith(greeting);
+    else if (typeof transcript.insertBefore === 'function') { transcript.insertBefore(greeting, empty); empty.remove?.(); }
+  }
 }
 
 function openRunsPicker(app, model, onChange, anchor = null) {
@@ -2338,7 +3046,7 @@ async function openStartAgent(app, cluster, overseer = false, options = {}) {
       onRoleName: value => { model.roleName = value; delete model.roleProblems.roleName; },
       onRoleDescription: value => { model.roleDescription = value; delete model.roleProblems.roleDescription; },
       onPicker: () => openRunsPicker(app, model, () => { model.agentKind = model.choice?.client === 'lyra' ? 'local' : 'external'; flow.paint(); }, flow.dialog.querySelector('[data-action="open-runs-picker"]')),
-      onConnect: () => { flow.dialog.close(); settingsState(app).tab = 'agents'; navigate(app, 'settings'); },
+      onConnect: () => { flow.dialog.close(); navigate(app, 'settings', 'agents'); },
       onCancel: cancel,
       onCreate: () => roleReady() && flow.run('create-agent', async () => {
         let result;
@@ -2374,6 +3082,156 @@ async function openStartAgent(app, cluster, overseer = false, options = {}) {
   flow.model = model; app.startDialog = flow;
 }
 
+function overseerUnit(app) {
+  return [...(app.unitList?.catalog ?? []), ...(app.store.indexes?.units?.values?.() ?? [])].find(unit => unit && unit.removed !== true && unit.role === 'overseer') ?? null;
+}
+
+// New conversation: Role, Agent and Works in. Create sends one request that makes the unit and its direct chat and selects that chat. A role
+// with no template (Custom) makes the unit with its own name and description first; its chat opens the way an agent's chat always did.
+// New conversation (B21b): the chat opens at once with the setup of its first session; the dialog's fields moved into it. The
+// canvas still opens the dialog at a place (options.position), since a new card there needs its spot.
+async function openNewConversation(app, options = {}) {
+  if (app.startDialog || app.layout === 'phone') return;
+  if (!options.position && app.mode === 'map') {
+    captureInputs(app); retainConversationViewport(app);
+    app.draftConversation = true; app.draftCluster = options.cluster?.id ?? null; app.waitingOpen = false; app.thread = null; app.pendingChat = null;
+    Object.assign(app.store.selected, { unitId: null, chatId: null, groupId: null });
+    renderShell(app);
+    app.root.querySelector('[data-session-setup] [data-setup-field="provider"]')?.focus?.();
+    return;
+  }
+  if (!app.startAgents) {
+    try { app.startAgents = (await request(app.api, 'GET', '/settings/agents', { query: { machine: startMachine(app) } })).data; }
+    catch (error) { noteAction(app, error, 'start-agents'); return; }
+    loadStartReports(app);
+  }
+  if (app.disposed || app.startDialog) return;
+  const language = app.language, model = newConversationModel(language), document = app.root.ownerDocument, view = document.defaultView;
+  const inputs = () => ({ clusters: [...app.store.indexes.groups.values()], clients: app.startAgents?.connectedClients ?? [], items: app.startAgents?.items ?? [], overseer: overseerUnit(app), machine: startMachine(app) });
+  fillConversationModel(model, { ...inputs(), role: options.role ?? null, preferred: options.cluster?.id ?? null });
+  const lists = { role: () => [model.roleItems.map(item => ({ id: item.id, label: item.title })), model.roleId], agent: () => [model.agentItems, model.agentId], works: () => [model.worksItems, model.worksId] };
+  let flow, retained = null, created = null;
+  const custom = { unit: null, operation: null, runsOperation: null, runsSet: false };
+  const repaint = () => { flow.paint(); placeMenu(flow.dialog); };
+  const focusField = key => flow.dialog.querySelector(`[data-conversation-field="${key}"]`)?.focus?.();
+  const closeMenu = (focus = true) => { const key = model.open; model.open = null; repaint(); if (focus && key) focusField(key); };
+  const openMenu = key => {
+    const [items, selected] = lists[key]();
+    model.open = key; model.active = Math.max(0, items.findIndex(item => item.id === selected));
+    repaint(); flow.dialog.querySelector('[data-conversation-menu]')?.focus?.();
+  };
+  const loadTemplates = async () => {
+    model.rolesStatus = 'loading'; fillConversationModel(model); if (flow) repaint();
+    try { fillConversationModel(model, { ...inputs(), templates: (await startApi.getRoleTemplates(app.api)).data.items }); }
+    catch { model.rolesStatus = 'error'; fillConversationModel(model); }
+    if (app.disposed || app.startDialog !== flow) return;
+    repaint();
+    if (!touched) focusField('role');
+  };
+  // Stale data is read again before the person is asked to create once more: the roles, the repositories and the agents.
+  const refreshChoices = async () => {
+    await loadStartReports(app).catch(() => {});
+    try { app.startAgents = (await request(app.api, 'GET', '/settings/agents', { query: { machine: startMachine(app) } })).data; } catch { /* The agents already read stay. */ }
+    let templates;
+    try { templates = (await startApi.getRoleTemplates(app.api)).data.items; } catch { /* The roles already read stay. */ }
+    fillConversationModel(model, { ...inputs(), ...(templates ? { templates } : {}) });
+  };
+  // The first field takes the focus once the roles are read, unless the person already moved it.
+  let touched = false;
+  // A changed choice is a new request. A Custom unit made before a later step failed is not reused for another choice:
+  // the next Create makes the agent the dialog now shows (QA 2, M1).
+  const edited = () => {
+    model.failed = false; retained = null;
+    if (!created && custom.unit && !custom.runsSet) Object.assign(custom, { unit: null, operation: null, runsOperation: null, runsSet: false });
+  };
+  const onResize = () => placeMenu(flow.dialog);
+  const problems = () => {
+    model.roleProblems = customRoleProblems(model.roleName, model.roleDescription);
+    const first = Object.keys(model.roleProblems)[0];
+    if (!first) return false;
+    flow.paint(); flow.dialog.querySelector(`[data-start-field="${first}"]`)?.focus?.();
+    return true;
+  };
+  const create = () => {
+    if (!conversationReady(model) || selectedRole(model).custom && problems()) return;
+    return flow.run('create-conversation', async () => {
+      try {
+        created ??= selectedRole(model).custom ? await createCustomConversation(app, model, custom) : await startApi.createConversation(app.api, { ...conversationRequest(model), ...(options.position ? { position: options.position } : {}) }, retained);
+      } catch (error) {
+        model.failed = true;
+        retained = unconfirmedStartOperation(error);
+        if (isStaleConversation(error)) { retained = null; await refreshChoices(); }
+        throw Object.assign(new Error(startText(language, conversationErrorKey(error))), { code: error?.code, status: error?.status, operation: error?.operation });
+      }
+      flow.dialog.close();
+      // The conversation exists once creation answered. If opening it then fails, the shell says so in its notice area
+      // (the dialog is gone), and the new conversation stays in the list to open again (QA 2, M2).
+      try { await selectCreatedConversation(app, created.data); }
+      catch (error) { if (!app.disposed) { noteAction(app, error); renderShell(app); } }
+    });
+  };
+  flow = startDialog(document, { view: 'conversation', language, anchor: null,
+    onCancel: () => { if (!flow.busy && !flow.uncertain) flow.dialog.close(); },
+    onClose: () => { view?.removeEventListener('resize', onResize); if (app.startDialog === flow) app.startDialog = null; },
+    render: () => renderConversationDialog(document, model, {
+      onToggle: key => model.open === key ? closeMenu() : openMenu(key),
+      onChoose: (key, id) => {
+        if (key === 'role') { model.roleId = id; model.roleProblems = {}; } else if (key === 'agent') model.agentId = id; else model.worksId = id;
+        edited(); closeMenu();
+        if (key === 'role' && selectedRole(model)?.custom) flow.dialog.querySelector('[data-custom-role]')?.scrollIntoView?.({ block: 'nearest' });
+      },
+      onActive: index => { model.active = index; },
+      onClose: () => closeMenu(),
+      onRoleName: value => { model.roleName = value; delete model.roleProblems.roleName; },
+      onRoleDescription: value => { model.roleDescription = value; delete model.roleProblems.roleDescription; },
+      onRetryRoles: () => loadTemplates(),
+      onConnect: () => { flow.dialog.close(); navigate(app, 'settings', 'agents'); },
+      onCancel: () => { if (!flow.busy && !flow.uncertain) flow.dialog.close(); },
+      onCreate: create,
+    }) });
+  for (const name of ['keydown', 'pointerdown']) flow.dialog.addEventListener(name, () => { touched = true; });
+  flow.dialog.addEventListener('click', event => { if (model.open && !event.target?.closest?.('.o-menu, .o-select')) closeMenu(false); });
+  view?.addEventListener('resize', onResize);
+  flow.model = model; app.startDialog = flow;
+  if (model.rolesStatus !== 'ready') loadTemplates();
+}
+
+// Custom has no template: the unit is made from its own name and description in the cluster, or at the root, and told where it runs right after.
+async function createCustomConversation(app, model, state) {
+  const machine = startMachine(app), agent = selectedAgent(model), works = selectedWorks(model);
+  const runsIn = agent.value === 'same-as-overseer' ? overseerUnit(app).runsIn : agent.value;
+  const spec = { role: 'custom', roleName: model.roleName.trim(), roleDescription: model.roleDescription.trim() };
+  if (!state.unit) {
+    try {
+      state.unit = works.cluster
+        ? await startApi.createClusterAgent(app.api, works.cluster.id, { machine, ...spec, runsIn, useAsDefault: false, expectedRevision: works.cluster.revision }, state.operation)
+        : await createRootAgent(app, { ...spec, leadId: null }, state.operation);
+    } catch (error) { state.operation = unconfirmedStartOperation(error); throw error; }
+  }
+  if (!works.cluster && !state.runsSet) {
+    try { state.unit = await startApi.setRunsIn(app.api, state.unit.data.id, { machine, runsIn, useAsDefault: false, expectedRevision: state.unit.data.revision }, state.runsOperation); state.runsSet = true; }
+    catch (error) { state.runsOperation = unconfirmedStartOperation(error); throw error; }
+  }
+  return { data: { unitId: state.unit.data.id } };
+}
+
+// The new conversation is the one on screen: its real direct chat when it has one, otherwise the unit, whose chat opens with it.
+async function selectCreatedConversation(app, result) {
+  const { unit, chat } = await openCreatedConversation(app.api, result);
+  app.store.indexes.units.set(unit.id, unit);
+  await Promise.all([app.unitList && reloadList(app.unitList), app.chatList && reloadList(app.chatList)]);
+  await loadStartReports(app);
+  app.openingConversationSelected = true; app.waitingOpen = false;
+  ensureMap(app).selection = new Set([unit.id]); app.pendingCenter = unit.id;
+  if (chat) { app.store.selected.groupId = null; await showChat(app, chat); }
+  else {
+    Object.assign(app.store.selected, { unitId: unit.id, chatId: null, groupId: null }); app.thread = null;
+    app.pendingChat = { unitId: unit.id, create: app.store.capabilities.includes('chat.manage') };
+    await loadInspector(app, unit.id);
+  }
+  if (!app.disposed) renderShell(app);
+}
+
 // An agent made with no cluster to put it in is a unit of the root scope, named after its role and numbered when that name is taken.
 function createRootAgent(app, model, retained) {
   const base = model.role === 'custom' ? model.roleName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'custom' : model.role;
@@ -2386,7 +3244,7 @@ function createRootAgent(app, model, retained) {
 }
 
 function automaticGrant(report, unit) {
-  return (report?.agentPermissions ?? []).find(item => item.unitId === unit.id && item.client === unit.runsIn?.client && item.actions?.includes('native.automatic')) ?? null;
+  return (report?.agentPermissions ?? []).find(item => item.unitId === unit.id && item.client === unit.runsIn?.client && item.actions?.includes('native.ask-first')) ?? null;
 }
 
 // Work automatically is one grant for one agent and its client. It is made, or taken back, through Settings, Permissions.
@@ -2431,6 +3289,19 @@ function openStartCluster(app) {
     onClose: () => { if (app.startDialog === flow) app.startDialog = null; }, render: () => renderClusterForm(app.root.ownerDocument, model, {
       onName: value => { model.title = value; }, onPath: value => { if (model.path !== value) verifiedLink = null; model.path = value; },
       onLinkKind: kind => { if (model.linkKind !== kind) verifiedLink = null; model.linkKind = kind; flow.paint(); }, onCancel: () => { if (!flow.busy) flow.dialog.close(); },
+      // Browse is offered only when this computer has a folder picker; a host that can say whether the folder is empty does (board 6-02c).
+      ...(sessionHost(app).pickFolder ? { onBrowse: async () => {
+        try {
+          const picked = await sessionHost(app).pickFolder();
+          if (typeof picked !== 'string' || !picked) return;
+          if (model.path !== picked) verifiedLink = null;
+          model.path = picked; model.linkKind = 'folder';
+          const host = app.folderPicker ?? app.embeddedHost;
+          model.folderEmpty = typeof host?.folderIsEmpty === 'function' ? await host.folderIsEmpty(picked) === true : undefined;
+          if (!model.title.trim()) model.title = picked.split(/[\\/]/).filter(Boolean).at(-1) ?? '';
+          flow.paint();
+        } catch (error) { noteAction(app, error); }
+      } } : {}),
       onCreate: () => flow.run('create-cluster', async () => {
         const machine = startMachine(app);
         try {
@@ -2442,7 +3313,8 @@ function openStartCluster(app) {
           }
           const result = await startApi.createCluster(app.api, { title: model.title.trim(), parentId: null, link: verifiedLink ?? { kind: 'none' }, machine }, operation);
           flow.dialog.close(); await loadStartReports(app); selectGroup(app, result.data.id);
-          showMapToast(app, startText(app.language, 'clusterCreated', { name: result.data.title })); renderShell(app);
+          const created = result.data;
+          showMapToast(app, text(app.language, 'p1ProjectCreated', { name: created.title }), async () => { enqueueDeletion(app, { units: [], clusters: [created.id] }); }); renderShell(app);
         } catch (error) { if (error.operation?.path === '/cluster-links') linkOperation = unconfirmedStartOperation(error); else operation = unconfirmedStartOperation(error); throw error; }
       }),
     }) });
@@ -2472,7 +3344,7 @@ function removeStartLink(app, link, machine) {
   const cluster = app.store.indexes.groups.get(link.clusterId);
   if (!cluster) return;
   let retained = null;
-  showDialog(app.root.ownerDocument, { title: startText(app.language, 'removeLink') + ': ' + displayName(link.title),
+  confirmModal(app.root.ownerDocument, { title: startText(app.language, 'removeLink') + ': ' + displayName(link.title),
     body: startText(app.language, 'removeHint'), confirm: startText(app.language, 'removeLink'), cancel: startText(app.language, 'cancel'), retry: startText(app.language, 'retry'),
     // The dialog closes at once; removing the link runs in the background, in Activity.
     onConfirm: () => {
@@ -2519,10 +3391,51 @@ function clusterActions(app, cluster) {
     onMore: () => removeStartCluster(app, cluster), onChanges: () => showClusterChanges(app, cluster),
     // The plan draft opens in the chat, so the chat tab comes forward with it.
     onChoosePlanner: () => { unitConversation(app, cluster.id).tab = 'chat'; openPlanDraft(app, cluster).catch(error => noteAction(app, error)); },
-    onEditor: () => settle(app, `editor:${cluster.id}`, startText(app.language, 'openEditor'), async record => {
+    onEditor: () => settle(app, `editor:${cluster.id}`, startText(app.language, 'editorAction'), async record => {
       const result = await startApi.openClusterEditor(app.api, cluster.id, startMachine(app), record.operation); return result;
     }),
   };
+}
+
+// The project's panel in the middle column. The folder is changed through the desktop's folder picker when this computer has one, and by
+// typing its path otherwise; the board draws no remove on the folder (6-08), so there is no onUnlink.
+// The project's name opens the project's panel (the list's heading, the Map's frame title, a notice for the project); its own chat is a row under it.
+function openProject(app, group) {
+  selectGroup(app, group.id);
+  app.projectPanelId = group.id;
+  renderShell(app);
+}
+
+function projectPanel(app, cluster) {
+  const document = app.root.ownerDocument;
+  app.projectTab ??= new Map();
+  const model = { ...clusterModel(app, cluster), editors: [...app.store.indexes.editors.values()], tab: app.projectTab.get(cluster.id) ?? 'agents' };
+  return renderProjectPanel(document, model, {
+    onChange: () => changeProjectFolder(app, cluster),
+    onNewAgent: () => openStartAgent(app, cluster),
+    onOpenAgent: unit => openUnitFromMenu(app, unit),
+    onOpenResource: item => navigate(app, item.kind === 'blueprint' ? 'blueprint' : 'document'),
+    onMore: () => removeStartCluster(app, cluster),
+    onTab: key => app.projectTab.set(cluster.id, key),
+  });
+}
+
+async function changeProjectFolder(app, cluster) {
+  const pick = sessionHost(app).pickFolder;
+  if (!pick) return openClusterLink(app, cluster);
+  let picked = null;
+  try { picked = await pick(); } catch { return; }
+  if (typeof picked !== 'string' || !picked || app.disposed) return;
+  const machine = startMachine(app);
+  await settle(app, `project-folder:${cluster.id}`, startText(app.language, 'linkFolder'), async () => {
+    const report = (await request(app.api, 'GET', '/settings/projects', { query: { machine } })).data;
+    const link = (await startApi.createClusterLink(app.api, { machine, kind: 'folder', path: picked, expectedReportRevision: report.revision })).data.link;
+    const current = app.store.indexes.groups.get(cluster.id) ?? cluster;
+    const operation = createOperation({ method: 'PATCH', path: '/clusters/:clusterId', params: { clusterId: cluster.id }, body: { machine, link, expectedRevision: current.revision } });
+    await request(app.api, operation.method, operation.path, { operation });
+    await loadStartReports(app); await loadSettingsSections(app);
+  });
+  if (!app.disposed) renderShell(app);
 }
 
 function clusterInspector(app, cluster) {
@@ -2582,7 +3495,7 @@ function deletePicked(app, focusedId = null) {
 function confirmDeleteMany(app, units, clusters) {
   const inside = new Set(clusters.flatMap(id => clusterSubtree(app, id)));
   const count = units.length + inside.size;
-  const dialog = showDialog(app.root.ownerDocument, { title: text(app.language, 'deleteManyTitle', { count }),
+  const dialog = confirmModal(app.root.ownerDocument, { title: text(app.language, 'deleteManyTitle', { count }),
     body: text(app.language, 'deleteManyBody', { what: deletionSummary(app, units.length, inside.size) }),
     confirm: text(app.language, 'delete'), cancel: text(app.language, 'cancel'),
     onConfirm: () => { enqueueDeletion(app, { units, clusters }); } });
@@ -2607,10 +3520,23 @@ function pickBar(app) {
 }
 
 function removeStartCluster(app, cluster) {
-  const tree = clusterSubtree(app, cluster.id), inside = tree.length - 1;
-  showDialog(app.root.ownerDocument, { title: text(app.language, 'delete') + ': ' + displayName(cluster.title),
-    body: inside ? text(app.language, inside === 1 ? 'deleteTreeBodyOne' : 'deleteTreeBody', { count: inside }) : startText(app.language, 'removeHint'),
+  const tree = clusterSubtree(app, cluster.id), inside = tree.length - 1, name = displayName(cluster.title);
+  // The board's confirmation (6-03d) names what stops with the project and what stays: the agents that are working, and the folder.
+  const inTree = new Set(tree), units = app.unitList?.catalog?.length ? app.unitList.catalog : [...app.store.indexes.units.values()];
+  const running = units.filter(unit => unit && !unit.removed && unit.role !== 'master' && (inTree.has(unit.clusterId) || tree.some(id => app.store.indexes.groups.get(id)?.members?.includes(unit.id))) && liveOf(app, unit)?.kind === 'working');
+  const parts = [];
+  if (running.length === 1) {
+    const step = liveOf(app, running[0])?.detail;
+    parts.push(step && !/^[a-z]+-[a-z-]+$/.test(step) ? text(app.language, 'p1DeleteRunningOne', { name: unitDisplayName(running[0]), step }) : text(app.language, 'p1DeleteWorkingOne', { name: unitDisplayName(running[0]) }));
+  } else if (running.length > 1) parts.push(text(app.language, 'p1DeleteWorkingMany', { count: running.length }));
+  if (inside) parts.push(text(app.language, inside === 1 ? 'deleteTreeBodyOne' : 'deleteTreeBody', { count: inside }));
+  const link = app.startProjects?.clusterLinks?.find(item => item.clusterId === cluster.id), folder = link?.path ?? link?.localPath ?? cluster.link?.path ?? '';
+  if (folder && cluster.link?.kind !== 'none') parts.push(text(app.language, 'p1DeleteFolderStays', { path: folder }));
+  confirmModal(app.root.ownerDocument, { title: text(app.language, 'p1DeleteProjectTitle', { name }),
+    body: parts.length ? parts.join(' ') : startText(app.language, 'removeHint'),
     confirm: text(app.language, 'delete'), cancel: startText(app.language, 'cancel'),
+    // A deleted project can be restored, so Delete is the board's primary button (6-03d), not the danger colour kept for what cannot be undone.
+    danger: false,
     // The dialog closes at once; the deletion runs in the background, in Activity.
     onConfirm: () => { enqueueDeletion(app, { units: [], clusters: [cluster.id] }); } });
 }
@@ -2777,7 +3703,23 @@ function clusterChatPanel(app, cluster) {
   return panel;
 }
 
-// Under its header a cluster has the tabs an agent has: its chat, the work of the one who leads it, and its details.
+// The Work of a cluster is the work of the one who leads it.
+function clusterWorkNode(app, t, cluster) {
+  const document = app.root.ownerDocument, tabs = unitConversation(app, cluster.id);
+  const lead = clusterLead(cluster, app.unitList?.catalog ?? []);
+  const leadView = lead ? sessionViewFor(app, sessionForUnit(app, lead.id)) : null;
+  if (!leadView) return unitWork(document, tabs, app.language, t);
+  const work = renderSessionWork(document, leadView, app.language, {
+    onRetry: async () => { await loadSessionView(app.api, leadView); if (!app.disposed) renderShell(app); },
+    onMore: async () => { await loadSessionView(app.api, leadView, { older: true }); if (!app.disposed) renderShell(app); },
+    onStop: () => stopWorkStep(app, leadView),
+  }, app.api.now());
+  work.setAttribute('id', `session-${cluster.id}-panel`); work.setAttribute('aria-labelledby', `session-${cluster.id}-work`);
+  work.scrollTop = leadView.scrollTop; work.addEventListener('scroll', () => { leadView.scrollTop = work.scrollTop; });
+  return work;
+}
+
+// A cluster that is not shown as a project's chat has the tabs an agent has: its chat, the work of the one who leads it, and its details.
 function clusterPanel(app, t, cluster) {
   const document = app.root.ownerDocument;
   const tabs = unitConversation(app, cluster.id);
@@ -2787,16 +3729,7 @@ function clusterPanel(app, t, cluster) {
   const panel = element(document, 'section', { class: 'chat-panel agent-conversation', 'data-agent-tab': tabs.tab, 'data-cluster-panel': cluster.id });
   panel.append(renderSessionTabs(document, tabs, app.language, tab => selectSessionTab(app, tabs, tab, leadView ?? tabs)));
   if (tabs.tab === 'details') panel.append(renderClusterDetails(document, clusterModel(app, cluster), clusterActions(app, cluster)));
-  else if (tabs.tab === 'work' && leadView) {
-    const work = renderSessionWork(document, leadView, app.language, {
-      onRetry: async () => { await loadSessionView(app.api, leadView); if (!app.disposed) renderShell(app); },
-      onMore: async () => { await loadSessionView(app.api, leadView, { older: true }); if (!app.disposed) renderShell(app); },
-      onStop: () => stopWorkStep(app, leadView),
-    }, app.api.now());
-    work.setAttribute('id', `session-${cluster.id}-panel`); work.setAttribute('aria-labelledby', `session-${cluster.id}-work`);
-    work.scrollTop = leadView.scrollTop; work.addEventListener('scroll', () => { leadView.scrollTop = work.scrollTop; });
-    panel.append(work);
-  } else if (tabs.tab === 'work') panel.append(unitWork(document, tabs, app.language, t));
+  else if (tabs.tab === 'work') panel.append(clusterWorkNode(app, t, cluster));
   else {
     const chat = clusterChatPanel(app, cluster);
     const transcript = chat.querySelector('.transcript');
@@ -2804,6 +3737,137 @@ function clusterPanel(app, t, cluster) {
     panel.append(...chat.children);
   }
   return panel;
+}
+
+// ---- Rooms (B21d) ---------------------------------------------------------------------------------------------------------------
+function roomUnits(app) {
+  return [...new Map([...(app.unitList?.catalog ?? []), ...app.store.indexes.units.values()].map(unit => [unit.id, unit])).values()];
+}
+
+// A room's rounds, read from the service when its chat opens and again when the room or its messages change.
+function roomData(app, chatId) {
+  app.rooms ??= new Map();
+  if (!app.rooms.has(chatId)) { app.rooms.set(chatId, { status: 'loading', data: null }); loadRoom(app, chatId); }
+  return app.rooms.get(chatId).data;
+}
+
+async function loadRoom(app, chatId) {
+  const before = app.rooms?.get(chatId)?.data ?? null;
+  try {
+    const result = await request(app.api, 'GET', '/chats/:chatId/room', { params: { chatId } });
+    app.rooms.set(chatId, { status: 'ready', data: result.data });
+  } catch (error) { app.rooms.set(chatId, { status: 'error', data: before, error }); }
+  if (!app.disposed) renderShell(app);
+}
+
+function roomPanel(app, t, group) {
+  const document = app.root.ownerDocument, units = roomUnits(app);
+  app.roomTabs ??= new Map();
+  const tab = app.roomTabs.get(group.id) ?? 'chat';
+  const panel = element(document, 'section', { class: 'chat-panel agent-conversation room-panel', 'data-agent-tab': tab, 'data-room-panel': group.id, 'data-cluster-panel': group.id });
+  panel.append(renderRoomTabs(document, { language: app.language, tab, id: group.id, onSelect: key => { captureInputs(app); app.roomTabs.set(group.id, key); renderShell(app); } }));
+  const roomLike = Boolean(group.standIn) || isRoom(group, units);
+  const chat = roomLike ? chatPanel(app, t) : clusterChatPanel(app, group);
+  if (tab === 'chat') {
+    const transcript = chat.querySelector('.transcript');
+    if (transcript) { transcript.setAttribute('id', `room-${group.id}-panel`); transcript.setAttribute('role', 'tabpanel'); transcript.setAttribute('aria-labelledby', `room-${group.id}-chat`); }
+    if (transcript) appendRoomAsks(app, group, units, transcript);
+    panel.append(...chat.children);
+    return panel;
+  }
+  if (tab === 'members') panel.append(renderRoomMembers(document, { language: app.language, cluster: group, units, machine: startMachine(app), id: group.id, rooms: [...app.store.indexes.groups.values()],
+    live: unit => liveOf(app, unit), waiting: unit => Number(app.asks?.byUnit?.[unit.id] ?? 0) > 0,
+    onAdd: () => openStartAgent(app, group), onOpen: unit => selectConversation(app, { kind: 'unit', id: unit.id, unit }),
+    // A chat made by Message all has no group record to change (question 1 of the P18 report): its rows keep no buttons.
+    ...(group.standIn ? {} : { onChangeLead: unit => changeRoomLead(app, group, unit), onRemove: unit => removeRoomMember(app, group, unit) }) }), ...projectDetails(app, group));
+  else if (!roomLike) panel.append(clusterWorkNode(app, t, group));
+  else panel.append(renderRoomWork(document, roomWorkModel(app, group, units), roomWorkActions(app, group, units)));
+  // The message box stays under every tab of the room, as in the board; the plan sheet opens over it.
+  for (const part of [...chat.children]) if (part.matches?.('.composer-field, .rm-pick, .ss-scrim')) panel.append(part);
+  return panel;
+}
+
+// The asks of a room's members end its chat as an agent's asks end its direct chat (B21d, 14.13): one at a time, the oldest first,
+// the others waiting behind it and counted under it.
+function appendRoomAsks(app, group, units, transcript) {
+  const order = roomAsks(app.asks?.items ?? [], group, units).map(item => item.askId);
+  if (!order.length) return;
+  const phone = app.store.audience === 'phone';
+  const entries = roomMembers(group, units).flatMap(unit => nativeAskCards(app, unit, phone).pending).filter(entry => order.includes(entry.id))
+    .sort((left, right) => order.indexOf(left.id) - order.indexOf(right.id));
+  if (!entries.length) return;
+  const host = element(app.root.ownerDocument, 'div', { class: 'action-cards', 'data-action-cards': 'true', 'data-room-asks': String(entries.length) });
+  // The room has no queue of its own in the service, so the order above stands.
+  queueAskEntries(app, { id: group.id }, entries, host);
+  transcript.append(host);
+}
+
+function roomPlan(app, group) {
+  const plans = [...plansForApp(app).plans.values()].filter(plan => plan.chatId === group.chatId || plan.clusterId === group.id);
+  return plans.sort((left, right) => String(left.createdAt ?? '').localeCompare(String(right.createdAt ?? ''))).at(-1) ?? null;
+}
+
+function roomWorkModel(app, group, units) {
+  const lead = roomLeader(group, units), plan = roomPlan(app, group);
+  const base = { id: group.id, language: app.language, lead: lead ? unitDisplayName(lead) : null, doneOpen: Boolean(app.roomDoneOpen?.has(group.id)) };
+  if (!plan) return base;
+  const nameOf = id => { const unit = unitById(app, id); return unit ? unitDisplayName(unit) : readableIdentity(id ?? '', text(app.language, 'person')); };
+  const reviews = [...app.store.indexes.tasks.values()].filter(task => task.status === 'review' && plan.tasks.some(item => item.id === task.id));
+  const tasks = plan.tasks.map((task, index) => ({ n: index + 1, id: task.id, title: task.title, agent: nameOf(task.assignment?.unitId ?? task.actorId),
+    state: reviews.some(item => item.id === task.id) ? 'review' : ['done', 'busy'].includes(task.state) ? task.state : 'pending', doneAt: task.doneAt ?? task.stepAt ?? null, after: task.after ?? null }));
+  const coordinator = plan.roles?.coordinator?.unitId ?? lead?.id ?? null;
+  if (!plan.approved) return { ...base, draft: { id: plan.id, who: nameOf(coordinator), machine: plan.machine ?? '', at: plan.createdAt ?? plan.updatedAt ?? null, title: plan.title,
+    tasks, agents: new Set(tasks.map(task => task.agent)).size, leadIcon: Boolean(lead && coordinator === lead.id) } };
+  const run = [...plansForApp(app).runs.values()].find(item => item.planId === plan.id);
+  const review = reviews[0] ?? null, reviewUnit = review ? unitById(app, review.toId) : null;
+  return { ...base, running: { id: run?.id ?? plan.id, title: plan.title, since: run?.startedAt ?? run?.createdAt ?? plan.approvedAt ?? plan.updatedAt ?? null, tasks, busy: run?.state === 'stopping' },
+    review: review ? { taskId: review.id, n: tasks.find(task => task.id === review.id)?.n ?? '', title: review.title, who: nameOf(review.toId), machine: reviewUnit?.machine ?? '',
+      at: review.deliveredAt ?? review.updatedAt ?? review.date ?? null, report: review.report ?? '' } : null };
+}
+
+function roomWorkActions(app, group, units) {
+  const plan = roomPlan(app, group), controller = plansForApp(app);
+  const review = () => [...app.store.indexes.tasks.values()].find(task => task.status === 'review' && plan?.tasks.some(item => item.id === task.id));
+  return {
+    onEditRun: () => { if (plan) { app.planDraft = { previous: plan, draft: structuredClone(plan) }; renderShell(app); } },
+    // Sending a draft back is a message to whoever wrote it: the chat opens with its name in the message box.
+    onSendBack: () => {
+      const lead = roomLeader(group, units);
+      app.roomTabs.set(group.id, 'chat');
+      if (lead && app.thread?.chat?.id === group.chatId) { app.thread.composer = `@${unitDisplayName(lead)} `; inputDrafts(app).chats.set(group.chatId, { value: app.thread.composer, start: app.thread.composer.length, end: app.thread.composer.length }); }
+      renderShell(app);
+    },
+    onStop: () => { const run = [...controller.runs.values()].find(item => item.planId === plan?.id); if (run) controlPlan(controller, run, 'stop_run').catch(error => noteAction(app, error)); },
+    onAccept: () => { const task = review(); if (task) setTaskStatus(app, task, 'done'); },
+    onReviewSendBack: () => { const task = review(); if (task) confirmSendBack(app, task, ''); },
+    onToggleDone: () => { app.roomDoneOpen ??= new Set(); if (app.roomDoneOpen.has(group.id)) app.roomDoneOpen.delete(group.id); else app.roomDoneOpen.add(group.id); renderShell(app); },
+  };
+}
+
+// The room's ··· menu: agent to agent messages in full or in one line each, and deleting the room.
+function openRoomMore(app, group) {
+  const document = app.root.ownerDocument, caps = app.store.capabilities ?? [];
+  // The group menu is the board's (7-5): Rename, Move, Archive, Delete; agent to agent messages show in full. A project's own chat is the project's:
+  // Rename and Delete project (its own question, 6-03d); Delete for good is never asked of it (the engine refuses a linked project).
+  const items = [];
+  const real = app.store.indexes.groups.get(group.id), project = (group.link?.kind ?? 'none') !== 'none';
+  const members = roomMembers(group, roomUnits(app)), place = {};
+  if (caps.includes('chat.manage') || caps.includes('unit.create')) items.push({ id: 'room-rename', label: text(app.language, 'rename'), path: MENU_PATHS.edit,
+    run: () => { app.groupNameEdit = { chatId: group.chatId ?? group.id, groupId: real?.id ?? null, value: displayName(group.title) }; renderShell(app); } });
+  if (caps.includes('chat.manage') && members.length && !project) items.push({ id: 'room-move', label: startText(app.language, 'menuMove'), path: MENU_PATHS.move, more: true,
+    run: () => openMoveList(app, members, place, { moveId: 'room-move', only: other => (other.link?.kind ?? 'none') !== 'none' }) });
+  if (caps.includes('chat.manage') && real && !project) items.push({ id: 'room-archive', label: text(app.language, 'archive'), path: MENU_PATHS.archive, run: () => enqueueDeletion(app, { units: [], clusters: [real.id] }) });
+  if (caps.includes('chat.manage') && real && project) items.push({ id: 'room-delete', label: text(app.language, 'delete'), danger: true, path: MENU_PATHS.trash, run: () => removeStartCluster(app, real) });
+  else if (caps.includes('chat.manage') && real) items.push({ id: 'room-delete', label: text(app.language, 'delete'), danger: true, path: MENU_PATHS.trash,
+    run: () => deleteForGood(app, { kind: 'group', id: real.id, name: displayName(group.title), revision: (app.store.indexes.chats.get(real.chatId) ?? (app.thread?.chat?.id === real.chatId ? app.thread.chat : null))?.revision }) });
+  const shown = finalHooked(app, 'conversationMenu', items, { unit: null, session: null, kind: 'room' });
+  const box = app.root.querySelector('[data-action="room-more"]')?.getBoundingClientRect?.();
+  const opened = openFinalMenu(app, { x: box ? box.right - 240 : 0, y: box ? box.bottom + 6 : 0, items: shown, label: roomText(app.language, 'moreMenu') });
+  if (opened?.menu) {
+    const menuBox = opened.menu.getBoundingClientRect?.(), moveBox = opened.menu.querySelector?.('[data-action="context-room-move"]')?.getBoundingClientRect?.();
+    const finite = value => Number.isFinite(value) ? value : 0;
+    Object.assign(place, { menu: opened.menu, x: menuBox ? finite(menuBox.right) + 4 : 0, y: moveBox ? finite(moveBox.top) - 4 : 0 });
+  }
 }
 
 function plansForApp(app) {
@@ -2907,26 +3971,91 @@ function openAgentMore(app, unit) {
   const chat = app.thread?.chat?.kind === 'direct' && app.thread.chat.members?.includes(unit.id) ? app.thread.chat : null;
   const items = [];
   if (session) items.push({ id: 'full-transcript', label: startText(app.language, 'transcript'), run: () => openSessionTranscript(app, session) });
-  if (caps.includes('unit.create')) items.push({ id: 'agent-rename', label: text(app.language, 'rename'), run: () => beginAlias(app, unit.id) });
+  if (caps.includes('unit.create')) items.push({ id: 'agent-rename', label: text(app.language, 'rename'), path: MENU_PATHS.edit, run: () => beginAlias(app, unit.id) });
   if (chat && caps.includes('chat.manage')) {
-    if (chat.pinned !== true) items.push({ id: 'pin', label: text(app.language, 'pin'), run: () => changeChat(app, { pinned: true }) });
+    if (chat.pinned !== true) items.push({ id: 'pin', label: text(app.language, 'pin'), path: MENU_PATHS.pin, run: () => changeChat(app, { pinned: true }) });
     if (app.mode !== 'map') {
       if (chat.listed !== false) items.push({ id: 'unlist', label: text(app.language, 'removeFromList'), run: () => changeChat(app, { listed: false }) });
       else items.push({ id: 'reopen', label: text(app.language, 'reopenChat'), run: () => changeChat(app, { listed: true }) });
     }
   }
-  // Removing an agent starts here, in the inspector, without first opening Details.
-  if (caps.includes('unit.create') && typeof unit.id === 'string' && unit.id !== 'root:master' && unit.role !== 'master') {
-    items.push({ id: 'agent-remove', label: removalText(app, 'confirm'), danger: true, run: () => removeSelectedUnit(app, unit) });
+  // Move opens the list of projects beside the menu, in place of a dialog (board 4-11c, 4-11d); its place is read once the menu is open.
+  const place = {};
+  if (chat && caps.includes('chat.manage') && typeof unit.id === 'string' && unit.id !== 'root:master' && unit.role !== 'master') {
+    items.push({ id: 'agent-move', label: startText(app.language, 'menuMove'), path: MENU_PATHS.move, more: true, run: () => openConversationMove(app, unit, place) });
   }
-  if (!items.length) return;
+  // Archive and Delete (board 4-11a): the agent and its chat leave the list; the removal acts at once and its toast offers Undo.
+  // Archive moves the agent to Archived (`DELETE /units/:unitId`, Undo in the toast); Delete is for good and asks first (deleteForGood).
+  if (caps.includes('unit.create') && typeof unit.id === 'string' && unit.id !== 'root:master' && unit.role !== 'master') {
+    items.push({ id: 'agent-archive', label: text(app.language, 'archive'), path: MENU_PATHS.archive, run: () => removeSelectedUnit(app, unit) });
+    items.push({ id: 'agent-delete', label: text(app.language, 'delete'), danger: true, path: MENU_PATHS.trash, run: () => deleteForGood(app, { kind: 'unit', id: unit.id, name: unitDisplayName(unit), revision: unit.revision }) });
+  }
+  const shown = finalHooked(app, 'conversationMenu', items, { unit, chat, session, kind: 'agent' });
+  if (!shown.length) return;
   const box = app.root.querySelector('[data-action="agent-more"]')?.getBoundingClientRect?.();
-  openContextMenu(document, { x: box ? box.right - 220 : 0, y: box ? box.bottom + 6 : 0, items, label: startText(app.language, 'moreMenu') });
+  const opened = openFinalMenu(app, { x: box ? box.right - 220 : 0, y: box ? box.bottom + 6 : 0, items: shown, label: startText(app.language, 'moreMenu') });
+  if (opened?.menu) {
+    // The list opens at the right of the menu, level with Move; the menu is closed by the press, so its place and its node are kept now.
+    const menuBox = opened.menu.getBoundingClientRect?.(), moveBox = opened.menu.querySelector?.('[data-action="context-agent-move"]')?.getBoundingClientRect?.();
+    const finite = value => Number.isFinite(value) ? value : 0;
+    Object.assign(place, { menu: opened.menu, x: menuBox ? finite(menuBox.right) + 4 : 0, y: moveBox ? finite(moveBox.top) - 4 : 0 });
+  }
 }
+
+// The projects an agent's conversation can move to, as a list beside the conversation menu (board 4-11c, 4-11d): each project with a
+// check on the one it is in, then "No project", which takes the agent out of its project. The menu stays in view, with Move marked.
+function openConversationMove(app, unit, place = {}) {
+  return openMoveList(app, [unit], place, { moveId: 'agent-move' });
+}
+
+// The projects some agents can move to, as a list beside the menu (board 4-11c, 4-11d, 7-5): each project with a check on the one they are all in, then "No project".
+function openMoveList(app, units, place = {}, { moveId = 'agent-move', only = null } = {}) {
+  const document = app.root.ownerDocument, homes = new Set(units.map(unit => unitCluster(app, unit)?.id ?? null)), home = homes.size === 1 ? [...homes][0] : null;
+  const projects = [...app.store.indexes.groups.values()].filter(group => !group.deleted && (!only || only(group)));
+  const items = [...projects.map(group => ({ id: `move-to-${group.id}`, label: displayName(group.title), path: MENU_PATHS.folder, check: group.id === home,
+      run: () => { if (group.id !== home) moveAgentsTo(app, units, group); } })),
+    { id: 'move-to-none', label: listText(app.language, 'noProject'), path: MENU_PATHS.chats, check: !home && homes.size === 1,
+      run: () => { for (const unit of units) { const was = unitCluster(app, unit); if (was) takeOutAgent(app, unit, was); } } }];
+  const parent = place.menu;
+  const opened = openFinalMenu(app, { x: place.x ?? 0, y: place.y ?? 0, items, label: startText(app.language, 'moveTo') });
+  if (!opened?.menu) return opened;
+  opened.menu.setAttribute('data-move-list', String(projects.length));
+  if (parent && document.body) {
+    // Opening a menu closes the one before it; the conversation menu is put back beside the list, marked on Move, and goes with the list.
+    parent.setAttribute('data-menu-parent', 'true');
+    parent.querySelector?.(`[data-action="context-${moveId}"]`)?.setAttribute?.('data-on', 'true');
+    document.body.append(parent);
+    const watch = typeof MutationObserver === 'function' ? new MutationObserver(() => { if (!opened.menu.isConnected) { parent.remove(); watch.disconnect(); } }) : null;
+    watch?.observe(document.body, { childList: true });
+  }
+  return opened;
+}
+
+// Delete for good (board 4-11a, 7-5): it asks first, in the danger colour, because it cannot be undone; then the engine's route takes the conversation, its
+// messages and its records off this M1ND (`DELETE /units/:unitId/permanent`, `DELETE /groups/:groupId/permanent`; body `{confirmed, expectedRevision, machine}`; the revision of
+// a group is its chat's; the answer says `undoable: false`). The refusals show as the other changes do: session_running, unit_has_reports, cluster_has_children, revision_conflict.
+const DELETE_FOR_GOOD = Object.freeze({ unit: { path: '/units/:unitId/permanent', param: 'unitId' }, group: { path: '/groups/:groupId/permanent', param: 'groupId' } });
+
+function deleteForGood(app, { kind, id, name, revision }) {
+  const language = app.language;
+  confirmModal(app.root.ownerDocument, { title: text(language, 'deleteForGoodTitle', { name }), body: text(language, 'deleteForGoodBody'),
+    confirm: text(language, 'delete'), cancel: text(language, 'cancel'),
+    onConfirm: () => {
+      settle(app, `delete-for-good:${id}`, text(language, 'deleteForGoodWorking', { name }), async () => {
+        const route = DELETE_FOR_GOOD[kind];
+        const operation = createOperation({ method: 'DELETE', path: route.path, params: { [route.param]: id }, body: { machine: startMachine(app), confirmed: true, expectedRevision: revision ?? null } });
+        await request(app.api, 'DELETE', operation.path, { operation });
+        hideDeleted(app, kind === 'unit' ? [id] : [], kind === 'group' ? [id] : []);
+        showMapToast(app, text(language, 'deletedForGood', { name }), null);
+        await afterDeletion(app);
+      });
+    } });
+}
+
 
 function openSessionTranscript(app, session) {
   if (app.layout === 'phone') return;
-  const document = app.root.ownerDocument, dialog = showDialog(document, { title: startText(app.language, 'transcript'), cancel: startText(app.language, 'close') });
+  const document = app.root.ownerDocument, dialog = showDialog(document, { title: startText(app.language, 'transcriptTitle'), cancel: startText(app.language, 'close') });
   dialog.setAttribute('data-full-transcript', session.id);
   let cursor = null, busy = false;
   const body = element(document, 'div', { class: 'private-transcript' });
@@ -2954,9 +4083,49 @@ function planCards(app, chat) {
     onError: error => noteAction(app, error) }));
 }
 
+// The plans of a group's chat as the board draws them (7-6a to 7-6e, 7-7a, 7-7b): a card with a row for each task, its own actions on the row, the ticks of its protocols.
+function roomPlanCards(app, chat) {
+  if (app.layout === 'phone') return [];
+  const controller = plansForApp(app), document = app.root.ownerDocument;
+  const plans = [...controller.plans.values()].filter(plan => plan.chatId === chat.id).sort((left, right) => String(left.createdAt ?? '').localeCompare(String(right.createdAt ?? '')));
+  const nameOf = id => { const unit = unitById(app, id); return unit ? unitDisplayName(unit) : readableIdentity(id ?? '', text(app.language, 'person')); };
+  return plans.map(plan => {
+    const run = [...controller.runs.values()].find(item => item.planId === plan.id);
+    const alert = run?.alerts?.find(item => !item.resolved && ['stalled', 'no_start', 'unread'].includes(item.kind));
+    const view = planCardModel(controller, plan, app.language, app.startAgents?.connectedClients ?? [], app.api.now());
+    const tasks = [...app.store.indexes.tasks.values()].filter(task => plan.tasks.some(item => item.id === task.id));
+    const reviews = new Set(tasks.filter(task => task.status === 'review').map(task => task.id));
+    const model = planChatModel({ language: app.language, plan, view, reviews, nameOf, busy: view.busy });
+    const taskOf = row => tasks.find(task => task.id === row.id);
+    const control = action => run && controlPlan(controller, run, action, alert).catch(error => noteAction(app, error));
+    const card = renderChatPlan(document, model, {
+      onEdit: () => { app.planDraft = { previous: plan, draft: structuredClone(plan) }; renderShell(app); },
+      onStart: () => confirmPlanRun(app, plan),
+      onStop: () => control('stop_run'),
+      onAccept: row => { const task = taskOf(row); if (task) setTaskStatus(app, task, 'done'); },
+      onSendBack: row => { const task = taskOf(row); if (task) confirmSendBack(app, task, ''); },
+      // A task that failed has no alert: the retry names the attempt that failed (board 7-6e, the same Retry as a stalled task).
+      onRetry: row => {
+        if (!row?.failed) return control(alert?.kind === 'no_start' ? 'retry_start' : alert?.kind === 'unread' ? 'resend' : 'retry_task');
+        const attempt = [...(run?.attempts ?? [])].reverse().find(item => item.taskId === row.id && item.role === 'builder' && item.resolved);
+        return run && attempt && controlPlan(controller, run, 'retry_task', { id: attempt.id, attemptId: attempt.id }).catch(error => noteAction(app, error));
+      },
+      // A tick is kept on the plan at once, as an edit of the draft (the plan service refuses it once the plan runs).
+      onTick: (row, item) => {
+        const draft = structuredClone(plan), target = draft.tasks.find(task => task.id === row.id);
+        if (!target) return;
+        target.protocols = (target.protocols ?? []).map(entry => entry.name === item.name ? { ...entry, on: !entry.on } : entry);
+        return savePlanDraft(controller, draft, plan).catch(error => noteAction(app, error));
+      },
+    });
+    card.setAttribute('data-plan-id', plan.id);
+    return card;
+  });
+}
+
 function confirmPlanRun(app, plan) {
   const snapshot = structuredClone(plan);
-  const dialog = showDialog(app.root.ownerDocument, { title: startText(app.language, 'run'),
+  const dialog = confirmModal(app.root.ownerDocument, { title: startText(app.language, 'run'),
     body: `${snapshot.branch}. ${startText(app.language, 'commitsHint', { branch: snapshot.branch })} ${snapshot.tasks.map(task => task.title + ': ' + readableIdentity(task.assignment.unitId ?? task.assignment.client, text(app.language, 'person')) + ', ' + runsInLabel(task.runsIn, app.startAgents?.connectedClients ?? [], app.language)).join('; ')}`,
     confirm: startText(app.language, 'run'), cancel: startText(app.language, 'cancel'),
     onConfirm: () => runPlan(plansForApp(app), snapshot) });
@@ -3010,7 +4179,8 @@ function renderPlanDraft(app) {
   const state = app.planDraft, document = app.root.ownerDocument, draft = state.draft, empty = state.empty === true;
   const t = key => startText(app.language, key);
   let sync = () => {};
-  const root = element(document, 'section', { class: 'plan-card plan-draft', 'data-plan-draft': draft.id ?? 'new' });
+  // The plan being edited before it runs is the plan shape of the one ask card (B21a).
+  const root = element(document, 'section', { class: 'plan-card plan-draft ask-card', 'data-ask-shape': 'plan', 'data-plan-draft': draft.id ?? 'new' });
   const field = (label, value, changed) => {
     const input = element(document, 'input', { class: 'search', 'aria-label': label, oninput: () => { changed(input.value); sync(); } }); input.value = value;
     return element(document, 'label', {}, label, input);
@@ -3039,7 +4209,7 @@ function renderPlanDraft(app) {
   draft.tasks.forEach((task, index) => {
     const row = element(document, 'div', { class: 'plan-task-body', 'data-edit-task': task.id ?? task.key },
       field(t('name'), task.title, value => { task.title = value; }), assignmentRow(task.id ?? String(index + 1), task.assignment, value => { task.assignment = value; }));
-    if (empty && draft.tasks.length > 1) row.append(mapButton(app, 'remove-plan-task', text(app.language, 'removeFromList'), () => { draft.tasks.splice(index, 1); renderShell(app); }));
+    if (empty && draft.tasks.length > 1) row.append(mapButton(app, 'remove-plan-task', text(app.language, 'discard'), () => { draft.tasks.splice(index, 1); renderShell(app); }));
     root.append(row);
   });
   if (empty) {
@@ -3081,7 +4251,7 @@ function openItemMenu(app, target) {
   const rowId = target.kind === 'cluster' ? `cluster:${target.id}` : target.id;
   if (desktop && target.kind !== 'map' && app.hierarchySelection?.size > 1 && app.hierarchySelection.has(rowId)) {
     const { units, clusters } = pickedTargets(app), count = units.length + clusters.length;
-    openContextMenu(app.root.ownerDocument, { x: target.x, y: target.y, label: text(app.language, 'finalSelection', { count }), items: [
+    openFinalMenu(app, { x: target.x, y: target.y, pointer: target.pointer, label: text(app.language, 'finalSelection', { count }), items: [
       { id: 'delete-picked', label: text(app.language, 'menuDeleteSelected', { count }), danger: true, primary: true, run: () => confirmDeleteMany(app, units, clusters) },
       { id: 'clear-picked', label: text(app.language, 'clearSelection'), run: () => { app.hierarchySelection.clear(); renderShell(app); } },
     ] });
@@ -3094,15 +4264,15 @@ function openItemMenu(app, target) {
     if (!desktop) return;
     const place = newAgentPlace(app, target.groupId ?? null, null);
     if (caps.includes('unit.create')) {
-      if (!overseerExists(app)) items.push({ id: 'create-overseer', label: startText(app.language, 'createOverseer'), primary: true, run: () => createOverseer(app) });
-      items.push({ id: 'new-agent', label: place ? t('menuNewAgentMap') : t('menuNeedsCluster'), disabled: !place, primary: overseerExists(app),
-        run: () => place && openStartAgent(app, place.cluster, false, { clusterChoices: place.choices, anchor: null }) });
+      if (!overseerExists(app)) items.push({ id: 'create-overseer', glyph: 'plus', accessibleLabel: startText(app.language, 'createOverseer'), label: startText(app.language, 'menuOverseer'), primary: true, run: () => createOverseer(app) });
+      items.push({ id: 'new-agent', glyph: 'plus', accessibleLabel: t('menuNewAgentMapFull'), label: t('menuNewAgentMap'), primary: overseerExists(app),
+        run: () => openNewConversation(app, { cluster: place?.cluster ?? null }) });
     }
     // The menu item disappears when it runs; the canvas becomes the control a dialog returns focus to.
     const fromCanvas = run => () => { app.root.querySelector?.("[data-action='canvas']")?.focus?.(); return run(); };
-    if (caps.includes('chat.manage')) items.push({ id: 'new-cluster', label: t('menuNewCluster'), run: fromCanvas(() => openStartCluster(app)) });
+    if (caps.includes('chat.manage')) items.push({ id: 'new-cluster', glyph: 'plus', accessibleLabel: t('menuNewClusterFull'), label: t('menuNewCluster'), run: fromCanvas(() => openStartCluster(app)) });
     items.push({ id: 'fit', label: t('menuFit'), run: () => fitMapView(app) });
-    openContextMenu(app.root.ownerDocument, { x: target.x, y: target.y, items, label: t('mapMenuLabel') });
+    openFinalMenu(app, { x: target.x, y: target.y, pointer: target.pointer, items, label: t('mapMenuLabel') });
     return;
   }
   if (target.kind === 'unit') {
@@ -3115,31 +4285,29 @@ function openItemMenu(app, target) {
     else if (caps.includes('session.start')) items.push({ id: 'start', label: text(app.language, 'startSession'), run: () => openSessionForm(app, unit) });
     if (desktop && caps.includes('unit.create') && unit.revision) items.push({ id: 'rename', label: t('menuRename'), run: () => beginAlias(app, unit.id) });
     if (desktop && caps.includes('unit.connect') && leadChoices(app).some(lead => lead.id !== unit.id)) items.push({ id: 'connect', label: t('menuConnect'), run: () => chooseSelectionLead(app, [unit.id]) });
-    if (desktop && caps.includes('unit.create')) items.push({ id: 'new-report', label: t('menuNewReport'), run: () => openReportMenu(app, { source: unit.id, x: target.x, y: target.y, groupId: null }) });
+    if (desktop && caps.includes('unit.create')) items.push({ id: 'new-report', glyph: 'plus', accessibleLabel: t('menuNewReportFull'), label: t('menuNewReport'), run: () => openReportMenu(app, { source: unit.id, x: target.x, y: target.y, groupId: null }) });
     if (desktop && caps.includes('chat.manage') && groups.some(group => group.id !== home?.id)) items.push({ id: 'move', label: t('menuMove'), run: () => openMoveAgent(app, unit) });
     if (desktop) items.push({ id: 'details', label: text(app.language, 'details'), run: () => showUnitDetails(app, unit) });
-    if (desktop && caps.includes('chat.manage') && home) items.push({ id: 'remove', label: t('menuRemove'), run: () => detachAgent(app, unit, home) });
+    if (desktop && caps.includes('chat.manage') && home) items.push({ id: 'take-out', label: t('menuRemove'), run: () => detachAgent(app, unit, home) });
     if (desktop && caps.includes('unit.create')) items.push({ id: 'delete', label: t('menuDelete'), danger: true, run: () => removeSelectedUnit(app, unit) });
   } else {
     const cluster = app.store.indexes.groups.get(target.id);
     if (!cluster || cluster.deleted) return;
     name = displayName(cluster.title);
     const children = groups.filter(group => group.parentId === cluster.id), link = app.startProjects?.clusterLinks?.find(item => item.clusterId === cluster.id);
-    items.push({ id: 'open', label: t('menuOpen'), primary: true, run: () => openClusterFromMenu(app, cluster) });
-    if (desktop && caps.includes('unit.create')) items.push({ id: 'new-agent', label: t('menuNewAgent'), run: () => openStartAgent(app, cluster) });
-    if (desktop && caps.includes('chat.manage')) items.push({ id: 'rename', label: t('menuRename'), run: () => renameCluster(app, cluster) });
+    // The board's project menu (6-03a): Rename in place, Add agent, Fold or Unfold, Delete. The name of the project opens its panel.
+    if (desktop && caps.includes('chat.manage')) items.push({ id: 'rename', label: t('menuRename'), path: MENU_PATHS.edit, run: () => beginProjectEdit(app, cluster) });
+    if (desktop && caps.includes('unit.create')) items.push({ id: 'add-agent', glyph: 'plus', accessibleLabel: t('menuNewAgentFull'), label: t('menuNewAgent'), run: () => openAddAgent(app, cluster) });
     if (children.length || cluster.members?.length) {
       const fromList = target.source === 'hierarchy';
       const collapsed = fromList ? app.hierarchy.collapsed.has(`cluster:${cluster.id}`) : isCollapsed(ensureMap(app), cluster.id);
-      items.push({ id: 'collapse', label: collapsed ? t('menuExpand') : t('menuCollapse'), run: () => {
+      items.push({ id: 'collapse', label: collapsed ? t('menuExpand') : t('menuCollapse'), path: collapsed ? MENU_PATHS.chevdown : MENU_PATHS.chevup, run: () => {
         if (fromList) { toggleGroup(app.hierarchy, `cluster:${cluster.id}`); renderShell(app); } else toggleCollapsed(ensureMap(app), cluster.id);
       } });
     }
-    if (desktop && caps.includes('settings.write') && link && cluster.link?.kind !== 'none') items.push({ id: 'remove', label: t('menuRemoveLink'), run: () => removeStartLink(app, link, startMachine(app)) });
-    // A cluster with clusters inside it is deleted with them; the dialog says how many.
-    if (desktop && caps.includes('chat.manage')) items.push({ id: 'delete', label: t('menuDelete'), danger: true, run: () => removeStartCluster(app, cluster) });
-  }
-  openContextMenu(app.root.ownerDocument, { x: target.x, y: target.y, items, label: t('menuLabel', { name }) });
+    // A project with projects inside it is deleted with them; the dialog says what stops.
+    if (desktop && caps.includes('chat.manage')) items.push({ id: 'delete', label: t('menuDelete'), danger: true, path: MENU_PATHS.trash, run: () => removeStartCluster(app, cluster) });  }
+  openFinalMenu(app, { x: target.x, y: target.y, pointer: target.pointer, items, label: t('menuLabel', { name }) });
 }
 
 // The cluster a new agent made from the Map goes to: the one under the pointer, else the lead's own. With neither, every
@@ -3164,11 +4332,114 @@ function openReportMenu(app, { source, x, y, groupId }) {
   const place = newAgentPlace(app, groupId, source);
   const create = role => () => place && openStartAgent(app, place.cluster, false, { role, leadId: source, clusterChoices: place.choices, anchor: null });
   const items = place ? [
-    { id: 'new-overlord', label: t('menuNewOverlord'), primary: true, run: create('overlord') },
-    { id: 'new-executor', label: t('menuNewExecutor'), run: create('executor') },
-    { id: 'new-custom', label: t('menuNewCustom'), run: create('custom') },
-  ] : [{ id: 'new-cluster', label: t('menuNeedsCluster'), primary: true, run: () => openStartCluster(app) }];
-  openContextMenu(app.root.ownerDocument, { x, y, items, label: t('dropMenuLabel', { name: unitDisplayName(lead) }), title: t('dropMenuLabel', { name: unitDisplayName(lead) }) });
+    { id: 'new-overlord', glyph: 'plus', accessibleLabel: t('menuNewOverlordFull'), label: t('menuNewOverlord'), primary: true, run: create('overlord') },
+    { id: 'new-executor', glyph: 'plus', accessibleLabel: t('menuNewExecutorFull'), label: t('menuNewExecutor'), run: create('executor') },
+    { id: 'new-custom', glyph: 'plus', accessibleLabel: t('menuNewCustomFull'), label: t('menuNewCustom'), run: create('custom') },
+  ] : [{ id: 'new-cluster', glyph: 'plus', accessibleLabel: t('menuNewClusterFull'), label: t('menuNeedsCluster'), primary: true, run: () => openStartCluster(app) }]; // no frame draws it: the item is on (the only way this menu makes a project), with no line
+  openFinalMenu(app, { x, y, items, label: t('dropMenuLabel', { name: unitDisplayName(lead) }), title: t('dropMenuLabel', { name: unitDisplayName(lead) }) });
+}
+
+// Add agent (board 6-04a..c): the project's panel in the middle column, with a New tab (the setup card and Create) and an Existing tab
+// (the agents that are in no project, each with Add).
+function openAddAgent(app, cluster) {
+  if (app.layout === 'phone') return;
+  app.draftConversation = false; app.waitingOpen = false;
+  Object.assign(app.store.selected, { unitId: null, groupId: null });
+  const map = ensureMap(app); map.selectedGroupId = cluster.id; map.selection.clear();
+  app.addAgent = { clusterId: cluster.id, tab: 0, setup: null, templates: null, loading: false };
+  renderShell(app);
+}
+
+function addAgentPanel(app) {
+  const document = app.root.ownerDocument, ui = app.addAgent, language = app.language, host = sessionHost(app);
+  const cluster = app.store.indexes.groups.get(ui.clusterId);
+  if (!cluster || cluster.deleted) { app.addAgent = null; return []; }
+  const close = () => { app.addAgent = null; renderShell(app); };
+  // The agents of this computer and the role presets are read once.
+  if ((!app.startAgents || !ui.templates) && !ui.loading) {
+    ui.loading = true;
+    Promise.all([app.startAgents ? null : request(app.api, 'GET', '/settings/agents', { query: { machine: startMachine(app) } }).then(result => { app.startAgents = result.data; }),
+      ui.templates ? null : startApi.getRoleTemplates(app.api).then(result => { ui.templates = result.data.items ?? []; })])
+      .catch(error => noteAction(app, error)).finally(() => { ui.loading = false; if (!app.disposed && app.addAgent === ui) renderShell(app); });
+  }
+  const head = element(document, 'header', { class: 'o-ch', 'data-add-agent': cluster.id },
+    element(document, 'span', { class: 'o-av', 'aria-hidden': 'true' }, icon(document, 'folder')),
+    element(document, 'div', { class: 'o-rt' }, element(document, 'h2', { class: 'o-cn', text: displayName(cluster.title) }), element(document, 'p', { class: 'o-cs', text: startText(language, 'menuNewAgent') })));
+  const tabs = element(document, 'div', { class: 'session-tabs', role: 'tablist', 'aria-label': startText(language, 'menuNewAgent') });
+  ['p1AddNew', 'p1AddExisting'].forEach((key, index) => tabs.append(element(document, 'button', { type: 'button', role: 'tab', class: 'session-tab', 'data-action': 'add-agent-tab-' + index,
+    'aria-selected': String(ui.tab === index), tabindex: ui.tab === index ? '0' : '-1', text: text(language, key), onclick: () => { ui.tab = index; renderShell(app); } })));
+  const panel = element(document, 'section', { class: 'chat-panel agent-conversation aa-panel', 'data-add-agent-panel': ui.tab === 0 ? 'new' : 'existing' });
+  const body = element(document, 'div', { class: 'transcript ss-top aa-body' });
+  if (ui.tab === 0) body.append(addAgentCard(app, ui, cluster, host, close)); else body.append(addAgentExisting(app, cluster));
+  panel.append(body);
+  return [head, tabs, panel];
+}
+
+function addAgentCard(app, ui, cluster, host, close) {
+  const document = app.root.ownerDocument, language = app.language, groups = [...app.store.indexes.groups.values()].filter(group => !group.deleted);
+  const model = ui.setup ??= setupModel({ kind: 'agent', ordinal: 1, language, unit: { clusterId: cluster.id } });
+  model.language = language;
+  fillSetup(model, { items: app.startAgents?.items ?? [], clients: app.startAgents?.connectedClients ?? [], templates: ui.templates, clusters: groups, defaultRunsIn: app.startAgents?.defaultRunsIn ?? null, keys: app.startKeys ?? null, unit: { clusterId: cluster.id } });
+  model.worksId = cluster.id;
+  const repaint = () => renderShell(app);
+  const create = async () => {
+    const choice = setupChoice(model);
+    if (!choice?.preset || model.busy) return;
+    model.busy = true; model.failed = null; repaint();
+    try {
+      const result = await startApi.createClusterAgent(app.api, cluster.id, { machine: startMachine(app), role: choice.preset.id, runsIn: choice.runsIn, useAsDefault: false, expectedRevision: cluster.revision });
+      const unit = result.data;
+      app.addAgent = null; app.store.indexes.units.set(unit.id, unit); app.store.selected.unitId = unit.id; app.store.selected.groupId = null;
+      if (app.unitList) await reloadList(app.unitList);
+      await loadStartReports(app); ensureMap(app).selection = new Set([unit.id]); app.pendingCenter = unit.id;
+      await loadInspector(app, unit.id);
+    } catch (error) { model.failed = actionText(language, error?.code); }
+    model.busy = false;
+    if (!app.disposed) repaint();
+  };
+  const actions = {
+    onToggle: field => { model.open = model.open === field ? null : field; model.query = ''; repaint(); },
+    onChoose: (field, value) => {
+      if (field === 'provider') { model.providerId = value; model.modelId = null; model.othersOpen = false; }
+      else if (field === 'model') model.modelId = value;
+      else if (field === 'effort') model.effort = value;
+      else if (field === 'role') { model.presetId = value; model.instructionsEdited = false; }
+      model.open = null; model.query = ''; model.failed = null; repaint();
+    },
+    onSearch: value => { model.query = value; repaint(); host.focus?.('[data-setup-search="' + model.open + '"]', value.length); },
+    onOthers: open => { model.othersOpen = open; repaint(); },
+    onInstructions: () => {}, onSignIn: () => host.openSettings('agents'), onSignInCancel: () => {}, onAddProvider: () => host.openSettings('agents'),
+    onAddFolder: async () => {
+      const pick = host.pickFolder;
+      if (typeof pick !== 'function') { host.openSettings('agents'); return; }
+      try { const folder = await pick(); if (typeof folder === 'string' && folder && !(model.folders ?? []).includes(folder)) { model.folders = [...(model.folders ?? []), folder]; model.foldersChanged = true; repaint(); } } catch (error) { model.failed = actionText(language, error?.code); repaint(); }
+    },
+    onLinkFolder: () => {}, onRemoveFolder: path => { model.folders = (model.folders ?? []).filter(item => item !== path); model.foldersChanged = true; repaint(); },
+    onCancel: close, onStart: create,
+  };
+  const card = renderSetupBlock(document, model, actions);
+  const title = card.querySelector?.('.ss-title');
+  if (title) title.textContent = text(language, 'p1NewAgent');
+  const ready = setupReady(model) && !model.busy;
+  card.append(element(document, 'div', { class: 'ss-acts' },
+    element(document, 'button', { type: 'button', class: 'o-btn', 'data-action': 'add-agent-cancel', text: startText(language, 'cancel'), onclick: close }),
+    element(document, 'button', { type: 'button', class: 'o-btn primary', 'data-action': 'add-agent-create', text: text(language, 'p1Create'), disabled: ready ? null : '', onclick: create })));
+  return card;
+}
+
+function addAgentExisting(app, cluster) {
+  const document = app.root.ownerDocument, language = app.language;
+  const units = (app.unitList?.catalog?.length ? app.unitList.catalog : [...app.store.indexes.units.values()])
+    .filter(unit => unit && !unit.removed && unit.role !== 'master' && unit.role !== 'overseer' && !unitCluster(app, unit));
+  const box = element(document, 'div', { class: 'aa-list', 'data-add-agent-existing': String(units.length) });
+  if (!units.length) box.append(element(document, 'p', { class: 'aa-empty', text: text(language, 'p1AddExistingNone') }));
+  for (const unit of units) {
+    box.append(element(document, 'div', { class: 'aa-row', 'data-add-agent-unit': unit.id },
+      element(document, 'span', { class: 'aa-ic', 'aria-hidden': 'true' }, icon(document, hierarchyIcon(unit))),
+      element(document, 'span', { class: 'aa-name' }, element(document, 'b', { text: unitDisplayName(unit) }), element(document, 'small', { text: clientLabel(unit.runsIn?.client, language) })),
+      element(document, 'button', { type: 'button', class: 'o-btn', 'data-action': 'add-agent-add', 'aria-label': text(language, 'p1Add') + ' ' + unitDisplayName(unit), onclick: () => { moveAgentsTo(app, [unit], cluster); } }, icon(document, 'plus'), element(document, 'span', { text: text(language, 'p1Add') }))));
+  }
+  return box;
 }
 
 function fitMapView(app) {
@@ -3180,6 +4451,39 @@ function fitMapView(app) {
 
 // An agent's Details tab, in separate sections: how it runs, the agent itself, its session, its tasks and what waits.
 // Only asks and tasks in review stay in the conversation; every other task is listed here.
+// The folders of an agent in its Details (board 5-3 to 5-5): add one with the desktop's picker, take one off, and Ask first. The routes are
+// R7 (`PATCH /units/:unitId/folders`, one folder at least) and the grant of Work automatically, as the Runs in picker uses them.
+function agentFoldersPanel(app, agent) {
+  const folders = Array.isArray(agent.folders) ? agent.folders.filter(item => typeof item === 'string' && item) : [];
+  const session = sessionForUnit(app, agent.id), live = Array.isArray(session?.folders) ? session.folders : null;
+  const cluster = unitCluster(app, agent), askFirst = Boolean(automaticGrant(app.startPermissions, agent));
+  const change = next => settle(app, `folders:${agent.id}`, startText(app.language, 'detailsFolders'), async () => {
+    const current = unitById(app, agent.id) ?? agent;
+    const result = await startSessionFolders(app.api, current, { machine: current.machine ?? startMachine(app), folders: next });
+    if (result?.data) app.store.indexes.units.set(agent.id, result.data);
+    await reloadList(app.unitList);
+    if (!app.disposed) renderShell(app);
+  });
+  return renderAgentFolders(app.root.ownerDocument, {
+    language: app.language, folders, note: foldersNote(app.language, live ? folders.filter(path => !live.includes(path)) : []),
+    askFirst, role: roleLabel(app.language, agent.role, agent.roleName), provider: clientLabel(agent.runsIn?.client, app.language), project: cluster ? displayName(cluster.title) : '',
+  }, {
+    onAdd: async () => {
+      const pick = sessionHost(app).pickFolder;
+      if (!pick) return;
+      let picked = null;
+      try { picked = await pick(); } catch { return; }
+      if (typeof picked === 'string' && picked && !folders.includes(picked)) change([...folders, picked]);
+    },
+    // The service keeps at least one folder, so the last one is not offered for removal.
+    onRemove: path => { if (folders.length > 1) change(folders.filter(item => item !== path)); },
+    onAskFirst: wanted => settle(app, `ask-first:${agent.id}`, startText(app.language, 'detailsAskFirst'), async () => {
+      await setAutomaticWork(app, agent, wanted);
+      await loadStartReports(app); if (!app.disposed) renderShell(app);
+    }),
+  });
+}
+
 function agentDetails(app, t, agent, review, panel) {
   const document = app.root.ownerDocument;
   const tabId = panel.querySelector?.('[data-action="session-details"]')?.getAttribute?.('id');
@@ -3190,6 +4494,7 @@ function agentDetails(app, t, agent, review, panel) {
     root.append(element(document, 'section', { class: 'details-section', 'data-details-section': key },
       element(document, 'h3', { class: 'details-section-title', text: startText(app.language, key) }), ...shown));
   };
+  root.append(agentFoldersPanel(app, agent));
   section('detailsRun', actionControls(app, t, agent));
   const facts = review.querySelector('[data-unit-facts]');
   facts?.remove();
@@ -3272,13 +4577,6 @@ function openUnitFromMenu(app, unit) {
   renderShell(app);
 }
 
-function openClusterFromMenu(app, cluster) {
-  openCluster(app, cluster.id);
-  selectGroup(app, cluster.id);
-  app.pendingClusterFlight = cluster.id;
-  renderShell(app);
-}
-
 // Selects the agent and opens the Details part of its inspector.
 function showUnitDetails(app, unit) {
   app.store.selected.unitId = unit.id;
@@ -3297,13 +4595,66 @@ function hierarchyMenu(app, event) {
   if (!target || app.tab !== 'hierarchy') return;
   event.preventDefault?.();
   const box = node.getBoundingClientRect?.(), keyboard = event.type === 'keydown' || (!event.clientX && !event.clientY);
-  openItemMenu(app, { ...target, source: 'hierarchy', x: keyboard && box ? box.left + 24 : event.clientX, y: keyboard && box ? box.bottom - 4 : event.clientY });
+  openItemMenu(app, { ...target, source: 'hierarchy', pointer: !keyboard, x: keyboard && box ? box.left + 24 : event.clientX, y: keyboard && box ? box.bottom - 4 : event.clientY });
 }
 
 // The members of a cluster are changed through its group route; the cluster route takes no members.
 async function setClusterMembers(app, cluster, members) {
   const operation = createOperation({ method: 'PATCH', path: '/groups/:groupId', params: { groupId: cluster.id }, body: { members, expectedRevision: cluster.revision } });
   return request(app.api, 'PATCH', operation.path, { operation });
+}
+
+// The card of a team the Overseer made (6-09a): the group it names, drawn from the app's own records, so what it shows is what the group is now.
+function teamCardFor(app, team) {
+  const group = app.store.indexes.groups.get(team.id);
+  if (!group || group.deleted) return null;
+  const document = app.root.ownerDocument;
+  return renderTeamCard(document, { language: app.language, group, units: roomUnits(app), iconFor: unit => icon(document, hierarchyIcon(unit)),
+    onOpen: unit => selectConversation(app, { kind: 'unit', id: unit.id, unit }) });
+}
+
+// "Use Codex": what the person would type to the Overseer, sent in their name (6-09b).
+function useClientInstead(app, thread, offer) {
+  const body = roomText(app.language, 'useClientAsk', { client: clientLabel(offer.client, app.language), missing: clientLabel(offer.missing, app.language) });
+  const key = `chat:${thread.chat.id}`;
+  postMessage(app.api, thread, { body }).then(() => { if (!app.disposed) renderShell(app); }).catch(error => noteAction(app, error, key));
+  renderShell(app);
+}
+
+// The lead of a group is set through its group route (7-3d); the group keeps its members and nobody's own lead changes (D9).
+async function setClusterLeader(app, cluster, leaderId) {
+  const operation = createOperation({ method: 'PATCH', path: '/groups/:groupId', params: { groupId: cluster.id }, body: { leaderId, expectedRevision: cluster.revision } });
+  return request(app.api, 'PATCH', operation.path, { operation });
+}
+
+async function changeRoomLead(app, group, unit) {
+  try {
+    await setClusterLeader(app, app.store.indexes.groups.get(group.id) ?? group, unit.id);
+    await refreshGroups(app);
+  } catch (error) { noteAction(app, error); }
+  renderShell(app);
+}
+
+// The × of a member row takes the agent out of the group chat, not out of ONEM1ND, and says so with an Undo that puts it back
+// with the lead it had (7-3d, 7-4d).
+async function removeRoomMember(app, group, unit) {
+  const current = app.store.indexes.groups.get(group.id) ?? group;
+  const before = { members: [...current.members], leaderId: current.leaderId ?? null };
+  try {
+    await setClusterMembers(app, current, before.members.filter(id => id !== unit.id));
+    await refreshGroups(app);
+    await refreshAfterMembership(app);
+  } catch (error) { noteAction(app, error); renderShell(app); return; }
+  showMapToast(app, roomText(app.language, 'memberLeft', { name: unitDisplayName(unit) }), async () => {
+    const now = app.store.indexes.groups.get(group.id) ?? current;
+    await setClusterMembers(app, now, before.members);
+    await refreshGroups(app);
+    const restored = app.store.indexes.groups.get(group.id) ?? now;
+    if (before.leaderId && restored.leaderId !== before.leaderId) await setClusterLeader(app, restored, before.leaderId);
+    await refreshGroups(app);
+    await refreshAfterMembership(app);
+  });
+  renderShell(app);
 }
 
 async function refreshAfterMembership(app) {
@@ -3339,24 +4690,102 @@ function openMoveAgents(app, units) {
   }, async form => {
     const target = app.store.indexes.groups.get(fieldValue(form, 'clusterId'));
     if (!target) return false;
-    const cluster = displayName(target.title);
-    // The form closes at once; the move runs in the background, in Activity.
-    app.queue.add({ label: one ? text(app.language, 'jobMove', { name, cluster }) : text(app.language, 'jobMoveMany', { count: ids.length, cluster }), kind: 'move',
-      run: async () => {
-        const into = app.store.indexes.groups.get(target.id) ?? target, arriving = ids.filter(id => !into.members.includes(id));
-        if (arriving.length) await setClusterMembers(app, into, [...into.members, ...arriving]);
-        await loadStartReports(app);
-        // Each cluster the agents leave is written once, with all of the agents that were in it.
-        const leaving = new Map();
-        homes.forEach((home, index) => { if (home && home !== target.id) leaving.set(home, [...(leaving.get(home) ?? []), ids[index]]); });
-        for (const [home, gone] of leaving) {
-          const old = app.store.indexes.groups.get(home);
-          if (old?.members.some(id => gone.includes(id))) await setClusterMembers(app, old, old.members.filter(id => !gone.includes(id)));
-        }
-      },
-      onDone: () => refreshAfterMembership(app) });
+    moveAgentsTo(app, units, target);
     return true;
   }, 'move-agent');
+}
+
+// One destination for every agent, and one background job to move them (in Activity). The cluster that already holds them is not offered.
+function moveAgentsTo(app, units, target) {
+  const homes = units.map(unit => unitCluster(app, unit)?.id ?? null);
+  const ids = units.map(unit => unit.id), one = units.length === 1, name = unitDisplayName(units[0]);
+  const cluster = displayName(target.title);
+  app.queue.add({ label: one ? text(app.language, 'jobMove', { name, cluster }) : text(app.language, 'jobMoveMany', { count: ids.length, cluster }), kind: 'move',
+    run: async () => {
+      const into = app.store.indexes.groups.get(target.id) ?? target, arriving = ids.filter(id => !into.members.includes(id));
+      if (arriving.length) await setClusterMembers(app, into, [...into.members, ...arriving]);
+      await loadStartReports(app);
+      // Each cluster the agents leave is written once, with all of the agents that were in it.
+      const leaving = new Map();
+      homes.forEach((home, index) => { if (home && home !== target.id) leaving.set(home, [...(leaving.get(home) ?? []), ids[index]]); });
+      for (const [home, gone] of leaving) {
+        const old = app.store.indexes.groups.get(home);
+        if (old?.members.some(id => gone.includes(id))) await setClusterMembers(app, old, old.members.filter(id => !gone.includes(id)));
+      }
+    },
+    onDone: () => refreshAfterMembership(app) });
+}
+
+// The projects an agent can move to, as a menu beside its card's menu (board 6-05b).
+function openMoveMenu(app, units, at) {
+  const homes = new Set(units.map(unit => unitCluster(app, unit)?.id ?? null)), shared = homes.size === 1 ? [...homes][0] : null;
+  const choices = [...app.store.indexes.groups.values()].filter(group => !group.deleted && group.id !== shared);
+  if (!choices.length) return;
+  openFinalMenu(app, { x: at.x, y: at.y, label: startText(app.language, 'moveTo'), items: choices.map(group => ({ id: `move-to-${group.id}`, label: displayName(group.title), glyph: 'folder', run: () => moveAgentsTo(app, units, group) })) });
+}
+
+// The one way the app opens a menu, so every menu has the canvas menu's look (board 6-02a): the board's marks (an item that names a
+// `path` has it drawn in place of its glyph, `more` adds the arrow of a submenu), 4 px in and between the entries, entries 36 px high
+// (final-map.css, `data-canvas-menu`), and no entry filled. Opened with the pointer (`spec.pointer`, else the last input the window
+// saw), the menu holds the focus itself, so no entry shows the focus fill until the keyboard moves into it.
+function openFinalMenu(app, spec) {
+  const document = app.root.ownerDocument;
+  // A conversation menu left beside its Move list (openConversationMove) goes when another menu opens.
+  for (const stale of [...(document.querySelectorAll?.('[data-menu-parent]') ?? [])]) stale.remove();
+  const pointer = spec.pointer ?? app.inputMode === 'pointer';
+  const opened = openContextMenu(document, { ...spec, pointer, items: spec.items.map(item => ({ ...item, primary: false, glyph: item.glyph ?? (item.path ? 'close' : undefined) })) });
+  opened?.menu?.setAttribute?.('data-canvas-menu', 'true');
+  for (const item of spec.items) {
+    const entry = opened?.menu?.querySelector?.(`[data-action="context-${item.id}"]`);
+    if (item.path) entry?.querySelector?.('path')?.setAttribute('d', item.path);
+    if (item.more && entry) entry.append(pathIcon(document, MENU_PATHS.right));
+    // A check at the end of an entry marks the one that is current (board 4-11c).
+    if (item.check && entry) { entry.setAttribute('aria-checked', 'true'); entry.append(pathIcon(document, MENU_PATHS.check)); }
+  }
+  return opened;
+}
+
+// The project's name edited where it stands (board 6-03b). The Map draws the head; this puts an input over the name after each drawing.
+function beginProjectEdit(app, cluster) {
+  if (app.layout === 'phone') return;
+  if (app.mode === 'map' && app.root.querySelector?.(`[data-project-title="${cluster.id}"]`)) { app.projectEdit = { id: cluster.id, value: String(cluster.title ?? '') }; renderShell(app); return; }
+  renameCluster(app, cluster);
+}
+
+function placeProjectEdit(app) {
+  const edit = app.projectEdit;
+  if (!edit) return;
+  const title = app.root.querySelector?.(`[data-project-title="${edit.id}"]`), head = title?.parent ?? title?.parentNode;
+  if (!title || !head) { app.projectEdit = null; return; }
+  if (head.querySelector?.('[data-project-rename]')) return;
+  const document = app.root.ownerDocument;
+  const input = element(document, 'input', { type: 'text', class: 'canvas-project-input', 'data-project-rename': edit.id, 'aria-label': text(app.language, 'p1ProjectRename'), autocomplete: 'off' });
+  input.value = edit.value;
+  input.addEventListener('input', () => { edit.value = input.value; });
+  input.addEventListener('keydown', event => {
+    event.stopPropagation?.();
+    if (event.key === 'Enter') { event.preventDefault?.(); commitProjectEdit(app, edit.id); }
+    else if (event.key === 'Escape') { event.preventDefault?.(); app.projectEdit = null; renderShell(app); }
+  });
+  input.addEventListener('blur', () => commitProjectEdit(app, edit.id));
+  title.style.display = 'none';
+  head.insertBefore(input, title);
+  input.focus?.(); input.select?.();
+}
+
+async function commitProjectEdit(app, id) {
+  const edit = app.projectEdit;
+  if (!edit || edit.id !== id) return;
+  app.projectEdit = null;
+  const cluster = app.store.indexes.groups.get(id), title = String(edit.value ?? '').trim();
+  if (cluster && title && title !== cluster.title) {
+    try {
+      const operation = createOperation({ method: 'PATCH', path: '/clusters/:clusterId', params: { clusterId: id }, body: { title, machine: startMachine(app), expectedRevision: cluster.revision } });
+      await request(app.api, 'PATCH', operation.path, { operation });
+      await loadStartReports(app);
+    } catch (error) { noteAction(app, error); }
+  }
+  if (!app.disposed) renderShell(app);
 }
 
 // The agent stays, with its chat; it only leaves the cluster, so the Map stops drawing it until it is moved to one.
@@ -3365,21 +4794,76 @@ function detachAgent(app, unit, cluster) {
   const dialog = showDialog(app.root.ownerDocument, {
     title: t('detachTitle', { name, cluster: displayName(cluster.title) }), body: t('detachBody'), confirm: t('detachConfirm'), cancel: text(app.language, 'cancel'), retry: text(app.language, 'retry'),
     // The dialog closes at once; the change runs in the background, in Activity.
-    onConfirm: () => { app.queue.add({ label: text(app.language, 'jobDetach', { name, cluster: displayName(cluster.title) }), kind: 'detach',
-      run: async () => {
-        const fresh = app.store.indexes.groups.get(cluster.id) ?? cluster;
-        await setClusterMembers(app, fresh, fresh.members.filter(id => id !== unit.id));
-      },
-      onDone: async () => {
-        await refreshAfterMembership(app);
-        showMapToast(app, t('detached', { name, cluster: displayName(cluster.title) }), async () => {
-          const current = app.store.indexes.groups.get(cluster.id);
-          if (current && !current.members.includes(unit.id)) await setClusterMembers(app, current, [...current.members, unit.id]);
-          await refreshAfterMembership(app);
-        });
-      } }); },
+    onConfirm: () => { takeOutAgent(app, unit, cluster); },
   });
   dialog.setAttribute('data-form', 'detach-agent');
+}
+
+// The agent leaves its project and keeps its chat, in the background, in Activity; the toast offers Undo. "No project" in the Move list
+// (board 4-11c) asks nothing first: the move list is the question, and Undo is the way back.
+function takeOutAgent(app, unit, cluster) {
+  const t = (key, values) => startText(app.language, key, values), name = unitDisplayName(unit);
+  return app.queue.add({ label: text(app.language, 'jobDetach', { name, cluster: displayName(cluster.title) }), kind: 'detach',
+    run: async () => {
+      const fresh = app.store.indexes.groups.get(cluster.id) ?? cluster;
+      await setClusterMembers(app, fresh, fresh.members.filter(id => id !== unit.id));
+    },
+    onDone: async () => {
+      await refreshAfterMembership(app);
+      showMapToast(app, t('detached', { name, cluster: displayName(cluster.title) }), async () => {
+        const current = app.store.indexes.groups.get(cluster.id);
+        if (current && !current.members.includes(unit.id)) await setClusterMembers(app, current, [...current.members, unit.id]);
+        await refreshAfterMembership(app);
+      });
+    } });
+}
+
+// A question the canvas asks before it changes something that is not undone by dragging: resolved with the answer.
+// The one modal of the notices base: only what cannot be undone asks first (B21c, board frame 13.9).
+function confirmModal(document, spec) {
+  return confirmIrreversible(document, showDialog, { ...spec, irreversible: true });
+}
+
+function confirmCanvas(app, { title, body, confirm }) {
+  return new Promise(resolve => {
+    const dialog = showDialog(app.root.ownerDocument, { title, body, confirm, cancel: text(app.language, 'cancel'), onConfirm: () => resolve(true) });
+    dialog.addEventListener('close', () => resolve(false));
+  });
+}
+
+// What an agent's card menu keeps from the old Map menu: its name, its details and its session.
+function canvasUnitItems(app, card) {
+  const unit = unitById(app, card.id);
+  if (!unit || unit.role === 'master' || unit.removed) return [];
+  const caps = app.store.capabilities ?? [], t = (key, values) => startText(app.language, key, values), items = [];
+  // The board's card menu (6-05a): Open (the canvas's own), Stop, Rename, Details, Move, Take out, Delete (the canvas's own).
+  if (unit.sessionIds?.length) { if (caps.includes('session.stop')) items.push({ id: 'stop', label: text(app.language, 'p1Stop'), path: MENU_PATHS.stop, run: () => confirmStop(app, unit.sessionIds[0], unit) }); }
+  else if (caps.includes('session.start')) items.push({ id: 'start', label: text(app.language, 'startSession'), run: () => openSessionForm(app, unit) });
+  if (caps.includes('unit.create') && unit.revision) items.push({ id: 'rename', label: t('menuRename'), path: MENU_PATHS.edit, run: () => beginAlias(app, unit.id) });
+  items.push({ id: 'details', label: text(app.language, 'p1Details'), path: MENU_PATHS.info, run: () => showUnitDetails(app, unit) });
+  const home = unitCluster(app, unit);
+  if (caps.includes('chat.manage') && [...app.store.indexes.groups.values()].some(group => !group.deleted && group.id !== home?.id)) {
+    items.push({ id: 'move', label: t('menuMove'), path: MENU_PATHS.move, more: true, run: () => {
+      const box = app.root.querySelector?.(`[data-card-ref="${card.ref}"]`)?.getBoundingClientRect?.();
+      openMoveMenu(app, [unit], { x: box ? box.right + 8 : 0, y: box ? box.top + 40 : 0 });
+    } });
+  }
+  if (caps.includes('chat.manage') && home) items.push({ id: 'take-out', label: t('menuRemove'), path: MENU_PATHS.stop, run: () => detachAgent(app, unit, home) });
+  return items;}
+
+// Deleting a board removes the document, its comments and its attachments; it asks first and offers Undo, as an agent does.
+function confirmDeleteBoard(app, card) {
+  const name = card.title || card.resourceId;
+  const dialog = confirmModal(app.root.ownerDocument, { title: `${text(app.language, 'delete')}: ${name}`, body: text(app.language, 'canvasDeleteBoardBody'),
+    confirm: text(app.language, 'delete'), cancel: text(app.language, 'cancel'),
+    onConfirm: async () => {
+      const detail = (await request(app.api, 'GET', '/editors/:resourceId', { params: { resourceId: card.resourceId } })).data;
+      const result = await deleteBoard(app.api, card.resourceId, detail);
+      if (result.data?.changeId) showMapToast(app, name, () => enqueueUndo(app, name, [result.data.changeId], null));
+      await loadResource(app.store, app.api, '/canvas', 'canvas').catch(() => {});
+      renderShell(app);
+    } });
+  dialog.setAttribute('data-delete-board', card.resourceId);
 }
 
 function ensureMap(app) {
@@ -3419,9 +4903,9 @@ function ensureMap(app) {
     if (unit) return selectConversation(app, { unit });
     renderShell(app);
   };
-  app.mapState.layerAbove = () => Boolean(app.phonePanelOpen || app.queuePanelOpen);
+  app.mapState.layerAbove = () => Boolean(app.queuePanelOpen);
   app.mapState.onContextMenu = (target) => openItemMenu(app, { ...target, source: 'map' });
-  app.mapState.onPersonalGroup = (id) => { app.hierarchySelection?.clear(); selectGroup(app, id); };
+  app.mapState.onPersonalGroup = (id) => { app.hierarchySelection?.clear(); const group = app.store.indexes.groups.get(id); if (group && !group.deleted) openProject(app, group); else selectGroup(app, id); };
   app.mapState.onOpenCluster = (id) => openCluster(app, id);
   app.mapState.onRename = (id) => beginAlias(app, id);
   app.mapState.onConnect = (pending) => confirmConnection(app, pending.source, [pending.target]);
@@ -3434,6 +4918,35 @@ function ensureMap(app) {
     if (group && !group.deleted) removeStartCluster(app, group);
   };
   app.mapState.onGroupConnect = (pending, point) => chooseSelectionLead(app, null, point);
+  // Open and Message from a card's tools show the conversation and leave the canvas selection, the draft and the scroll as they are.
+  app.mapState.onOpen = (id) => {
+    const unit = unitById(app, id);
+    if (!unit) return;
+    app.keepMapSelection = new Set(app.mapState.selection);
+    try { selectConversation(app, { unit }); } finally { app.keepMapSelection = null; }
+  };
+  app.mapState.onMessage = (id) => {
+    app.mapState.onOpen(id);
+    const view = app.root.ownerDocument.defaultView;
+    let tries = 0;
+    const focus = () => { const field = app.root.querySelector?.('[data-composer]'); if (field) field.focus?.(); else if ((tries += 1) < 20 && !app.disposed) view?.setTimeout(focus, 50); };
+    view?.setTimeout(focus, 0);
+  };
+  app.mapState.onNewConversation = ({ position }) => openNewConversation(app, { position });
+  // Move in the bar of a pick, Add agent of a project, and the project's name edited where it stands (board 6-03b, 6-04, 7-2c).
+  app.mapState.onMoveAgents = (ids) => { const units = ids.map(id => unitById(app, id)).filter(unit => unit && unit.role !== 'master' && !unit.removed); if (units.length) openMoveAgents(app, units); };
+  app.mapState.onAddAgent = (id) => { const group = app.store.indexes.groups.get(id); if (group && !group.deleted) openAddAgent(app, group); };
+  app.mapState.openMenu = (spec) => openContextMenu(app.root.ownerDocument, spec);
+  app.mapState.confirm = (spec) => confirmCanvas(app, spec);
+  app.mapState.extraCardItems = (card) => canvasUnitItems(app, card);
+  app.mapState.extraCanvasItems = () => {
+    const caps = app.store.capabilities ?? [], items = [];
+    if (caps.includes('unit.create') && !overseerExists(app)) items.push({ id: 'create-overseer', glyph: 'crown', accessibleLabel: startText(app.language, 'createOverseer'), label: startText(app.language, 'menuOverseer'), run: () => createOverseer(app) });
+    // The menu item disappears when it runs; the canvas becomes the control a dialog returns focus to.
+    if (caps.includes('chat.manage')) items.push({ id: 'new-cluster', glyph: 'plus', accessibleLabel: startText(app.language, 'menuNewClusterFull'), label: startText(app.language, 'menuNewCluster'), run: () => { app.root.querySelector?.("[data-action='canvas']")?.focus?.(); return openStartCluster(app); } });
+    return items;
+  };
+  app.mapState.onDeleteResource = ({ kind, card }) => { if (kind === 'board') confirmDeleteBoard(app, card); };
   app.mapState.onGroupMessage = (ids) => {
     settle(app, "group-chat", text(app.language, "loadingConversation"), async (record) => {
       const result = await openGroupChat(app.api, ids, undefined, record.operation);
@@ -3442,6 +4955,9 @@ function ensureMap(app) {
       app.store.selected.groupId = null;
       app.store.selected.chatId = result.data.id;
       await showChat(app, result.data);
+      // The group opens with its name ready to type over (board 7-2d): Enter keeps it, Escape leaves the name as it is.
+      app.groupNameEdit = { chatId: result.data.id, value: displayName(result.data.title) || '' };
+      if (!app.disposed) renderShell(app);
     });
   };
   return app.mapState;
@@ -3576,7 +5092,7 @@ function collectionRows(app, t, list) {
     const heading = (labelKey) => rows.push({ id: `heading:${labelKey}`, kind: "heading", depth: 0, text: t(labelKey), pos: rows.length + 1, setsize: list.items.length });
     const chatRow = (chat) => {
       const last = chat.lastMessage;
-      const body = String(last?.body || last?.subject || "").replace(/\s+/g, " ").trim();
+      const body = previewLine(last);
       const preview = !last ? t("noMessagesTitle") : body ? `${messageSender(app, last)}: ${body}` : "";
       const when = formatRecent(app.language, last?.timestamp || last?.date || "", app.api.now());
       const unread = Number(chat.unread) > 0 ? formatNumber(app.language, chat.unread) : "";
@@ -3633,11 +5149,30 @@ function statusKey(status) {
   return "statusUnknown";
 }
 
+// Settings shows one block at a time, the one of the chosen tab (board dv-kit.mjs:203-209). Content is a card in Advanced; Projects is gone,
+// so its old address still opens Advanced.
+function moveSettingsView(app, id) {
+  const disclosure = id === "content" ? app.root.querySelector('[data-disclosure="settings-content"]') : null;
+  const selected = id === "content" || id === "projects" ? "advanced" : id === "permissions" ? "agents" : id;
+  if (disclosure) { disclosure.open = true; disclosure.setAttribute("open", ""); }
+  const list = app.root.querySelector(".settings-scroll");
+  const section = list?.querySelector(`[data-settings-section="${selected}"]`);
+  if (!section) return;
+  for (const block of list.querySelectorAll("[data-settings-section]")) {
+    if (block === section) block.removeAttribute("hidden");
+    else block.setAttribute("hidden", "");
+  }
+  for (const button of app.root.querySelectorAll("[data-settings-tab]")) {
+    if (button.getAttribute("data-settings-tab") === selected) button.setAttribute("aria-current", "location");
+    else button.removeAttribute("aria-current");
+  }
+  list.scrollTop = 0;
+  if (disclosure) disclosure.scrollIntoView?.({ block: "start" });
+}
+
 function settingsSurface(app, document, t) {
-  const home = homeState(app);
   const state = settingsState(app);
-  // Permissions is no tab: a saved or requested one opens Agents with that disclosure open.
-  if (state.tab === "permissions") { state.tab = "agents"; (inputDrafts(app).disclosures ??= new Map()).set("settings-permissions", true); }
+  // Permissions is a page inside Agents (B21c): a saved or requested one opens that page, with Agents chosen above it.
   if (!state.loaded && !state.loading && !state.error) loadSettingsSections(app);
   const info = state.info ?? (state.machine === state.localMachine ? app.store.settings ?? {} : { service: { machine: state.machine, state: "unknown" } });
   if (!app.settingsSync && !app.settingsSyncLoading) {
@@ -3653,7 +5188,16 @@ function settingsSurface(app, document, t) {
     });
   }
   const issues = (app.store.view?.issues ?? app.unitList?.issues ?? []).map((issue) => ({ code: issue.code, path: issue.path, message: issue.message }));
+  const account = app.settingsAccount ??= createSettingsAccount({
+    api: app.api, openUrl: url => document.defaultView?.open?.(url, "_blank", "noopener,noreferrer"),
+    changed: () => { if (!app.disposed && app.mode === "settings") renderShell(app); },
+    active: () => !app.disposed && app.mode === "settings" && app.layout !== "phone" && app.store.capabilities.includes("home.manage"),
+    language: () => app.language,
+  });
+  account.resume();
   const panel = renderSettings(document, {
+    canManageAccount: app.store.capabilities.includes("home.manage"),
+    account: account.model, overseer: overseerUnit(app),
     tab: state.tab,
     machine: state.machine,
     localMachine: state.localMachine,
@@ -3676,9 +5220,6 @@ function settingsSurface(app, document, t) {
     settings: info.settings,
     revision: info.revision,
     service: info.service,
-    home: home.home,
-    grant: home.grant,
-    selected: home.selected ?? 0,
     issues,
     issuesOpen: state.issuesOpen === true,
     projectQuery: state.projectQuery ?? "",
@@ -3696,15 +5237,30 @@ function settingsSurface(app, document, t) {
     lookFile: app.lookFile ?? "",
     lookDuplicate: app.lookDuplicate ? app.lookDuplicate.name : "",
     canWrite: app.store.capabilities.includes("settings.write"),
-    canManage: app.store.capabilities.includes("home.manage"),
     canRevoke: app.store.capabilities.includes("grant.revoke"),
+    // Each agent of a standing permission, as its conversation names it (B21c).
+    devices: devicesModel(app, info),
+    unitInfo: id => {
+      const unit = unitById(app, id);
+      if (!unit) return { name: readableIdentity(id, text(app.language, "person")), sub: "" };
+      const place = displayName(app.store.indexes.groups.get(unit.clusterId)?.title ?? (unit.scope?.kind === "project" ? unit.scope.name : ""));
+      const client = unit.runsIn?.client ? clientLabel(unit.runsIn.client, app.language) : "";
+      const sub = [client, place ? (app.language === "es" ? "trabaja en " + place : "works in " + place) : "", unit.machine && unit.machine !== app.store.view?.mind?.machine ? (app.language === "es" ? "en " : "on ") + unit.machine : ""].filter(Boolean).join(", ");
+      return { name: unitDisplayName(unit), sub, icon: unit.role === "overseer" ? "crown" : "executor" };
+    },
     now: Date.now(),
   }, t, {
-    onTab: (tab) => {
-      state.tab = tab; state.machineMenu = false;
-      if (tab !== "general") clearGrant(home);
-      renderShell(app);
-      app.root.querySelector(`[data-settings-tab="${tab}"]`)?.focus();
+    devices: devicesActions(app),
+    onAccountAction: (action, value) => account.act(action, value),
+    onOverseerAgent: () => { const unit = overseerUnit(app); if (unit) openUnitRunsIn(app, unit).catch(error => noteAction(app, error)); },
+    onProviderSignIn: client => settingsMutation(app, "POST", "/settings/accounts/sign-in", { client }),
+    onTab: tab => {
+      const redraw = tab === "permissions" || state.tab === "permissions" || state.machineMenu || app.devicesUi?.menu || app.devicesUi?.addOpen;
+      state.tab = tab;
+      closePageMenus(app);
+      if (redraw) { state.scrollTo = tab; renderShell(app); }
+      else moveSettingsView(app, tab);
+      if (tab === "permissions") app.root.querySelector('[data-action="settings-back-agents"]')?.focus();
     },
     onMachineMenu: (open) => {
       state.machineMenu = typeof open === "boolean" ? open : !state.machineMenu;
@@ -3766,29 +5322,120 @@ function settingsSurface(app, document, t) {
     onReplaceLook: () => replaceDuplicateLook(app),
     onKeepLook: () => { app.lookDuplicate = null; renderShell(app); },
     onLanguage: (language) => chooseSetting(app, { language }),
-    onOpen: (raw, replacing) => beginHome(app, raw, replacing),
-    onClose: () => endHome(app),
-    onSelect: (index) => {
-      home.selected = index;
-      renderShell(app);
-    },
-    onDismissHome: () => {
-      clearGrant(home); home.phoneDialogFocused = false; renderShell(app);
-      app.root.querySelector("[data-action='replace-home']")?.focus();
-    },
   });
   for (const node of panel.querySelectorAll("[data-disclosure]")) trackDisclosure(app, node, node.getAttribute("data-disclosure"));
-  if (outcomeVisible(app) && app.actionScope === "settings") panel.append(element(document, "p", {
-    class: "settings-toast", "data-settings-toast": "true", "data-action-note": "true", text: app.actionNote,
-  }));
-  if (app.mapToast) panel.append(mapToast(app, t));
   return panel;
+}
+
+// ---- Folder and devices (B21e, board row 15): the list read from the service while its tab is open, its menus, Add a device, the
+// pairing of a phone, taking over as host and putting a device out.
+function devicesState(app) {
+  return app.devicesUi ??= { data: null, loading: null, menu: null, addOpen: false, renaming: null, hint: false, timer: null };
+}
+
+function loadDevices(app) {
+  const ui = devicesState(app);
+  if (ui.loading || app.disposed) return ui.loading;
+  ui.loading = request(app.api, "GET", "/devices").then(result => { ui.data = result.data; ui.error = null; })
+    .catch(error => { ui.error = error; })
+    .finally(() => { ui.loading = null; if (!app.disposed && app.mode === "settings" && !ui.renaming) renderShell(app); });
+  return ui.loading;
+}
+
+function stopDevicePolling(ui) { clearInterval(ui.timer); ui.timer = null; }
+
+async function devicesWrite(app, key, method, path, params, body, after) {
+  const ui = devicesState(app);
+  try {
+    await settle(app, key, text(app.language, "working"), async () => {
+      const operation = createOperation({ method, path, params, body });
+      const result = await request(app.api, method, path, { operation });
+      await after?.(result);
+    });
+  } catch (error) { noteAction(app, error); }
+  ui.menu = null; ui.addOpen = false;
+  await loadDevices(app);
+}
+
+function devicesModel(app, info) {
+  const ui = devicesState(app);
+  if (app.mode !== "settings") { stopDevicePolling(ui); return null; }
+  if (!ui.data && !ui.loading && !ui.error) loadDevices(app);
+  // While the tab is open the list follows the devices: a request that arrives, a computer that comes back, a phone let in.
+  if (!ui.timer) {
+    ui.timer = setInterval(() => {
+      if (app.disposed || app.mode !== "settings") { stopDevicePolling(ui); return; }
+      if (!ui.renaming && !ui.menu) { loadDevices(app); loadAsks(app); }
+    }, 5000);
+    ui.timer.unref?.();
+  }
+  if (!ui.data) return null;
+  const document = app.root.ownerDocument, pairing = ui.data.pairing;
+  let qr = null;
+  if (pairing?.open && pairing.addresses?.[0]) { try { qr = renderQr(document, encodeHomeQr(pairing.addresses[0]), deviceText(app.language, "pairTitle")); } catch { qr = null; } }
+  const waiting = (app.asks?.items ?? []).filter(item => (item.kind === "join" || item.kind === "phone") && item.state === "pending")
+    .map(item => renderJoinAsk(document, item, { language: app.language, machine: ui.data.self ?? "", busy: activityPending(app, `ask:${item.id}`),
+      onAnswer: decision => item.kind === "phone" ? answerPhoneAsk(app, item, decision) : answerJoin(app, item, decision).then(() => loadDevices(app)) }));
+  const items = settingsDevices(ui.data.items, app.settingsAccount?.model.status);
+  return { language: app.language, now: app.api.now?.() ?? Date.now(), folder: app.selectedFolder || info?.locations?.mind || "", items,
+    canManage: app.store.capabilities.includes("home.manage"), pairing, qr, addOpen: ui.addOpen, menu: ui.menu, renaming: ui.renaming, computerHint: ui.hint, waiting };
+}
+
+function devicesActions(app) {
+  const ui = devicesState(app), repaint = () => renderShell(app);
+  const focusMore = id => app.root.querySelector(`[data-device-more="${id}"]`)?.focus?.();
+  const openPairing = () => devicesWrite(app, "devices:pairing", "POST", "/devices/pairing", {}, { open: true });
+  return {
+    onAdd: open => { ui.addOpen = open; ui.menu = null; repaint(); if (open) app.root.querySelector("[data-add-kind]")?.focus?.(); },
+    onAddKind: kind => {
+      ui.addOpen = false;
+      if (kind === "phone") return openPairing();
+      ui.hint = true; repaint();
+    },
+    onCloseHint: () => { ui.hint = false; repaint(); },
+    onCancelPairing: () => devicesWrite(app, "devices:pairing", "POST", "/devices/pairing", {}, { open: false }),
+    onMenu: id => { const was = ui.menu; ui.menu = id; ui.addOpen = false; repaint(); if (id) app.root.querySelector(`[data-device-menu="${id}"] button:not([disabled])`)?.focus?.(); else focusMore(was); },
+    onMenuItem: (item, id) => {
+      const was = ui.menu; ui.menu = null;
+      if (!id) { repaint(); focusMore(was); return; }
+      if (id === "rename") { ui.renaming = item.id; repaint(); const input = app.root.querySelector(`[data-device-rename="${item.id}"]`); input?.focus?.(); input?.select?.(); return; }
+      if (id === "put-out" || id === "end") {
+        repaint();
+        const spec = putOutSpec(app.language, item);
+        confirmIrreversible(app.root.ownerDocument, showDialog, { ...spec, retry: text(app.language, "retry"),
+          onConfirm: async () => devicesWrite(app, `devices:put-out:${item.id}`, "POST", "/devices/:deviceId/put-out", { deviceId: item.id }, {},
+            () => showMapToast(app, deviceText(app.language, item.kind === "phone" ? "accessEnded" : "putOutDone", { name: item.name }), null)) });
+        return;
+      }
+      repaint();
+    },
+    onRename: (item, value) => {
+      if (ui.renaming !== item.id) return;
+      ui.renaming = null;
+      const name = value === null ? null : String(value).trim();
+      if (name === null || !name || name === item.name) { repaint(); focusMore(item.id); return; }
+      devicesWrite(app, `devices:rename:${item.id}`, "PATCH", "/devices/:deviceId", { deviceId: item.id }, { name: name === item.machine ? null : name },
+        () => showMapToast(app, deviceText(app.language, "renamed", { name }), null));
+    },
+    onAction: (item, id) => {
+      if (id === "pair-again") return openPairing();
+      if (id === "host-here") {
+        const others = (ui.data?.items ?? []).filter(other => other.id !== item.id && (other.kind === "phone" ? other.state === "connected" : other.state === "online")).map(other => other.name);
+        return devicesWrite(app, "devices:host", "POST", "/relan", {}, { action: "host" }, () => {
+          const words = hostTakenToast(app.language, { machine: item.name, others });
+          showMapToast(app, words.title, null, null, words.detail);
+          loadAsks(app);
+        });
+      }
+    },
+    onChangeFolder: () => chooseOpeningFolder(app),
+  };
 }
 
 function settingsState(app) {
   if (!app.settingsState) {
     const localMachine = app.store.settings?.selectedMachine ?? app.store.settings?.service?.machine ?? app.store.view?.mind?.machine ?? "";
-    app.settingsState = { tab: "general", machine: localMachine, localMachine, loaded: false, loading: false, ticket: 0 };
+    app.settingsState = { tab: "account", machine: localMachine, localMachine, loaded: false, loading: false, ticket: 0 };
   }
   return app.settingsState;
 }
@@ -3890,28 +5537,172 @@ function showServiceDetails(app) {
   if (app.recoveryError) dialog.append(element(document, 'p', { text: String(app.recoveryError.code ?? 'service_unavailable').replace(/[^a-z0-9_]/gi, '') }));
 }
 
+// The lasting condition (B21c, board frames 13.2 to 13.4), one at a time in the order service, no connection, host computer away. It is
+// drawn from the conditions on every drawing, so it leaves by itself, and since the final board it is a floating notice (paintServiceBanner).
+export function bannerConditions(app) {
+  const conditions = {}, stream = app.store.stream, busy = Boolean(app.recoveryPending);
+  const machine = app.store.settings?.service?.machine ?? app.store.view?.mind?.machine ?? '';
+  if (app.serviceStopped || app.recoveryError || ['connecting', 'reconnecting', 'error'].includes(stream?.state)) {
+    const stopped = app.serviceStopped === true, error = Boolean(stopped || stream?.state === 'error' || app.recoveryError);
+    const variant = stopped ? 'stopped' : error ? 'unavailable' : 'reconnecting';
+    const actions = [];
+    if (error) actions.push({ id: 'service-details', label: recoveryText(app, 'details'), disabled: busy, run: () => showServiceDetails(app) });
+    if (stopped) actions.push({ id: 'recover-service', label: recoveryText(app, 'restart'), primary: true, disabled: busy, run: () => app.recovery ? recoverSession(app) : showServiceDetails(app) });
+    else actions.push({ id: 'retry-service', label: recoveryText(app, 'retry'), disabled: busy, run: () => app.recovery && !app.api.token ? recoverSession(app) : startServiceStream(app) });
+    conditions.service = { tone: error ? 'error' : '', busy: !error, icon: 'power', title: recoveryText(app, variant + 'Title', { machine }), detail: recoveryText(app, variant + 'Detail'),
+      actions, attributes: { 'data-service-banner': variant }, copyAttributes: { 'data-service-copy': 'true' } };
+  }
+  if (app.offlineSince) conditions.offline = { icon: 'nowifi', title: noticeText(app.language, 'offlineTitle', { time: formatClock(app.language, app.offlineSince) }),
+    detail: noticeText(app.language, 'offlineDetail'), actions: [{ id: 'retry-online', label: noticeText(app.language, 'retryNow'), run: () => { checkOnline(app); startServiceStream(app); } }] };
+  const away = app.asks?.network?.away;
+  // Discovery can change while an idle desktop receives no ask or view events.
+  if (app.layout === 'desktop' && app.asks?.entry?.paired && !app.hostBannerTimer) {
+    let ticket = app.asksTicket, reading = false;
+    app.hostBannerTimer = setInterval(() => {
+      if (app.disposed || app.layout !== 'desktop' || !app.asks?.entry?.paired) {
+        clearInterval(app.hostBannerTimer); app.hostBannerTimer = null; return;
+      }
+      if (!reading && (app.asks.network?.away || app.asks.network?.host !== app.asks.entry.machine) && ticket === app.asksTicket) {
+        reading = true; loadAsks(app).finally(() => { reading = false; });
+      }
+      ticket = app.asksTicket;
+    }, 5000);
+    app.hostBannerTimer.unref?.();
+  }
+  if (app.asks?.entry?.entry?.unconfirmedHost) conditions.host = {
+    tone: 'warning', icon: 'alert', title: app.language === 'es' ? 'No se detecta la anfitriona' : 'No host detected',
+    actions: [{ id: 'become-host', primary: true, label: deviceText(app.language, 'hostHere'),
+      run: async () => { try { await perform(app.api, { method: 'POST', path: '/relan', body: { action: 'host', choice: 'takeover' } }); await loadAsks(app); } catch (error) { noteAction(app, error); } } }],
+  };
+  else if (away?.host) conditions.host = { icon: 'computer', title: away.since ? noticeText(app.language, 'hostTitle', { host: away.host, time: formatClock(app.language, Date.parse(away.since)) }) : noticeText(app.language, 'hostTitleNow', { host: away.host }),
+    detail: noticeText(app.language, 'hostDetail', { host: away.host }), actions: [{ id: 'host-here', label: noticeText(app.language, 'hostHere', { machine: app.asks.network.self ?? machine }),
+      run: async () => { try { await perform(app.api, { method: 'POST', path: '/relan', body: { action: 'host' } }); await loadAsks(app); } catch (error) { noteAction(app, error); } } }] };
+  // After a restart seen from this window (board 11-4): the agents the service found cut, with Resume all; it leaves when they are resumed or closed.
+  // A window opened after the app was closed has no banner (11-4b to 11-4e): the line and the bar menu offer Resume.
+  const record = app.stopAll, cut = app.layout !== 'phone' && app.restartSeen && record?.by === 'restart' && record.stoppedAt && !record.resumedAt ? (record.sessions ?? []).filter(item => item.by === 'restart' && item.state === 'stopped') : [];
+  if (cut.length && app.restartBannerClosed !== record.stoppedAt) {
+    // Up to three names in full; more than three: the first three and how many more.
+    const named = cut.map(item => { const unit = unitById(app, item.unitId); return unit ? unitDisplayName(unit) : readableIdentity(item.unitId, text(app.language, 'person')); });
+    const names = named.slice(0, 3).join(', ');
+    conditions.restart = { tone: 'error', icon: 'alert', title: noticeText(app.language, 'restartedTitle'),
+      detail: noticeText(app.language, cut.length === 1 ? 'restartedOne' : cut.length > 3 ? 'restartedMore' : 'restartedMany', { count: cut.length, names, more: cut.length - 3 }),
+      actions: [{ id: 'resume-all-restart', primary: true, label: noticeText(app.language, 'resumeAll'), run: () => { app.sweep = { open: true, phase: 'stopped' }; resumeAllSessions(app); } }],
+      attributes: { 'data-restart-banner': 'true' }, onClose: () => { app.restartBannerClosed = record.stoppedAt; renderShell(app); } };
+  }
+  return conditions;
+}
+
 function paintServiceBanner(app, shell) {
   if (app.layout === 'phone' || app.bootReading) return;
-  const stream = app.store.stream;
-  if (!app.serviceStopped && !app.recoveryError && !['connecting', 'reconnecting', 'error'].includes(stream?.state)) return;
+  const banner = pickBanner(bannerConditions(app));
+  if (!banner) return;
   const document = app.root.ownerDocument;
-  const stopped = app.serviceStopped === true;
-  const error = stopped || stream?.state === 'error' || app.recoveryError;
-  const banner = element(document, 'div', { role: error ? 'alert' : 'status', 'data-service-banner': stopped ? 'stopped' : error ? 'unavailable' : 'reconnecting' });
-  // These scoped board dimensions avoid altering other task surfaces.
-  Object.assign(banner.style, { position: 'absolute', top: '40px', left: '50%', transform: 'translateX(-50%)', zIndex: '20', padding: '10px 12px 10px 14px',
-    display: 'flex', alignItems: 'center', gap: '10px', borderRadius: 'var(--radius-control)', border: '1px solid var(--line)',
-    background: `color-mix(in srgb, ${error ? 'var(--error)' : 'var(--waiting)'} 12%, var(--panel))`, fontSize: '13px', width: 'max-content', maxWidth: 'min(560px, calc(100% - 28px))' });
-  if (!error) banner.append(element(document, 'span', { class: 'spinner', 'aria-hidden': 'true', style: 'width:15px;height:15px' }));
-  banner.append(element(document, 'span', { 'data-service-copy': 'true', text: recoveryText(app, stopped ? 'stopped' : error ? 'unavailable' : 'reconnecting', {
-    machine: app.store.settings?.service?.machine ?? app.store.view?.mind?.machine ?? '',
-  }) }));
-  const button = (action, key, handler) => element(document, 'button', { type: 'button', class: 'btn', 'data-action': action,
-    style: 'min-height:32px;min-width:32px;flex:none;white-space:nowrap', text: recoveryText(app, key), disabled: app.recoveryPending ? '' : null, onclick: handler });
-  if (error) banner.append(button('service-details', 'details', () => showServiceDetails(app)));
-  if (stopped) banner.append(button('recover-service', 'restart', () => app.recovery ? recoverSession(app) : showServiceDetails(app)));
-  else banner.append(button('retry-service', 'retry', () => app.recovery && !app.api.token ? recoverSession(app) : startServiceStream(app)));
-  shell.append(banner);
+  const node = renderToast(document, bannerToast(banner), { language: app.language });
+  // The first card of the floating stack, bottom right, over what is behind it (board dv-kit.mjs:183-185).
+  const region = [...(shell.children ?? [])].find(child => String(child.className ?? '').split(' ').includes('nb-toasts'));
+  if (region) region.insertBefore(node, region.children?.[0] ?? null);
+  else shell.append(element(document, 'div', { class: 'activity notice-area nb-toasts', 'data-activity-region': 'true', 'data-overlay': 'true' }, node));
+  shell.setAttribute('data-banner', banner.kind);
+}
+
+// No connection: the computer's own online state, watched once; the banner shows from the moment it went offline.
+function checkOnline(app) {
+  const view = app.root.ownerDocument?.defaultView, online = view?.navigator?.onLine ?? globalThis.navigator?.onLine;
+  if (online === false) app.offlineSince ??= app.api.now(); else app.offlineSince = null;
+}
+
+function watchWindow(app) {
+  if (app.windowWatched) return;
+  app.windowWatched = true;
+  checkOnline(app);
+  const view = app.root.ownerDocument?.defaultView;
+  if (typeof view?.addEventListener !== 'function') return;
+  const redraw = () => { if (!app.disposed && app.layout !== 'unknown') renderShell(app); };
+  view.addEventListener('online', () => { checkOnline(app); redraw(); });
+  view.addEventListener('offline', () => { checkOnline(app); redraw(); });
+  // Entering a widget blurs its parent window during the press. Keep the frame in place for the release.
+  const updateNotices = () => { if (!app.disposed && app.layout !== 'unknown') syncSystemNotice(app); };
+  view.addEventListener('focus', updateNotices);
+  view.addEventListener('blur', updateNotices);
+}
+
+// A system notification when something waits, finished or failed and the app is not in front (B21c, board frames 13.19 to 13.21 and
+// 11-2a to 11-2d), through the desktop host; the first is told alone, what follows is grouped. The taskbar carries the count of what
+// waits, and the tray the agents at work and the questions that wait (11-1a to 11-1d). Never through the browser's own API.
+// A turn finished when its unit went from working to ready, and failed when it went from working to failed, signed out or at its limit
+// (`unit.live.kind`, engine\service\sessions.mjs liveState): the app keeps the kind it last saw of each unit, so the first sight of a unit
+// tells nothing. An event is told once (its id is new for each), stays in the group while the app is behind and goes when it is in front.
+function syncSystemNotice(app) {
+  const host = app.notifier ?? app.embeddedHost;
+  if (app.layout === 'phone' || !host || !['notify', 'setBadge', 'setTray'].some(name => typeof host[name] === 'function')) return;
+  const document = app.root.ownerDocument, t = key => text(app.language, key);
+  const inFront = !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+  const projectOf = unit => { const cluster = unit ? unitCluster(app, unit) : null; return cluster ? displayName(cluster.title) : unit?.scope?.kind === 'project' ? displayName(unit.scope.name) : ''; };
+  const nameOf = unit => unit ? unitDisplayName(unit) : '';
+  const asks = (app.asks?.items ?? []).filter(item => (item.state ?? 'pending') === 'pending').map(item => {
+    const unit = unitById(app, item.unitId), name = unit ? unitDisplayName(unit) : readableIdentity(item.unitId ?? '', t('person'));
+    const machine = item.machine && item.machine !== app.store.view?.mind?.machine ? item.machine : '';
+    const who = machine ? (app.language === 'es' ? name + ' en ' + machine : name + ' on ' + machine) : name;
+    // The notice's line for a push is the board's "Permission to push: git push origin main" (11-2c); the card keeps its longer title.
+    const line = item.kind === 'approval' && item.action === 'git.push' ? [t('noticePush'), item.display].filter(Boolean).join(': ') : askRowTitle(app, t, item);
+    return { id: item.id, kind: 'needs', who, what: askRowTitle(app, t, item), title: who, detail: line, project: projectOf(unit), target: item.id };
+  });
+  // The turns that ended since the last drawing.
+  const kinds = app.liveKinds ??= new Map(), events = app.turnEvents ??= [];
+  for (const unit of roomUnits(app)) {
+    if (!unit?.id || unit.role === 'master' || unit.removed) continue;
+    const live = unit.live ?? null, kind = live?.kind ?? null, before = kinds.get(unit.id) ?? null;
+    kinds.set(unit.id, kind);
+    if (before !== 'working' || !kind || kind === 'working') continue;
+    const failed = ['failed', 'signedout', 'limit'].includes(kind);
+    if (!failed && kind !== 'ready') continue;
+    const provider = clientLabel(live.client ?? unit.runsIn?.client, app.language);
+    const chat = [...(app.chatList?.catalog ?? []), ...app.store.indexes.chats.values()].find(item => item.kind === 'direct' && item.members?.includes(unit.id) && !item.archived);
+    const detail = failed ? (kind === 'signedout' ? sessionText(app.language, 'signedOutDetail', { provider }) : kind === 'failed' ? sessionText(app.language, 'failedDetail', { provider })
+      : liveRowText(live, app.language, id => clientLabel(id, app.language)) ?? '') : previewLine(chat?.lastMessage) ?? '';
+    app.noticeSerial = (app.noticeSerial ?? 0) + 1;
+    events.push({ id: `${failed ? 'failed' : 'done'}:${unit.id}:${app.noticeSerial}`, kind: failed ? 'failed' : 'done', who: nameOf(unit), detail, project: projectOf(unit), target: `unit:${unit.id}` });
+  }
+  const result = systemNotice(app.systemNotices ??= {}, [...asks, ...events], { inFront, language: app.language });
+  // In front, what finished or failed has been seen; what waits stays until it is answered.
+  if (inFront) events.length = 0;
+  // The taskbar counts the questions only (the same number as Pending in the bar).
+  const waiting = app.asks?.total ?? asks.length;
+  if (waiting !== app.systemBadge) { app.systemBadge = waiting; try { host.setBadge?.(waiting); } catch { /* the bar still counts */ } }
+  if (typeof host.setTray === 'function') {
+    const working = roomUnits(app).filter(unit => unit?.role !== 'master' && !unit.removed && unit.live?.kind === 'working').map(() => ({ status: 'working' }));
+    const counts = trayCounts({ sessions: working, asks: waiting }), key = `${counts.working}:${counts.waiting}:${app.language}`;
+    if (key !== app.systemTray) { app.systemTray = key; try { host.setTray({ ...counts, language: app.language }); } catch { /* the bar still counts */ } }
+  }
+  if (result.notice) { try { host.notify?.(result.notice); } catch { /* the bar and Waiting still show it */ } }
+}
+
+// Open on a notice (the computer's notification or the tray) opens what it names: a conversation (`unit:<id>`), the question that waits
+// (an ask id), a project (`project:<name>`) or the list of what waits (`waiting`).
+function watchHost(app) {
+  const host = app.notifier ?? app.embeddedHost;
+  if (app.hostWatched || typeof host?.onNoticeOpen !== 'function') return;
+  app.hostWatched = true;
+  try { app.noticeOff = host.onNoticeOpen(target => { if (!app.disposed) openNoticeTarget(app, target); }); } catch { /* the notice still shows the app */ }
+}
+
+function openNoticeTarget(app, target) {
+  const value = String(target ?? '');
+  app.waitingRecord = null;
+  if (value.startsWith('unit:')) {
+    const unit = unitById(app, value.slice(5));
+    if (unit) { app.mode = 'map'; app.waitingOpen = false; selectConversation(app, { unit }); return; }
+  } else if (value.startsWith('project:')) {
+    const name = value.slice(8), group = [...app.store.indexes.groups.values()].find(item => !item.deleted && displayName(item.title) === name);
+    if (group) { app.mode = 'map'; app.waitingOpen = false; openProject(app, group); return; }
+  } else if (value && value !== 'waiting') {
+    const item = (app.asks?.items ?? []).find(entry => entry.id === value);
+    if (item) { app.mode = 'map'; openWaitingItem(app, item); return; }
+  }
+  if (app.layout === 'phone') { navigate(app, 'waiting'); return; }
+  app.mode = 'map'; app.waitingOpen = true;
+  if (app.waitingList) reloadList(app.waitingList);
+  if (!app.disposed) renderShell(app);
 }
 
 function contentSettingsDraft(state) {
@@ -4082,7 +5873,7 @@ async function applyAgentStep(app, machine, step) {
 }
 
 function openLinkEditor(app, link, machine) {
-  return settle(app, `editor:${link.clusterId}`, startText(app.language, "openEditor"), async record => {
+  return settle(app, `editor:${link.clusterId}`, startText(app.language, "editorAction"), async record => {
     const result = await startApi.openClusterEditor(app.api, link.clusterId, machine, record.operation); return result;
   });
 }
@@ -4101,7 +5892,7 @@ function disconnectSettingsAgent(app, agent) {
   const state = settingsState(app);
   const machine = state.machine;
   const revision = state.agents.revision;
-  const dialog = showDialog(app.root.ownerDocument, {
+  const dialog = confirmModal(app.root.ownerDocument, {
     title: text(app.language, "settingsDisconnectTitle", { client: agent.name }), body: text(app.language, "finalBackupExplanation"),
     confirm: text(app.language, "settingsDisconnect"), cancel: text(app.language, "cancel"), retry: text(app.language, "retry"),
     onConfirm: () => track(app, `settings-disconnect:${machine}:${agent.id}`, text(app.language, "working"), async record => {
@@ -4132,7 +5923,7 @@ function addSettingsAccount(app, client, name) {
 
 // Removing an account takes out ONEM1ND's entry only: the folder, the sign-in and the setup written there stay.
 function removeSettingsAccount(app, client, account) {
-  const dialog = showDialog(app.root.ownerDocument, {
+  const dialog = confirmModal(app.root.ownerDocument, {
     title: text(app.language, "accountRemoveTitle", { name: account.label }), body: text(app.language, "accountRemoveBody"),
     confirm: text(app.language, "accountRemove"), cancel: text(app.language, "cancel"), retry: text(app.language, "retry"),
     onConfirm: () => track(app, `settings-account-remove:${client}:${account.id}`, text(app.language, "working"), async record => {
@@ -4152,10 +5943,23 @@ function findSettingsAgent(app, agent) {
       element(form.ownerDocument, "input", { name: "path", "aria-label": text(app.language, "registerPath") })));
   }, async form => {
     const path = form.querySelector("[name='path']").value;
+    let refused = false;
     await track(app, `settings-find:${machine}:${agent.id}`, text(app.language, "working"), async record => {
-      await commitSettingsMutation(app, record, "POST", "/settings/agents/find", { machine, client: agent.id, path });
+      try {
+        await commitSettingsMutation(app, record, "POST", "/settings/agents/find", { machine, client: agent.id, path });
+      } catch (error) {
+        // Lyra and Ollama (Settings > Local, frames 2-1b and 2-3e): a path that is not that program is refused in the row's own words.
+        if (agent.local && error?.code === "invalid_path") { refused = true; return; }
+        throw error;
+      }
       await loadSettingsSections(app);
+      agent.onFound?.();
     });
+    if (refused) {
+      markChoiceError(form, "path", agent.refused);
+      form.querySelector("[name='path']")?.focus?.();
+      return false;
+    }
     return true;
   }, `settings-find-${agent.id}`);
 }
@@ -4171,7 +5975,26 @@ function revokeSettingsGrant(app, item) {
       app.revocationRequestId = result.data.requestId ?? null; app.revocationUnitId = item.unitId;
     }
     await loadSettingsSections(app);
-    showOutcome(app, (language) => text(language, result.data.state === "revoked" ? "grantRevoked" : "grantPending"), "grant_revoke", "status", "settings");
+    // Taken back (B21c, board frame 13.18): the agent asks again the next time.
+    const owner = unitById(app, item.unitId), agent = owner ? unitDisplayName(owner) : item.unitId;
+    const what = item.grant?.pattern?.command ?? item.grant?.action ?? "";
+    if (result.data.state !== "revoked") {
+      showOutcome(app, (language) => text(language, "grantPending"), "grant_revoke", "status", "settings");
+      return result;
+    }
+    showOutcome(app, (language) => text(language, "grantTakenBack", { what }), "grant_revoke", "status", "settings");
+    // Its toast carries Undo: the service gives the same permission back (board frame 13.18).
+    app.actionDetail = (language) => text(language, "grantAsksAgain", { agent });
+    app.actionUndo = {
+      undo: () => settle(app, `settings-grant-undo:${item.grant.id}`, text(app.language, "undo"), async undoRecord => {
+        const current = await request(app.api, "GET", `/units/${encodeURIComponent(item.unitId)}`);
+        const restored = await commitSettingsMutation(app, undoRecord, "POST", `/units/${encodeURIComponent(item.unitId)}/approval-grants/${encodeURIComponent(item.grant.id)}/restore`, { expectedRevision: current.data.revision });
+        app.actionNote = null; app.actionBuild = null; app.actionScope = null; app.actionUndo = null; app.actionDetail = null;
+        await loadSettingsSections(app);
+        renderShell(app);
+        return restored;
+      }),
+    };
     return result;
   });
 }
@@ -4179,15 +6002,6 @@ function revokeSettingsGrant(app, item) {
 function homeState(app) {
   if (!app.homeState) app.homeState = { grant: null, home: app.store.settings?.home ?? null, expectGrant: false, selected: 0 };
   return app.homeState;
-}
-
-function clearPhoneDialog(app) {
-  const dialog = app.root.querySelector("[data-phone-dialog]");
-  if (!dialog) return;
-  for (const node of dialog.querySelectorAll("[data-secret], [data-qr], [data-code]")) {
-    node.removeAttribute("data-qr"); node.removeAttribute("data-code"); node.replaceChildren(); node.textContent = "";
-  }
-  dialog.replaceChildren(); dialog.remove();
 }
 
 function noteHome(app, data, eventId = null) {
@@ -4357,7 +6171,7 @@ async function releaseViewerLook(app) {
 
 function confirmRemoveLook(app, look) {
   const name = app.language === "es" ? look.name?.es : look.name?.en;
-  showDialog(app.root.ownerDocument, {
+  confirmModal(app.root.ownerDocument, {
     title: text(app.language, "removeLookTitle", { name: name || look.id }),
     body: text(app.language, app.look === look.id ? "removeLookInUse" : "removeLookBody", { name: name || look.id }),
     confirm: text(app.language, "removeLook"),
@@ -4443,12 +6257,6 @@ function sameSettingsChoice(operation, patch) {
   return ["look", "language", "sendToAgent"].every((key) => (key in patch) === (key in body) && (!(key in patch) || patch[key] === body[key]));
 }
 
-function homeRequestBody(enabled, addresses) {
-  const body = { enabled };
-  if (addresses?.length) body.addresses = addresses;
-  return body;
-}
-
 async function reuseOrReconcile(app, record, method, path, sameAttempt) {
   const pending = app.api.uncertain.has(record.operation?.id) ? record.operation : findUncertain(app.api, method, path);
   if (!pending || pending.method !== method || pending.path !== path || !app.api.uncertain.has(pending.id)) return null;
@@ -4494,18 +6302,7 @@ function applySettingsResult(app, result) {
 }
 
 function applyMutationResult(app, operation, result) {
-  if (operation.path === "/settings") {
-    applySettingsResult(app, result);
-    return;
-  }
-  if (operation.path !== "/settings/home-network") return;
-  const home = homeState(app);
-  if (result.data?.key) { takeGrant(home, result.data); home.grantCursor = result.meta?.eventCursor ?? null; }
-  else {
-    clearGrant(home);
-    home.home = result.data;
-  }
-  if (app.store.settings) app.store.settings.home = home.home;
+  if (operation.path === "/settings") applySettingsResult(app, result);
 }
 
 function settle(app, key, label, work, onError = null) {
@@ -4583,7 +6380,7 @@ function activityMessage(app, records) {
   const list = Array.isArray(records) ? records : [records];
   const record = list[0];
   const code = record?.error?.code;
-  const known = Boolean(code && Object.hasOwn(ACTION_COPY, code));
+  const known = Boolean(code && Object.hasOwn(ACTION_COPY, code) && ACTION_COPY[code] !== "actionFailed");
   const cause = known ? `${actionText(app.language, code, { machine: record.error?.details?.machine ?? "" })} ` : "";
   if (list.length > 1) return text(app.language, "activityFailedMany", { count: list.length, cause });
   const action = String(record?.action || record?.label || "").replace(/[.\s]+$/, "");
@@ -4714,6 +6511,12 @@ function paintQueue(app, shell) {
   if (shown.length > visible.length) stack.prepend(element(document, 'button', { type: 'button', class: 'btn quiet queue-more', 'data-action': 'open-queue',
     text: text(app.language, 'queueMore', { count: shown.length - visible.length }), onclick: () => { app.queuePanelOpen = true; renderShell(app); } }));
   shell.append(stack);
+  // Activity and the toasts share the bottom right: when a toast shows (the removal's result with Undo, for one), Activity
+  // stands above it instead of over it.
+  const toasts = shell.querySelector?.('[data-activity-region]')?.getBoundingClientRect?.();
+  const view = document.defaultView;
+  if (toasts?.height && view?.innerHeight) Object.assign(stack.style, { bottom: `${Math.max(46, Math.round(view.innerHeight - toasts.top + 8))}px`,
+    right: `${Math.round(view.innerWidth - toasts.right)}px`, width: `${Math.round(toasts.width)}px` });
 }
 
 const SLOW_NOTICE_S = 5;
@@ -4736,8 +6539,11 @@ function retryTransient(app) {
   if (app.startError && transientFailure(app.startError)) loadStartReports(app);
 }
 
+// Toasts (B21c, board frames 13.5 to 13.7): a passing result, a request still waiting, or an error one action can fix, bottom
+// right, newest at the bottom, up to three. A result leaves after 6 s; an error stays until it is retried or closed.
 function paintActivity(app, shell) {
   const here = noteScope(app);
+  const t = (key, values) => text(app.language, key, values);
   const scoped = [...(app.activity?.values() ?? [])].filter((record) => (record.scope ?? here) === here);
   const records = activityNotices(scoped);
   // A request is only "taking longer than usual" once it really is: before SLOW_NOTICE_S the button's own loader says it is working.
@@ -4745,122 +6551,59 @@ function paintActivity(app, shell) {
   // While the service is unreachable its banner speaks for every request that failed for that reason; they are retried by
   // themselves when it answers again, instead of each asking for its own Retry.
   const failed = records.filter((record) => record.phase === "error" && !(serviceDown(app) && transientFailure(record.error)));
-  if (!pending.length && !failed.length) return;
-  const document = app.root.ownerDocument;
-  const region = element(document, "div", { class: "activity", "data-activity-region": "true" });
-  if (pending.length) shell.setAttribute("aria-busy", "true");
-  // Several slow requests are one notice: it counts from the one waiting longest and Cancel stops them all.
+  const document = app.root.ownerDocument, now = app.api.now();
+  const toasts = (app.resultToasts ?? []).map(toast => resultToast(app, t, toast));
+  // The outcome of a Settings action: a result leaves on its own, a failure stays until closed.
+  if (outcomeVisible(app) && app.actionScope === "settings") {
+    const error = app.actionTone === "error";
+    const undo = !error && app.actionUndo ? { id: "settings-undo", label: t("undo"), icon: "undo", className: "btn ghost nb-act", run: () => app.actionUndo?.undo() } : null;
+    toasts.push({ key: "settings-note", tone: error ? "error" : "result", at: app.actionAt ?? now, until: (app.actionAt ?? now) + 6000, title: app.actionNote,
+      detail: !error && typeof app.actionDetail === "function" ? app.actionDetail(app.language) : "", action: undo,
+      attributes: { "data-settings-toast": "true", "data-action-note": "true" }, className: "settings-toast",
+      onClose: () => { app.actionNote = null; app.actionBuild = null; app.actionScope = null; app.actionUndo = null; app.actionDetail = null; renderShell(app); } });
+  }
+  // What the first reads could not load: one Retry reads them again.
+  if (app.startError && !failedCauses(app).has(String(app.startError.code ?? 'unknown')) && !(serviceDown(app) && transientFailure(app.startError))) {
+    toasts.push({ key: "start-error", tone: "error", title: startErrorText(app), className: "notice notice-error", attributes: { "data-start-error": "true" },
+      action: { id: "retry-start-reports", label: startText(app.language, 'retry'), className: "btn o-btn nb-act", run: async () => { await loadStartReports(app); settleOnboarding(app); } } });
+  }
+  // Several slow requests are one toast: it counts from the one waiting longest and Cancel stops them all.
   if (pending.length) {
     const lead = pending.reduce((first, record) => ((Number(record.elapsed) || 0) > (Number(first.elapsed) || 0) ? record : first), pending[0]);
-    const copy = element(document, "div", {}, element(document, "strong", { text: sendText(app, "takingLonger") }));
-    if ((Number(lead.elapsed) || 0) >= 1) copy.append(element(document, "p", { text: sendText(app, "waiting", { seconds: lead.elapsed }) }));
-    const notice = element(document, "div", { class: "slow-notice", "data-activity": pending[0].key, "data-pending-count": String(pending.length) });
-    notice.append(element(document, "span", { class: "spinner", "aria-hidden": "true" }), copy, element(document, "button", {
-      type: "button", class: "btn ghost", "data-action": "cancel-activity", "data-activity": pending[0].key, text: text(app.language, "cancel"), onclick: () => { for (const record of pending) record.cancel?.(); },
-    }));
-    region.append(notice);
+    toasts.push({ key: "slow", tone: "slow", title: sendText(app, "takingLonger"), detail: (Number(lead.elapsed) || 0) >= 1 ? sendText(app, "waiting", { seconds: lead.elapsed }) : "",
+      className: "slow-notice", attributes: { "data-activity": pending[0].key, "data-pending-count": String(pending.length) },
+      action: { id: "cancel-activity", label: text(app.language, "cancel"), className: "btn ghost nb-act", attributes: { "data-activity": pending[0].key }, run: () => { for (const record of pending) record.cancel?.(); } } });
   }
-  // One failure is one notice per cause with one Retry, however many requests failed the same way.
+  // One failure is one toast per cause with one Retry, however many requests failed the same way.
   const causes = new Map();
   for (const record of failed) {
     const cause = String(record.error?.code ?? "unknown");
     causes.set(cause, [...(causes.get(cause) ?? []), record]);
   }
   for (const group of causes.values()) {
-    const notice = element(document, "div", { class: "notice notice-error", role: "alert", "data-activity-count": String(group.length) },
-      element(document, "p", { "data-activity": group[0].key, text: activityMessage(app, group) }));
-    notice.append(element(document, "button", {
-      type: "button",
-      class: "btn",
-      "data-action": "retry-activity",
-      "data-activity": group[0].key,
-      text: text(app.language, "retry"),
-      onclick: () => Promise.all([...group.map((record) => record.retry?.()), ...(app.startError && String(app.startError.code ?? "unknown") === String(group[0].error?.code ?? "unknown") ? [loadStartReports(app)] : [])]),
-    }));
-    // A failure the person has seen can be closed; it never stays on screen over what is behind it.
-    notice.append(element(document, "button", {
-      type: "button",
-      class: "btn quiet notice-close",
-      "data-action": "dismiss-activity",
-      "data-activity": group[0].key,
-      "aria-label": text(app.language, "close"),
-      title: text(app.language, "close"),
-      text: "×",
-      onclick: () => {
-        for (const record of group) app.activity?.delete(record.key);
-        if (!app.disposed) renderShell(app);
-      },
-    }));
-    region.append(notice);
+    toasts.push({ key: "error:" + group[0].key, tone: "error", title: activityMessage(app, group), titleAttributes: { "data-activity": group[0].key }, className: "notice notice-error",
+      attributes: { "data-activity-count": String(group.length) },
+      action: { id: "retry-activity", label: text(app.language, "retry"), className: "btn o-btn nb-act", attributes: { "data-activity": group[0].key },
+        run: () => Promise.all([...group.map((record) => record.retry?.()), ...(app.startError && String(app.startError.code ?? "unknown") === String(group[0].error?.code ?? "unknown") ? [loadStartReports(app)] : [])]) },
+      // A failure the person has seen can be closed; it never stays on screen over what is behind it.
+      closeAction: "dismiss-activity", closeClass: "notice-close", closeAttributes: { "data-activity": group[0].key },
+      onClose: () => { for (const record of group) app.activity?.delete(record.key); if (!app.disposed) renderShell(app); } });
   }
-  const field = here === "unit" ? composerField(shell) : null;
-  if (field && placeBefore(field, region)) return;
-  const inspector = here === "unit" ? shell.querySelector?.(".inspector") : null;
-  if (inspector) { inspector.append(region); return; }
-  region.className += " notice-area";
-  region.setAttribute("data-overlay", "true");
+  const shown = liveToasts(toasts, now);
+  if (!shown.length) return;
+  if (pending.length) shell.setAttribute("aria-busy", "true");
+  const region = element(document, "div", { class: "activity notice-area nb-toasts", "data-activity-region": "true", "data-overlay": "true" });
+  for (const toast of shown) region.append(renderToast(document, toast, { language: app.language }));
   shell.append(region);
 }
 
-function beginHome(app, raw, replacing) {
-  const run = () => enableHome(app, raw);
-  if (!replacing) {
-    run();
-    return;
-  }
-  const t = (key) => text(app.language, key);
-  showDialog(app.root.ownerDocument, {
-    title: t("homeReplace"),
-    body: t("homeReplaceBody"),
-    confirm: t("homeReplace"),
-    cancel: t("cancel"),
-    retry: t("retry"),
-    onConfirm: run,
-  });
-}
-
-function enableHome(app, raw) {
-  const addresses = String(raw ?? "").split(",").map((item) => item.trim()).filter(Boolean);
-  const home = homeState(app);
-  home.expectGrant = true;
-  return settle(app, "home-open", text(app.language, "openingHome"), async (record) => {
-    try {
-      const retained = await reuseOrReconcile(app, record, "POST", "/settings/home-network", (operation) => samePayload(operation.body, homeRequestBody(true, addresses)));
-      const result = await openHome(app.api, addresses, retained);
-      record.operation = result.operation;
-      takeGrant(home, result.data);
-      home.grantCursor = result.meta?.eventCursor ?? null;
-      home.phoneDialogFocused = false;
-      if (app.store.settings) app.store.settings.home = home.home;
-      return { ...result, data: home.home };
-    } catch (error) {
-      home.expectGrant = false;
-      if (error?.operation) record.operation = error.operation;
-      if (error.code === "listener_unavailable") clearGrant(home);
-      throw error;
-    }
-  });
-}
-
-function endHome(app) {
-  return settle(app, "home-close", text(app.language, "closingHome"), async (record) => {
-    const retained = await reuseOrReconcile(app, record, "POST", "/settings/home-network", (operation) => samePayload(operation.body, homeRequestBody(false)));
-    const result = await closeHome(app.api, retained);
-    record.operation = result.operation;
-    const home = homeState(app);
-    clearGrant(home);
-    home.home = result.data;
-    if (app.store.settings) app.store.settings.home = result.data;
-    return result;
-  });
-}
 
 function renderFooter(app, t) {
   const document = app.root.ownerDocument;
   const machine = app.store.settings?.service?.machine ?? app.store.view?.mind?.machine ?? "";
   const syncState = app.settingsSync?.state ?? (app.store.settings?.service?.syncState === "error" ? "error" : app.sync);
   const syncKey = syncCopy(syncState);
-  const time = formatClock(app.language, app.readAt);
+  const time = formatClock(app.language, app.store.readAt);
   // Sync shows only when it is doing something or needs attention; a saved, idle M1ND says nothing extra.
   // A pending sync that already shows its count of waiting changes needs no second line.
   const quietSync = ['local', 'idle', 'published', undefined, null].includes(syncState) || syncKey === 'syncLocal'
@@ -4879,7 +6622,7 @@ function renderFooter(app, t) {
       element(document, "span", { class: "status-dot", "data-status": serviceState, "aria-hidden": "true" }),
       element(document, "span", { text: serviceText })),
     quietSync ? null : element(document, "span", { "data-sync": syncState ?? "", "data-pending": String(app.settingsSync?.pendingChanges ?? ""), text: t(syncKey) }),
-    element(document, "span", { class: "foot-read", text: t("lastRead", { time }) }),
+    time ? element(document, "span", { class: "foot-read", text: t("lastRead", { time }) }) : null,
     machines,
   );
   if (Number.isInteger(app.settingsSync?.pendingChanges)) {
@@ -4901,16 +6644,104 @@ function renderFooter(app, t) {
   return footer;
 }
 
+// ---- the phone page (B21e, board frames 15.17 to 15.28): Chats and Waiting, rooms as rows, a conversation with its header and its
+// way back, its asks and its state line, Waiting with what the computer answers said on its row, and the no-connection banner.
+function phoneConversationOpen(app) {
+  return app.layout === 'phone' && app.mode !== 'waiting' && Boolean(app.thread?.chat || app.store.selected.unitId || app.store.selected.groupId);
+}
+
+function phoneSubject(app) {
+  const members = app.thread?.chat?.kind === 'direct' ? app.thread.chat.members ?? [] : [];
+  return unitById(app, app.store.selected.unitId) ?? unitById(app, members.find(id => id !== 'root:master')) ?? null;
+}
+
+function phoneBack(app) {
+  app.thread = null;
+  app.store.selected.unitId = null; app.store.selected.chatId = null; app.store.selected.groupId = null;
+  app.pendingChat = null;
+  renderShell(app);
+  app.root.querySelector('[data-conversation]')?.focus?.();
+}
+
+function phoneOffline(app) {
+  const offline = app.store.stream?.state === 'error' || app.root.ownerDocument.defaultView?.navigator?.onLine === false;
+  if (!offline) { app.phoneOfflineSince = null; return false; }
+  app.phoneOfflineSince ??= new Date(app.api.now()).toISOString();
+  return true;
+}
+
+function phoneTop(app, t, counts) {
+  const document = app.root.ownerDocument, language = app.language;
+  const parts = [];
+  if (phoneConversationOpen(app)) {
+    const unit = phoneSubject(app), group = app.store.indexes.groups.get(app.store.selected.groupId);
+    const name = unit ? unitDisplayName(unit) : displayName(group?.title ?? app.thread?.chat?.title) || '';
+    const client = unit?.runsIn?.client ? (unit.runsIn.client === 'lyra' ? 'Local' : clientLabel(unit.runsIn.client, language)) : '';
+    const where = unit?.machine ? (language === 'es' ? `en ${unit.machine}` : `on ${unit.machine}`) : '';
+    parts.push(renderPhoneHeader(document, { language, avatar: icon(document, unit?.role === 'overseer' ? 'crown' : unit ? 'executor' : 'chats'), name,
+      sub: [client, where].filter(Boolean).join(', '), onBack: () => phoneBack(app) }));
+  } else {
+    const waiting = app.asks ? app.asks.total ?? (app.asks.items ?? []).length : counts?.waiting ?? 0;
+    parts.push(renderPhoneBar(document, { language, title: phoneText(language, app.mode === 'waiting' ? 'waiting' : 'chats'), waiting: app.mode === 'waiting' ? 0 : waiting,
+      mark: brand(document).querySelector('.mark'), onWaiting: () => navigate(app, 'waiting') }));
+  }
+  if (phoneOffline(app)) parts.push(renderPhoneOffline(document, { language, host: app.store.view?.mind?.machine ?? '', since: app.phoneOfflineSince, onRetry: () => startServiceStream(app) }));
+  return element(document, 'div', { class: 'ph-head', 'data-phone-head': phoneConversationOpen(app) ? 'chat' : app.mode === 'waiting' ? 'waiting' : 'chats' }, ...parts);
+}
+
+// What waits on the person, as the phone lists it: every ask, oldest first.
+function phoneWaitingList(app, t) {
+  const document = app.root.ownerDocument, language = app.language;
+  if (!app.asks && !app.asksTicket) loadAsks(app);
+  // A device asking to join waits on the computer that lets it in, the one this phone talks to.
+  const items = (app.asks?.items ?? []).map(item => ({ ...item, machine: item.kind === 'join' || item.kind === 'phone' ? startMachine(app) ?? '' : item.machine ?? unitById(app, item.unitId)?.machine ?? '' }));
+  const rows = phoneWaitingRows(items, { language, now: app.api.now(), titleOf: item => askRowTitle(app, t, item),
+    nameOf: id => { const unit = unitById(app, id); return unit ? unitDisplayName(unit) : id ? readableIdentity(id, t('person')) : ''; } });
+  return renderPhoneWaiting(document, { language, rows, onOpen: row => {
+    app.mode = 'hierarchy'; app.tab = 'chats';
+    openAskItem(app, row.item);
+    takePendingChat(app);
+    renderShell(app);
+  } });
+}
+
+function phoneWorkspace(app, t, view, counts) {
+  const document = app.root.ownerDocument, language = app.language;
+  const open = phoneConversationOpen(app);
+  const body = element(document, 'div', { class: 'workspace ph-body', 'data-phone-body': app.mode === 'waiting' ? 'waiting' : open ? 'chat' : 'chats' });
+  if (app.mode === 'waiting') body.append(phoneWaitingList(app, t));
+  else if (open) {
+    const stage = element(document, 'section', { class: 'panel stage ph-chat' }, chatPanel(app, t));
+    const selected = phoneSubject(app);
+    if (app.phoneChatNote) stage.append(element(document, 'p', { 'data-phone-chat': 'required', text: t('desktopChatRequired') }));
+    if (selected && app.inspectorData?.unitId === selected.id) {
+      const host = element(document, 'div', { class: 'phone-cards', 'data-phone-cards': 'true' });
+      for (const approval of app.inspectorData.approvals ?? []) {
+        const card = renderWaitingRecord(app, t, { kind: 'approval', approval });
+        card.setAttribute('data-phone-card', 'approval');
+        host.append(card);
+      }
+      for (const task of (app.inspectorData.tasks ?? []).filter(task => task.status === 'review')) {
+        const card = renderWaitingRecord(app, t, { kind: 'review', task });
+        card.setAttribute('data-phone-card', 'review');
+        host.append(card);
+      }
+      // What the computer answers says so in a plain sentence where its card would be.
+      for (const item of (app.asks?.items ?? []).filter(item => item.unitId === selected.id && computerOnly(item) && computerOnly(item) !== 'other')) host.append(renderComputerOnly(document, language, computerOnly(item)));
+      const transcript = stage.querySelector?.('.transcript');
+      if (transcript) transcript.append(host); else stage.append(host);
+    }
+    body.append(stage);
+  } else body.append(element(document, 'div', { class: 'ph-list', 'data-phone-list': 'true' }, desktopConversations(app)), phoneNote(document, language));
+  return body;
+}
+
 function renderPhoneNav(app, t) {
-  const current = app.mode === "waiting" ? "waiting" : app.tab;
-  const document = app.root.ownerDocument;
-  const nav = renderPhone(document, t, PHONE_MODES, current, (mode) => navigate(app, mode), icon);
-  const hintId = "phone-nav-hint";
-  nav.setAttribute("aria-describedby", hintId);
-  return element(document, "div", { class: "phone-dock" },
-    element(document, "p", { id: hintId, class: "field-hint", "data-phone-hint": "true", text: t("phoneNavHint") }),
-    nav,
-  );
+  if (phoneConversationOpen(app)) return null;
+  const view = app.store.view;
+  // The phone counts what its Waiting lists: the asks, once each.
+  const waiting = app.asks ? app.asks.total ?? (app.asks.items ?? []).length : view?.counts?.waiting ?? 0;
+  return renderPhoneTabs(app.root.ownerDocument, { language: app.language, current: app.mode === 'waiting' ? 'waiting' : 'chats', waiting, onNavigate: mode => navigate(app, mode) });
 }
 
 function endPhoneAccess(app) {
@@ -4944,8 +6775,8 @@ function renderSignedOut(app) {
   paintLookTokens(app);
   document.documentElement.dataset.mode = 'phone';
   // A desktop window opened from the desktop icon that lost its session (a reload, for one) is not a phone: it is told how to
-  // open the app again instead of being asked for a phone code.
-  if (/^\/gui\/[^/]+/.test(String(app.api.location?.pathname ?? '')) && !app.api.homeKey) {
+  // open the app again instead of asking the computer to let a phone in.
+  if (/^\/gui\/[^/]+/.test(String(app.api.location?.pathname ?? ''))) {
     const gate = element(document, 'section', { class: 'gate desktop-gate', 'data-desktop-signed-out': 'true' });
     document.title = `${t('desktopReopenTitle')} · ONEM1ND`;
     gate.append(element(document, 'div', { class: 'phone-gate-content' }, brand(document).querySelector('.mark'),
@@ -4954,73 +6785,105 @@ function renderSignedOut(app) {
     releaseBootstrapAnnouncement(app);
     return;
   }
-  const locked = app.phoneLockDeadline > app.api.now();
-  const state = app.phoneEnded ? 'ended' : locked ? 'locked' : app.phoneError === 'phoneCodeMismatch' ? 'error' : 'pair';
-  const gate = element(document, "section", { class: "gate phone-gate", "data-phone-state": state });
+  // A phone signs in only through the approved pairing (B21e): at the address Add a phone shows, or any other address of the home
+  // network, it asks to connect, shows its code, and waits for the computer's answer. Nothing is typed on the phone.
+  if (!app.phoneEnded) { renderPhoneAsk(app); return; }
+  // Phone access ended (12 hours, or closed on the computer): the phone is paired again from the computer.
+  const gate = element(document, "section", { class: "gate phone-gate", "data-phone-state": 'ended' });
   gate.append(element(document, 'header', { class: 'phone-status' }, element(document, 'span', { text: formatClock(app.language, app.api.now()) }), 'ONEM1ND'));
   const content = element(document, 'div', { class: 'phone-gate-content', id: 'phone-gate-workspace', tabindex: '-1' });
   gate.append(element(document, 'a', { class: 'skip', href: '#phone-gate-workspace', text: t('skipToContent'), onclick: () => content.focus() }));
-  if (state === 'locked' || state === 'ended') {
-    const title = state === 'locked' ? 'phonePairingLocked' : 'phoneAccessEnded';
-    const stateIcon = icon(document, 'alert');
-    if (state === 'ended') stateIcon.querySelector('path').setAttribute('d', 'M3 9a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0M9 15a5 5 0 0 1 6 0M12 18h.01');
-    document.title = `${t(title)} · ONEM1ND`;
-    content.append(element(document, 'div', { class: 'phone-state-icon' }, stateIcon),
-      element(document, 'h1', { text: t(title) }), element(document, 'p', { text: t(`${title}Body`), role: 'status' }));
-    if (locked) {
-      content.setAttribute('data-locked-until', app.phoneLockedUntil);
-      clearTimeout(app.phoneLockTimer);
-      app.phoneLockTimer = setTimeout(() => { app.phoneError = null; renderSignedOut(app); }, app.phoneLockDeadline - app.api.now());
-      app.phoneLockTimer.unref?.();
-    } else content.append(element(document, 'button', { type: 'button', class: 'btn primary', 'data-action': 'phone-new-code', text: t('phoneNewCode'), onclick: () => {
-      app.phoneEnded = false; app.phoneError = null; app.phoneLockedUntil = null; renderSignedOut(app); app.root.querySelector('[data-home-code]')?.focus();
-    } }));
-  } else {
-    document.title = `${t('phoneOpenMind')} · ONEM1ND`;
-    content.append(brand(document).querySelector('.mark'), element(document, 'h1', { text: t('phoneOpenMind') }),
-      element(document, 'p', { id: 'phone-code-guidance', text: t('phoneCodePrompt') }));
-    const feedback = element(document, 'div', { class: 'phone-code-feedback', id: 'phone-code-error', role: app.phoneError ? 'alert' : null, 'aria-atomic': 'true' });
-    if (app.phoneError) {
-      feedback.append(element(document, 'p', { class: 'phone-code-error', text: t(app.phoneError) }));
-      if (Number.isInteger(app.phoneTriesLeft)) feedback.append(element(document, 'p', { 'data-tries-left': String(app.phoneTriesLeft), text: t('phoneTriesLeft', { count: app.phoneTriesLeft }) }));
-    } else feedback.append(element(document, 'p', { class: 'field-hint', text: t('phoneScanQr') }));
-    content.append(renderCodeEntry(document, t, code => submitCode(app, code), { busy: Boolean(app.phoneBusy), invalid: app.phoneError === 'phoneCodeMismatch', feedback }));
-  }
+  const stateIcon = icon(document, 'alert');
+  stateIcon.querySelector('path').setAttribute('d', 'M3 9a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0M9 15a5 5 0 0 1 6 0M12 18h.01');
+  document.title = `${t('phoneAccessEnded')} · ONEM1ND`;
+  content.append(element(document, 'div', { class: 'phone-state-icon' }, stateIcon),
+    element(document, 'h1', { text: t('phoneAccessEnded') }), element(document, 'p', { text: t('phoneAccessEndedBody'), role: 'status' }));
   gate.append(content);
   app.root.replaceChildren(gate);
   releaseBootstrapAnnouncement(app);
 }
 
-function renderPhoneError(app, error) {
-  app.api.homeKey = null;
-  app.api.token = null;
-  app.phoneTriesLeft = Number.isInteger(error.details?.triesLeft) ? error.details.triesLeft : null;
-  app.phoneLockedUntil = error?.code === 'pairing_locked' ? error.details?.lockedUntil : null;
-  app.phoneLockDeadline = app.phoneLockedUntil ? app.api.now() + (error.retryAfter ?? Math.max(0, Date.parse(app.phoneLockedUntil) - app.api.now())) : null;
-  if (error?.code === "home_expired") { app.phoneError = null; endPhoneAccess(app); }
-  else if (error?.code === "auth_rate_limited") app.phoneError = "rateLimited";
-  // Only a refused code says the code is wrong; a network, timeout or service failure says the phone could not connect.
-  else if (error?.code === "invalid_home_key" || error?.code === "pairing_locked") app.phoneError = "phoneCodeMismatch";
-  else app.phoneError = "phoneConnectionFailed";
-  renderSignedOut(app);
-  app.root.querySelector("[data-home-code]")?.focus();
+// ---- a phone pairing as the same act as a computer joining (B21e, board frame 15.16): it asks, shows the code the computer shows,
+// and is let in when the person approves it there. Nothing is typed on the phone.
+const PHONE_POLL_MS = 2000;
+
+function renderPhoneAsk(app) {
+  const document = app.root.ownerDocument, language = app.language;
+  const pair = app.phonePair ??= { state: 'asking', busy: false };
+  if (pair.state === 'asking' && !pair.started) { pair.started = true; askFromPhone(app); }
+  const now = app.api.now();
+  clearTimeout(app.phonePairDeadline);
+  const remaining = Date.parse(pair.expiresAt) - now;
+  if (pair.state === 'waiting' && Number.isFinite(remaining)) {
+    if (remaining <= 0) pair.state = 'expired';
+    else {
+      app.phonePairDeadline = setTimeout(() => {
+        if (!app.disposed && app.phonePair === pair && pair.state === 'waiting') renderSignedOut(app);
+      }, remaining);
+      app.phonePairDeadline.unref?.();
+    }
+  }
+  const gate = element(document, 'section', { class: 'gate phone-gate ph-pairing', 'data-phone-state': 'ask' });
+  gate.append(element(document, 'header', { class: 'phone-status' }, element(document, 'span', { text: formatClock(language, now) }), 'ONEM1ND'));
+  const content = element(document, 'div', { class: 'phone-gate-content', id: 'phone-gate-workspace', tabindex: '-1' },
+    renderPhonePairing(document, { language, host: pair.host ?? '', verification: pair.verification ?? '', expiresAt: pair.expiresAt ?? null, state: pair.state, busy: pair.busy,
+      mark: brand(document).querySelector('.mark'), onCancel: () => cancelPhoneAsk(app), onAgain: () => { app.phonePair = { state: 'asking', busy: false }; renderSignedOut(app); } }));
+  document.title = `${content.querySelector('h1').textContent} · ONEM1ND`;
+  gate.append(content);
+  app.root.replaceChildren(gate);
+  releaseBootstrapAnnouncement(app);
 }
 
-async function submitCode(app, code) {
-  if (app.phoneBusy || app.phoneLockDeadline > app.api.now()) return;
-  app.phoneBusy = true;
-  renderSignedOut(app);
+async function askFromPhone(app) {
+  const pair = app.phonePair;
   try {
-    const credential = await exchangeCode(app.api, code);
-    app.phoneBusy = false;
-    app.phoneError = null;
-    app.phoneLockedUntil = null;
-    clearTimeout(app.phoneLockTimer);
-    await bootSession(app, credential);
+    const result = await request(app.api, 'POST', '/auth/phone', { body: { action: 'ask' } });
+    if (pair !== app.phonePair || pair.state !== 'asking' || pair.busy) return;
+    const readAt = Date.parse(result.meta?.readAt), until = Date.parse(result.data.expiresAt);
+    const expiresAt = Number.isFinite(readAt) && Number.isFinite(until) ? new Date(app.api.now() + until - readAt).toISOString() : result.data.expiresAt;
+    Object.assign(pair, { state: 'waiting', id: result.data.id, poll: result.data.poll, verification: result.data.verification, expiresAt, host: result.data.host ?? '' });
+    pollFromPhone(app);
   } catch (error) {
-    app.phoneBusy = false;
-    renderPhoneError(app, error);
+    if (pair !== app.phonePair || pair.state !== 'asking' || pair.busy) return;
+    pair.state = error?.code === 'pairing_closed' ? 'closed' : 'failed';
   }
+  if (!app.disposed && !app.api.token) renderSignedOut(app);
+}
+
+function pollFromPhone(app) {
+  clearTimeout(app.phonePairTimer);
+  app.phonePairTimer = setTimeout(async () => {
+    const pair = app.phonePair;
+    // The host may have approved just before expiry. Read its last answer even if the local deadline has passed.
+    if (!pair || !['waiting', 'expired'].includes(pair.state) || pair.busy || app.disposed) return;
+    try {
+      const result = await request(app.api, 'POST', '/auth/phone', { body: { action: 'poll', id: pair.id, poll: pair.poll } });
+      if (pair !== app.phonePair || !['waiting', 'expired'].includes(pair.state) || pair.busy || app.disposed) return;
+      const answer = result.data;
+      if (answer.state === 'approved' && answer.token) {
+        clearTimeout(app.phonePairDeadline);
+        app.phonePair = null; app.api.homeReadAt = Date.parse(result.meta?.readAt ?? '') || app.api.now();
+        await bootSession(app, { token: answer.token, audience: 'phone', expiresAt: answer.expiresAt, capabilities: answer.capabilities ?? [] });
+        return;
+      }
+      if (answer.state !== 'pending') { pair.state = answer.state === 'approved' ? 'failed' : answer.state; renderSignedOut(app); return; }
+    } catch (error) {
+      if (pair !== app.phonePair || !['waiting', 'expired'].includes(pair.state) || pair.busy || app.disposed) return;
+      if (error?.status === 401 || error?.status === 404) { pair.state = 'expired'; renderSignedOut(app); return; }
+    }
+    if (pair.state === 'waiting') pollFromPhone(app);
+  }, PHONE_POLL_MS);
+  app.phonePairTimer.unref?.();
+}
+
+async function cancelPhoneAsk(app) {
+  const pair = app.phonePair;
+  if (!pair) return;
+  clearTimeout(app.phonePairTimer);
+  pair.busy = true; renderSignedOut(app);
+  try { if (pair.id) await request(app.api, 'POST', '/auth/phone', { body: { action: 'cancel', id: pair.id, poll: pair.poll } }); } catch { /* the request ends on its own */ }
+  pair.busy = false; pair.state = 'cancelled';
+  renderSignedOut(app);
 }
 
 // Nothing listening answers at once with a refused connection; a service that is up answers anything, slowly or not.
@@ -5219,6 +7082,19 @@ const SESSION_COPY = {
 };
 
 const ACTION_COPY = {
+  // Devices (B21e)
+  put_out_unavailable: "devicePutOutUnavailable",
+  put_out_self: "devicePutOutSelf",
+  pairing_closed: "devicePairingClosed",
+  home_closed: "devicePairingClosed",
+  pairing_expired: "devicePairingExpired",
+  pairing_changed: "devicePairingChanged",
+  pairing_not_pending: "devicePairingExpired",
+  pairing_unknown: "devicePairingExpired",
+  relan_unavailable: "deviceNetworkUnavailable",
+  enrollment_expired: "devicePairingExpired",
+  enrollment_changed: "devicePairingChanged",
+  enrollment_not_pending: "devicePairingExpired",
   resource_exists: "libraryDestinationExists",
   project_unavailable: "libraryProjectUnavailable",
   invalid_folder: "libraryInvalidFolder",
@@ -5231,6 +7107,10 @@ const ACTION_COPY = {
   note_required: "noteRequired",
   account_label_taken: "accountLabelTaken",
   revision_conflict: "revisionConflict",
+  // Delete for good (the engine's refusals).
+  session_running: "deleteSessionRunning",
+  unit_has_reports: "deleteHasReports",
+  cluster_has_children: "deleteHasChildren",
   configuration_changed: "settingsConfigurationChanged",
   phone_read_only: "phoneReadOnly",
   forbidden: "actionForbidden",
@@ -5287,10 +7167,13 @@ const TASK_COPY = {
 function showOutcome(app, note, code = null, tone = "status", scope = null, key = null) {
   app.actionBuild = typeof note === "function" ? note : null;
   app.actionNote = app.actionBuild ? app.actionBuild(app.language) : note;
+  app.actionUndo = null; app.actionDetail = null;
   app.actionCode = code;
   app.actionTone = tone;
   app.actionScope = scope ?? noteScope(app);
   app.actionKey = key;
+  app.actionAt = app.api?.now?.() ?? Date.now();
+  if (app.actionScope === "settings" && app.api) armToastExpiry(app);
 }
 
 function clearMatchedError(app, key) {
@@ -5342,8 +7225,8 @@ function actionControls(app, t, selected) {
   // Claude Code and Cursor are not confined: say whether this agent asks first or works automatically. Confined clients show nothing.
   if (selected && caps.includes('unit.create') && ['claude', 'cursor'].includes(selected.runsIn?.client) && (!app.startPermissions || app.startPermissionsStale) && !(Date.now() - (app.permissionsFailedAt ?? 0) < 30000)) refreshPermissions(app);
   if (selected && app.startPermissions && ['claude', 'cursor'].includes(selected.runsIn?.client)) {
-    const automatic = Boolean(automaticGrant(app.startPermissions, selected));
-    row.append(element(document, 'p', { class: 'native-mode', 'data-native-mode': automatic ? 'automatic' : 'supervised', text: startText(app.language, automatic ? 'automaticNotConfined' : 'asksFirst') }));
+    const askFirst = Boolean(automaticGrant(app.startPermissions, selected));
+    row.append(element(document, 'p', { class: 'native-mode', 'data-native-mode': askFirst ? 'supervised' : 'automatic', text: startText(app.language, askFirst ? 'asksFirst' : 'automaticNotConfined') }));
   }
   // Only the action that can happen shows: Start, Stop while a session runs, or a notice while the machine does not answer.
   const sessionId = selected?.sessionIds?.[0];
@@ -5538,14 +7421,13 @@ function beginAlias(app, id, rowId = null) {
   renderShell(app);
 }
 
-function aliasField(app, unit) {
+function aliasInput(app, unit) {
   const edit = app.aliasEdit;
   const document = app.root.ownerDocument;
   const t = (key, variables) => text(app.language, key, variables);
-  const field = element(document, "div", { class: "alias-edit", "data-alias-edit": unit.id });
   const input = element(document, "input", { "data-alias-input": unit.id, "data-keep": keepId("alias", unit.id), "aria-label": t("alias"), "aria-describedby": "alias-hint", maxlength: "128", disabled: edit.saving ? "" : null });
   input.value = edit.value;
-  input.addEventListener("input", () => { edit.value = input.value; });
+  input.addEventListener("input", () => { edit.value = input.value; edit.touched = true; });
   input.addEventListener("keydown", (event) => {
     if (!["Enter", "Escape"].includes(event.key)) return;
     event.preventDefault?.();
@@ -5556,9 +7438,30 @@ function aliasField(app, unit) {
       focusUnitRow(app, unit.id);
     } else if (event.key === "Enter") saveAlias(app, edit);
   });
-  field.append(input, mapButton(app, "save-alias", t("save"), () => saveAlias(app, edit), { disabled: edit.saving ? "" : null }), element(document, "small", { class: "unit-original", text: unit.unit }), element(document, "p", { id: "alias-hint", class: "field-hint", text: t("aliasHint", { unit: unit.unit }) }));
+  return input;
+}
+
+function aliasField(app, unit) {
+  const edit = app.aliasEdit;
+  const document = app.root.ownerDocument;
+  const t = (key, variables) => text(app.language, key, variables);
+  const field = element(document, "div", { class: "alias-edit", "data-alias-edit": unit.id });
+  field.append(aliasInput(app, unit), mapButton(app, "save-alias", t("save"), () => saveAlias(app, edit), { disabled: edit.saving ? "" : null }), element(document, "small", { class: "unit-original", text: unit.unit }), element(document, "p", { id: "alias-hint", class: "field-hint", text: t("aliasHint", { unit: unit.unit }) }));
   if (edit.error) field.append(element(document, "p", { role: "alert", text: edit.error }));
   return field;
+}
+
+// Renaming where the name stands (board 4-11b): the header's name is an input, Enter saves, Escape leaves it. A failure says so under the header.
+function renameInHeader(app, header, unit) {
+  const edit = app.aliasEdit, name = header.querySelector?.('.o-cn');
+  if (!name) return null;
+  // The input holds the name the conversation has now (board 4-11b: "Builder app" and the caret), not an empty alias.
+  if (!edit.value && !edit.touched) edit.value = unitDisplayName(unit);
+  const document = app.root.ownerDocument, input = aliasInput(app, unit);
+  input.setAttribute('class', 'o-name-edit');
+  (name.parentNode ?? name.parent)?.insertBefore(input, name);
+  name.remove();
+  return edit.error ? element(document, 'p', { class: 'field-hint o-name-error', role: 'alert', text: edit.error }) : null;
 }
 
 function focusUnitRow(app, id) {
@@ -5570,6 +7473,9 @@ async function saveAlias(app, edit) {
   if (edit.saving || app.aliasEdit !== edit) return;
   const input = app.root.querySelector(`[data-alias-input="${edit.id}"]`);
   if (input) edit.value = input.value;
+  // The name the header showed, kept as it was, is no rename: a conversation with no alias does not get one equal to its name.
+  const named = unitById(app, edit.id);
+  if (named && !edit.previous && edit.value.trim() === unitDisplayName(named)) { app.aliasEdit = null; renderShell(app); return; }
   if (edit.value.length > 128 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(edit.value)) {
     edit.error = text(app.language, "invalidAlias");
     edit.focus = true;
@@ -5584,11 +7490,12 @@ async function saveAlias(app, edit) {
     app.store.indexes.units.set(edit.id, result.data);
     app.aliasEdit = null;
     await reloadList(app.unitList);
-    showMapToast(app, text(app.language, "aliasSaved", { unit: displayName(result.data.unit), alias: result.data.alias || displayName(result.data.unit) }), async (record) => {
+    // Renamed (B21c, board frame 13.5): what it is called now, what it was called, and Undo.
+    showMapToast(app, text(app.language, "aliasSaved", { alias: result.data.alias || displayName(result.data.unit) }), async (record) => {
       const current = (await request(app.api, "GET", "/units/:unitId", { params: { unitId: edit.id } })).data;
       await setUnitAlias(app.api, current, edit.previous, record.operation);
       await reloadList(app.unitList);
-    });
+    }, null, text(app.language, "aliasSavedDetail", { unit: edit.previous || displayName(result.data.unit) }));
     renderShell(app);
     focusUnitRow(app, edit.id);
   } catch (error) {
@@ -5619,28 +7526,17 @@ function unitMenu(app, unit) {
 
 function removalText(app, key, unit = "") {
   const copy = {
-    title: ["Remove {unit}?", "¿Quitar {unit}?"],
-    body: ["It leaves the Map and Hierarchy. Its chat and mailbox move to Archived and its tasks stay in the project. A session running now is stopped first.", "El agente deja de aparecer en el Mapa y la Jerarquía. El chat y el buzón pasan a Archivados; las tareas permanecen en el proyecto. Una sesión en ejecución se detiene primero."],
-    confirm: ["Remove agent", "Quitar agente"],
+    confirm: ["Remove", "Quitar"],
     archived: ["Archived", "Archivados"],
   };
   return copy[key][app.language === "es" ? 1 : 0].replace("{unit}", unit);
 }
 
+// Removing an agent moves it, its chat and its mailbox to Archived, and Undo brings it back, so it is not something that cannot
+// be undone: it acts at once and its result toast offers Undo (B21c, the rule of board frame 13.1). The removal, with any session
+// it has to stop first, runs in the background, in Activity.
 function removeSelectedUnit(app, unit) {
-  const dialog = showDialog(app.root.ownerDocument, {
-    title: removalText(app, "title", unitDisplayName(unit)), body: removalText(app, "body"),
-    confirm: removalText(app, "confirm"), cancel: text(app.language, "cancel"), retry: text(app.language, "retry"),
-    // The dialog closes at once; the removal, with any session it has to stop first, runs in the background, in Activity.
-    onConfirm: () => { enqueueDeletion(app, { units: [unit.id] }); },
-  });
-  dialog.setAttribute("data-remove-unit", unit.id);
-  Object.assign(dialog.style, { width: "480px", maxWidth: "calc(100vw - 32px)", padding: "24px", borderRadius: "var(--radius-panel)", background: "var(--panel)", border: "1px solid var(--line2)" });
-  Object.assign(dialog.querySelector("h2").style, { fontSize: "18px", fontWeight: "700", margin: "0 0 18px" });
-  Object.assign(dialog.querySelector("p").style, { fontSize: "13.5px", color: "var(--mute)", margin: "0 0 18px" });
-  const buttons = dialog.querySelectorAll("button");
-  for (const button of buttons) Object.assign(button.style, { minWidth: "32px", minHeight: "32px" });
-  Object.assign(buttons[1].style, { background: "var(--remove-fill, var(--error))", borderColor: "var(--remove-border, var(--error))", color: "var(--remove-ink, var(--error-ink))" });
+  enqueueDeletion(app, { units: [unit.id] });
 }
 
 function selectionInspector(app, t, units) {
@@ -5677,7 +7573,7 @@ function pickInspector(app, t, { units, clusters }) {
     ...agents.map(unit => item(hierarchyIcon(unit), unitDisplayName(unit), roleLabel(app.language, unit.role, unit.roleName))));
   const actions = element(document, 'div', { class: 'pick-actions' });
   if (agents.length && caps.includes('chat.manage')) actions.append(element(document, 'button', { type: 'button', class: 'btn primary', 'data-action': 'pick-message',
-    onclick: () => { const ids = agents.map(unit => unit.id); app.hierarchySelection.clear(); ensureMap(app).onGroupMessage(ids); } }, icon(document, 'users'), t('pickMessageGroup')));
+    onclick: () => { const ids = agents.map(unit => unit.id); app.hierarchySelection.clear(); ensureMap(app).onGroupMessage(ids); } }, icon(document, 'users'), t('messageAll', { count: agents.length })));
   if (!groups.length && caps.includes('chat.manage')) actions.append(element(document, 'button', { type: 'button', class: 'btn', 'data-action': 'pick-move',
     onclick: () => openMoveAgents(app, agents) }, icon(document, 'folder'), t('pickMove')));
   actions.append(element(document, 'button', { type: 'button', class: 'btn danger', 'data-action': 'pick-delete', text: t('pickDelete', { count }),
@@ -5735,6 +7631,8 @@ function openCluster(app, id) {
 function selectGroup(app, id) {
   const group = app.store.indexes.groups.get(id);
   if (!group || group.deleted) return;
+  app.addAgent = null;
+  app.projectPanelId = null;
   app.waitingOpen = false;
   app.store.selected.groupId = id;
   app.store.selected.unitId = null;
@@ -5760,26 +7658,38 @@ async function refreshGroups(app) {
   if (app.chatList) await reloadList(app.chatList);
 }
 
-function showMapToast(app, label, undo, until = null) {
-  clearTimeout(app.mapToastTimer);
-  const toast = { key: `map-undo:${operationId()}`, label, undo, until: typeof until === "number" ? until : app.api.now() + 10000 };
+// A passing result is a toast (B21c): it leaves after 6 s, or sooner when its Undo ends sooner; up to three show at once.
+function showMapToast(app, label, undo, until = null, detail = '') {
+  const at = app.api.now();
+  const toast = { key: "map-undo:" + operationId(), label, detail, undo, at, undoUntil: typeof until === "number" ? until : at + 10000, until: resultUntil(at, until) };
   app.mapToast = toast;
-  app.mapToastTimer = setTimeout(() => {
-    if (app.mapToast === toast) { app.mapToast = null; if (!app.disposed) renderShell(app); }
-  }, Math.max(0, toast.until - app.api.now()));
+  app.resultToasts = [...(app.resultToasts ?? []).filter(item => item.until > at), toast].slice(-3);
+  armToastExpiry(app);
 }
 
-function mapToast(app, t) {
-  const toast = app.mapToast;
-  // A notice floats over the bottom of the window, as the board draws it, with its Undo beside the text.
-  const node = element(app.root.ownerDocument, "div", { class: "map-toast", role: "status", "data-map-toast": "true", text: toast.label },
-    icon(app.root.ownerDocument, "check"));
-  if (toast.undo && app.api.now() < toast.until) node.append(element(app.root.ownerDocument, "button", { type: "button", class: "btn ghost", "data-action": "map-undo", text: t("undo"), onclick: () => settle(app, toast.key, t("working"), async (record) => {
+// The next result to leave draws the shell again when it does.
+function armToastExpiry(app) {
+  clearTimeout(app.mapToastTimer);
+  const now = app.api.now();
+  const times = [...(app.resultToasts ?? []).map(item => item.until), app.actionScope === "settings" && app.actionTone !== "error" && app.actionAt ? app.actionAt + 6000 : null].filter(at => typeof at === "number" && at > now);
+  if (!times.length) return;
+  app.mapToastTimer = setTimeout(() => {
+    const at = app.api.now();
+    app.resultToasts = (app.resultToasts ?? []).filter(item => item.until > at);
+    if (app.mapToast && app.mapToast.until <= at) app.mapToast = null;
+    if (!app.disposed) { renderShell(app); armToastExpiry(app); }
+  }, Math.max(0, Math.min(...times) - now));
+}
+
+function resultToast(app, t, toast) {
+  const undo = toast.undo && app.api.now() < toast.undoUntil ? { id: "map-undo", label: t("undo"), icon: "undo", className: "btn ghost nb-act", run: () => settle(app, toast.key, t("working"), async (record) => {
     await toast.undo(record);
+    app.resultToasts = (app.resultToasts ?? []).filter(item => item !== toast);
     if (app.mapToast === toast) app.mapToast = null;
     renderShell(app);
-  }) }));
-  return node;
+  }) } : null;
+  return { key: toast.key, tone: "result", at: toast.at, until: toast.until, title: toast.label, detail: toast.detail || "", action: undo, className: "map-toast", attributes: { "data-map-toast": "true" },
+    onClose: () => { app.resultToasts = (app.resultToasts ?? []).filter(item => item !== toast); if (app.mapToast === toast) app.mapToast = null; renderShell(app); } };
 }
 
 function confirmConnection(app, sourceId, targetIds, retained = null, priorError = null) {
@@ -5953,12 +7863,13 @@ function openSessionForm(app, unit) {
 }
 
 function confirmStop(app, sessionId, unit) {
-  showDialog(app.root.ownerDocument, {
+  confirmIrreversible(app.root.ownerDocument, showDialog, {
     title: text(app.language, "stopSessionTitle", { name: unit ? unitDisplayName(unit) : "" }),
     body: text(app.language, "stopSessionBody"),
     confirm: text(app.language, "stopSession"),
     cancel: text(app.language, "cancel"),
     retry: text(app.language, "retry"),
+    irreversible: false,
     onConfirm: async () => {
       try {
         const stopped = await stopSession(app.api, sessionId, app.stopOperation ?? null);
@@ -6116,6 +8027,8 @@ function leadChoices(app) {
 function noteSession(app, data) {
   const state = data.session?.state;
   if (!state || !SESSION_COPY[state]) return;
+  // While Stop all or Resume all shows its list, that list says what each session did; one note per session would repeat it.
+  if (app.sweep?.open) return;
   showOutcome(app, (language) => text(language, SESSION_COPY[state]), state);
 }
 
@@ -6144,6 +8057,8 @@ function cancelSessionStart(app) {
 
 function messageSender(app, message) {
   if (!message?.fromId) return text(app.language, "unknown");
+  // The person's own message reads "You" / "Persona" (board 4-03a), not the record's name "Master".
+  if (message.fromId === 'root:master') return text(app.language, 'person');
   const unit = unitById(app, message.fromId);
   return unit ? unitDisplayName(unit) : readableIdentity(message.fromId, text(app.language, 'person'));
 }
@@ -6157,6 +8072,89 @@ function frameAgentTabs(app, panel, subject) {
   panel.setAttribute('data-agent-tab', agentTabs.tab);
   panel.append(renderSessionTabs(document, agentTabs, app.language, tab => selectSessionTab(app, agentTabs, tab)));
   return { sessionView, agentTabs };
+}
+
+// The name of a group chat, typed in its header (board 7-2d). It is saved with PATCH /chats/:chatId and a `title`: the route that takes a title
+// is the Engine package's (P11); until the service answers it, a refusal is shown under the name and the name stays as the chat has it.
+function groupNameInput(app, id) {
+  const edit = app.groupNameEdit, document = app.root.ownerDocument;
+  const input = element(document, 'input', { class: 'o-name-edit', 'data-chat-title-input': id, 'data-keep': keepId('chat-title', id), 'aria-label': text(app.language, 'alias'), maxlength: '80', disabled: edit.saving ? '' : null });
+  input.value = edit.value;
+  input.addEventListener('input', () => { edit.value = input.value; });
+  input.addEventListener('keydown', event => {
+    if (!['Enter', 'Escape'].includes(event.key)) return;
+    event.preventDefault?.(); event.stopPropagation?.();
+    if (event.key === 'Escape') { app.groupNameEdit = null; renderShell(app); return; }
+    saveGroupName(app, edit);
+  });
+  if (!edit.focused) { edit.focused = true; Promise.resolve().then(() => { input.focus?.(); input.select?.(); }); }
+  return input;
+}
+
+async function saveGroupName(app, edit) {
+  if (edit.saving) return;
+  const chat = app.store.indexes.chats.get(edit.chatId) ?? (app.thread?.chat?.id === edit.chatId ? app.thread.chat : null);
+  const group = edit.groupId ? app.store.indexes.groups.get(edit.groupId) : null;
+  const title = String(edit.value ?? '').trim(), current = displayName(group?.title ?? chat?.title);
+  if (!title || title === current) { app.groupNameEdit = null; renderShell(app); return; }
+  edit.saving = true; renderShell(app);
+  try {
+    if (group) {
+      // A group of the M1ND is named through its record (the room's header reads it); its chat keeps the title the service gives it.
+      const operation = createOperation({ method: 'PATCH', path: '/clusters/:clusterId', params: { clusterId: group.id }, body: { title, machine: startMachine(app), expectedRevision: group.revision } });
+      await request(app.api, 'PATCH', operation.path, { operation });
+      await loadStartReports(app);
+    } else {
+      // A chat that is only a chat takes its name by `PATCH /chats/:chatId` with a `title` (1 to 80 characters).
+      const result = await manageChat(app.api, app.thread?.chat?.id === chat.id ? app.thread.chat : chat, { title });
+      if (app.thread?.chat?.id === chat.id) app.thread.chat = result.data;
+      app.store.indexes.chats.set(chat.id, result.data);
+    }
+    app.groupNameEdit = null;
+  } catch (error) { edit.saving = false; edit.focused = false; noteAction(app, error); }
+  if (!app.disposed) renderShell(app);
+}
+
+// The group a chat is: its record when the M1ND has one (a room, a project's own chat), else a stand-in made from the chat's members, so a group
+// chat made by Message all is shown as a room. A direct chat is no group.
+function groupOfChat(app, chat) {
+  if (!chat || chat.kind === 'direct') return null;
+  const real = app.store.indexes.groups.get(chat.id) ?? [...app.store.indexes.groups.values()].find(group => !group.deleted && group.chatId === chat.id);
+  if (real) return real.deleted ? null : real;
+  return chatOnlyGroup(app, chat);
+}
+
+function chatOnlyGroup(app, chat = app.thread?.chat) {
+  if (!chat || chat.kind === 'direct' || !Array.isArray(chat.members)) return null;
+  if ([...app.store.indexes.groups.values()].some(group => !group.deleted && (group.id === chat.id || group.chatId === chat.id))) return null;
+  return { id: chat.id, chatId: chat.id, title: chat.title ?? chat.id, members: chat.members.filter(id => id !== 'root:master'), link: { kind: 'none' }, standIn: true, revision: chat.revision };
+}
+
+// The room's header, through the 'header' hook like an agent's (kind 'room': no unit, the room's chat); while its name is being typed the name is an input.
+function roomHeader(app, group) {
+  const document = app.root.ownerDocument;
+  const header = finalHooked(app, 'header', renderRoomHeader(document, { language: app.language, cluster: group, units: roomUnits(app), onMore: () => openRoomMore(app, group) }), { unit: null, session: null, kind: 'room' });
+  const edit = app.groupNameEdit, title = header.querySelector?.('.rm-title');
+  if (edit && title && (edit.chatId === (group.chatId ?? group.id))) {
+    const input = groupNameInput(app, edit.chatId);
+    input.setAttribute('class', 'o-name-edit');
+    (title.parentNode ?? title.parent)?.insertBefore(input, title);
+    title.remove();
+  }
+  return header;
+}
+
+// A project's own chat has its project's facts under Members: the folder, the repository and what changed (the cluster's details, as before).
+function projectDetails(app, group) {
+  // A project's own chat (and any group that is not a room of several agents) has its facts under Members; a room has none.
+  if (group.standIn || isRoom(group, roomUnits(app))) return [];
+  const document = app.root.ownerDocument, model = clusterModel(app, group), actions = clusterActions(app, group);
+  // What the cluster's heading said (its branch and, for a repository added from a source, where it came from) stands first, then the details.
+  const head = renderCluster(document, model, actions), origin = head.querySelector?.('[data-cluster-origin]'), summary = head.querySelector?.('[data-cluster-summary]');
+  const facts = element(document, 'section', { class: 'cluster-facts-head', 'data-cluster-inspector': group.id }, summary, origin);
+  const details = renderClusterDetails(document, model, actions);
+  details.querySelector?.('[data-details-section="agents"]')?.remove();
+  return [facts, details];
 }
 
 function chatPanel(app, t) {
@@ -6174,9 +8172,12 @@ function chatPanel(app, t) {
       onStop: () => stopWorkStep(app, sessionView),
     }, app.api.now()));
     else {
-      panel.append(element(document, 'div', {
+      const transcript = element(document, 'div', {
         class: 'transcript', id: `session-${agentTabs.session.id}-panel`, role: 'tabpanel', 'aria-labelledby': `session-${agentTabs.session.id}-chat`,
-      }));
+      });
+      // With no conversation yet, the agent's sessions and the setup of the next one still show (B21b).
+      const line = app.mode === 'map' ? appendSessions(app, sessionHost(app), { unit: subject, transcript, messages: [], appendMessage: () => {}, overseer: subject.role === 'overseer' }) : null;
+      panel.append(finalHooked(app, 'transcript', transcript, { unit: subject, chat: null }), ...(line ? [line] : []));
       // An agent with no conversation yet still gets the composer; the first message opens the conversation.
       if ((app.store.capabilities ?? []).includes("chat.post")) panel.append(firstMessageComposer(app, t, subject));
     }
@@ -6186,24 +8187,34 @@ function chatPanel(app, t) {
   const heading = element(document, "header", { class: "chat-heading" },
     element(document, "h2", { class: "chat-title", "data-chat-title": thread.chat.id, text: displayName(thread.chat.title) || thread.chat.id }),
   );
-  const group = app.store.indexes.groups.get(thread.chat.id);
+  const group = groupOfChat(app, thread.chat);
+  // A room's chat (B21d): bubbles say to whom, agents' names are chips, a passed word and "Read by N" are lines of the timeline.
+  const roomPeopleAll = group && app.layout !== 'phone' ? roomUnits(app) : [];
+  // A room, and a group chat that is only a chat, say to whom in their bubbles and have the plan in their Work tab; a project's own chat keeps Start a plan.
+  const room = group && app.layout !== 'phone' && (group.standIn || isRoom(group, roomPeopleAll)) ? group : null;
+  const roomPeople = room ? roomMembers(room, roomPeopleAll) : [];
+  const rounds = room ? new Map((roomData(app, thread.chat.id)?.rounds ?? []).map(item => [item.messageId, item])) : new Map();
   const directUnit = thread.chat.kind === "direct" ? unitById(app, members.find((id) => id !== "root:master")) : null;
   const subject = inspectorAgent(app) ?? (directUnit && app.layout !== 'phone' ? directUnit : null);
   const sessionView = subject ? sessionViewFor(app, sessionForUnit(app, subject.id)) : null;
   const agentTabs = subject ? (sessionView ?? unitConversation(app, subject.id)) : null;
   if (agentTabs) agentTabs.detailsTab = app.layout !== 'phone';
+  // The phone shows the sessions of a conversation too: its summary, its turns and its state line with Stop or Resume (B21e).
+  const sessionUnit = directUnit && (app.layout === 'phone' || app.mode === 'map') && directUnit.role !== 'master' ? directUnit : null;
   let contextNotice = null;
   if (directUnit) heading.querySelector("h2").replaceChildren(unitNameNode(document, directUnit));
   if (members.length > 2) {
     const names = members.map((id) => unitById(app, id) ? unitDisplayName(unitById(app, id)) : readableIdentity(id, text(app.language, 'person'))).join(", ");
     heading.append(element(document, "p", { class: "chat-members", "data-chat-members": String(members.length), text: names }));
   }
-  panel.append(heading);
+  // A room's header names it above the tabs, so its chat has no heading of its own.
+  if (!room) panel.append(heading);
   if (agentTabs) {
     panel.className += ' agent-conversation';
     panel.setAttribute('data-agent-tab', agentTabs.tab);
     panel.append(renderSessionTabs(document, agentTabs, app.language, tab => selectSessionTab(app, agentTabs, tab)));
-    if (sessionView && directUnit?.role === 'overseer') {
+    // The context meter is on every agent's conversation (board 4-10), not only the Overseer's.
+    if (sessionView && directUnit) {
       const context = renderContext(document, sessionView, app.language,
         action => sessionView.context ? changeContext(app.api, sessionView, action, () => { if (!app.disposed) renderShell(app); }).catch(() => {})
           : loadSessionView(app.api, sessionView, { context: true }).then(() => { if (!app.disposed) renderShell(app); }));
@@ -6225,18 +8236,20 @@ function chatPanel(app, t) {
     start: thread.windowStart ?? 0,
   });
   thread.windowStart = windowed.start;
-  if (sessionView?.session.startedWith) {
+  if (sessionView?.session.startedWith && !(sessionUnit && sessionView.session.setup)) {
     const descriptor = sessionView.session.startedWith;
     transcript.append(renderStartedWith(document, descriptor, app.language, { open: sessionView.startedOpen,
       onToggle: open => { sessionView.startedOpen = open; }, cluster: app.store.indexes.groups.get(subject.clusterId)?.title ?? subject.scope?.name ?? '',
       task: app.store.indexes.tasks.get(descriptor.taskId)?.title ?? '', roleName: unitById(app, descriptor.unitId)?.roleName ?? null }));
   }
-  const cards = planCards(app, thread.chat); let plansMounted = false;
+  // A room's plans live in its chat (boards 7-6, 7-7), as the Work tab keeps showing them; any other chat has the card of its cluster.
+  const cards = room ? roomPlanCards(app, thread.chat) : planCards(app, thread.chat); let plansMounted = false;
   if (cards.length) panel.className += ' has-plans';
   if (!windowed.items.length) {
     // An empty list is only "no messages" once the messages were read; while they load, or when reading failed, it says so.
     const reading = app.activity?.get(`chat-load:${thread.chat.id}`);
-    if (reading?.phase === "pending") transcript.append(skeletonMark(document, t("loadingConversation"), "chat", { "data-loading": "chat" }));
+    // Only the first reading draws the skeleton; a later reload of a conversation already read keeps what it showed.
+    if (reading?.phase === "pending" && !thread.read) transcript.append(skeletonMark(document, t("loadingConversation"), "chat", { "data-loading": "chat" }));
     else if (reading?.phase === "error") transcript.append(element(document, "p", { "data-empty": "unread", text: t("chatNotRead") }));
     else {
       const canPost = (app.store.capabilities ?? []).includes("chat.post");
@@ -6246,20 +8259,56 @@ function chatPanel(app, t) {
       else transcript.append(element(document, "p", { "data-empty": "chat", text: t(canPost ? "emptyChat" : "emptyChatRead") }));
     }
   }
-  for (const message of windowed.items) {
+  // The record line each answered ask leaves (B21a) sits in time among the messages: who asked, what, the answer, when.
+  const records = directUnit && app.layout !== "phone" ? [...(app.askRecords?.get(directUnit.id) ?? [])] : [];
+  const placeRecords = (until) => {
+    while (records.length && (until === null || String(records[0].answeredAt ?? "") <= until)) transcript.append(renderAskRecord(document, records.shift(), { language: app.language, who: unitDisplayName(directUnit) }));
+  };
+  // The "Read by N" of a group's round shows once, under its last reply, before the person writes again.
+  let readBy = null, lineGroup = null;
+  const flushRead = () => { if (readBy) transcript.append(renderReadBy(document, { language: app.language, count: readBy })); readBy = null; };
+  thread.widgets ??= new Map();
+  const openOffers = openSketches(windowed.items);
+  const widgetHost = { window: document.defaultView, api: app.api, chatId: thread.chat.id, entries: thread.widgets, pass: app.widgetPass, t, language: app.language,
+    readOnly: !app.store.capabilities.includes("settings.write"), desktop: () => (app.embeddedHost ?? document.defaultView?.hivem1nd)?.widgets ?? null,
+    onSend: (body, item) => sendFromWidget(app, thread, item, body) };
+  const appendMessage = (message) => {
+    const stamped = message.timestamp || message.date || "";
+    if (stamped) placeRecords(String(stamped));
     const own = message.fromId === "root:master" || unitById(app, message.fromId)?.role === "master";
-    const article = element(document, "article", { class: own ? "bubble own" : "bubble", "data-from": message.fromId ?? "", "data-own": own ? "true" : "false" });
+    if (room && own) flushRead();
+    // An agent's message that opens with a member's name is addressed to that member: an outlined bubble, or one line each.
+    const addressed = room && !own ? addressedTo(message.body || '', roomPeople) : null;
+    const target = addressed?.to ? unitById(app, addressed.to) : null;
+    const oneLine = Boolean(room && target && app.roomCompact?.has(room.id));
+    const lineOpen = oneLine && Boolean(app.roomOpenLines?.has(message.id));
+    const article = element(document, "article", { class: own ? "bubble own" : oneLine ? `bubble rm-msg-line${lineOpen ? ' open' : ''}` : target ? "bubble rm-to" : "bubble",
+      "data-from": message.fromId ?? "", "data-own": own ? "true" : "false", ...(target ? { "data-to": target.id } : {}) });
     const when = formatShortTime(app.language, message.timestamp || message.date || "");
     // The sender's name leads every bubble so each message says who wrote it; the time follows, quieter.
+    const toWhom = room ? element(document, "span", { class: "bubble-to", text: own ? '' /* the board (7-3a, 7-3c) draws no "to everyone" under the person's own message */ : target ? roomText(app.language, 'to', { name: unitDisplayName(target) }) : '' }) : null;
     article.append(element(document, "p", { class: "bubble-meta" },
+      ...(oneLine ? [element(document, "span", { class: "rm-line-av", "aria-hidden": "true" }, pathIcon(document, roomLeader(room, roomPeopleAll)?.id === message.fromId ? 'M12 4a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5M6 15a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5M18 15a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5M12 9v3M7.5 15.5 12 12l4.5 3.5' : 'M4 5h16v14H4zM8 10l3 2-3 2M13 15h3', 'icon'))] : []),
       element(document, "strong", { class: "bubble-from", text: messageSender(app, message) }),
-      ...(when ? [element(document, "time", { class: "bubble-time", text: when })] : [])));
-    const row = element(document, "p", {
+      ...(toWhom?.textContent ? [toWhom] : []),
+      ...(when ? [element(document, "time", { class: "bubble-time", text: when })] : []),
+      ...(oneLine ? [pathIcon(document, lineOpen ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6', 'icon rm-line-chev')] : [])));
+    if (oneLine) {
+      article.setAttribute('role', 'button'); article.setAttribute('tabindex', '0'); article.setAttribute('aria-expanded', String(lineOpen));
+      // A link inside an open line opens; it does not fold the line.
+      const toggle = event => { if (event?.target?.closest?.('a')) return; app.roomOpenLines ??= new Set(); if (app.roomOpenLines.has(message.id)) app.roomOpenLines.delete(message.id); else app.roomOpenLines.add(message.id); renderShell(app); };
+      article.addEventListener('click', toggle);
+      article.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault?.(); toggle(); } });
+    }
+    const row = element(document, "div", {
       "data-message": message.id,
       "data-read": message.read ? "true" : "false",
       "data-pending": message.pending ? (message.failed ? "failed" : "true") : null,
-      text: message.body || message.subject || "",
     });
+    const words = room && target ? addressed.body : message.body || message.subject || "";
+    // A folded line of a room is one line of plain words; everywhere else the message is drawn formatted.
+    if (oneLine && !lineOpen) row.append(...renderSegments(document, plainLine(words), roomPeople));
+    else appendMessageText(document, row, words, room ? { decorate: value => renderSegments(document, value, roomPeople).map(part => typeof part === 'string' ? document.createTextNode(part) : part) } : {});
     article.append(row);
     const parts = messageParts(message.attachments);
     if (parts.images.length) {
@@ -6267,19 +8316,52 @@ function chatPanel(app, t) {
       article.append(renderGallery(document, { images: parts.images, t, state: galleryState(thread.galleries, message.id, parts.images.length),
         imageFor: (id) => message.pending ? null : chatImage(app, thread.chat.id, id), onChange: () => renderShell(app) }));
     }
+    // The screenshots and the console of a test in the browser sit under the text, as the board draws them (4-08).
+    if (parts.shots.length) article.append(renderShots(document, parts.shots, { t, imageFor: (id) => message.pending ? null : chatImage(app, thread.chat.id, id) }));
+    for (const lines of parts.consoles) article.append(renderConsole(document, lines, { t }));
+    // The sketch an agent offers is a widget under the message until the person sends it or sets it aside (4-07a, 4-07b).
+    let sketchNode = null;
+    if (!message.pending && parts.sketches.length && openOffers.has(message.id) && directUnit) {
+      thread.sketches ??= new Map();
+      const kept = thread.sketches.get(message.id) ?? { mode: "screen", strokes: [], text: "", busy: false, error: "", closed: false };
+      thread.sketches.set(message.id, kept);
+      if (!kept.closed) sketchNode = (renderSketch(document, { language: app.language, draft: kept, onChange: () => renderShell(app), onCancel: () => { kept.closed = true; renderShell(app); },
+        onSend: (draft) => {
+          draft.busy = true; draft.error = "";
+          renderShell(app);
+          sendSketch(app, thread, directUnit, parts.sketches[0], draft, message.id).then(() => { thread.sketches.delete(message.id); }).catch((error) => { draft.error = error?.message ?? String(error); })
+            .finally(() => { draft.busy = false; if (!app.disposed) renderShell(app); });
+        } }));
+    }
     if (parts.actions.length) article.append(renderActions(document, parts.actions, { t, titleOf: (action) => chatActionTitle(app, action), onOpen: (action) => openChatAction(app, action) }));
+    // The team the Overseer made is a card of its agents; a refusal of a client that is not connected offers two ways on (6-09a, 6-09b).
+    for (const team of parts.teams) { const card = teamCardFor(app, team); if (card) article.append(card); }
+    if (parts.offers.length && !message.pending) article.append(renderProviderOffer(document, { language: app.language, offers: parts.offers, onUse: offer => useClientInstead(app, thread, offer), onSettings: () => navigate(app, 'settings', 'agents') }));
+    // An inline widget sits under the text; a floating one draws nothing here. A widget's answer says where it came from.
+    if (!message.pending && parts.widgets.length) article.className += ' has-widget';
+    if (!message.pending) for (const item of parts.widgets) article.append(inlineWidget(document, widgetHost, message, item));
+    // The floating windows kept from the last session learn their package's hash from the parts of the messages the app reads.
+    if (!message.pending && parts.floating.length) app.widgetLayer?.know(thread.chat.id, parts.floating);
+    // A widget file an agent gave is a card that saves it.
+    for (const file of parts.files) {
+      article.append(renderFileCard(document, { language: app.language, label: file.label, size: file.size, onSave: () => {
+        void saveWidgetFile({ api: app.api, document, chatId: thread.chat.id, assetId: file.assetId, label: file.label, language: app.language,
+          desktop: (app.embeddedHost ?? document.defaultView?.hivem1nd)?.widgets ?? null });
+      } }));
+    }
+    if (parts.answer) article.append(sentFromWidget(document, t));
     if (own) {
-      Object.assign(article.style, { background: "transparent", color: "var(--text)", padding: "0 0 0 28px", gap: "4px" });
+      Object.assign(article.style, { background: "transparent", color: "var(--text)", padding: "0 0 0 24px", gap: "4px" });
       // A message of pictures or buttons alone has no text, so it draws no empty bubble.
-      if (row.textContent || message.failed) Object.assign(row.style, { background: "var(--me)", color: "var(--me-text)", padding: "10px 14px", borderRadius: "16px 16px 4px 16px", fontSize: "14.5px", ...(message.failed ? { border: "1px solid var(--error)" } : {}) });
+      if (row.textContent || message.failed) Object.assign(row.style, { background: "var(--me)", color: "var(--me-text)", padding: "8px 16px", borderRadius: "16px 16px 4px 16px", fontSize: "14.5px", ...(message.failed ? { border: "1px solid var(--error)" } : {}) });
       const meta = article.querySelector(".bubble-meta");
       Object.assign(meta.style, { justifyContent: "flex-end", color: "var(--mute)" });
-      const { key: state, at } = sentLineState(message);
+      const { key: state, at } = sentLineState(message, { queued: queuedBehindTurn(message, sessionUnit?.live) });
       const label = sendText(app, state, { time: at ? formatClock(app.language, at) : "" });
       const status = message.pending && !message.failed ? progressMark(document, label) : element(document, "span", { text: label });
       status.setAttribute("data-send-state", state);
-      Object.assign(status.style, { fontSize: "12px", color: message.failed ? "var(--error)" : "var(--mute)" });
-      if (!message.pending && !message.failed) status.prepend?.(element(document, "span", { "aria-hidden": "true", text: "✓", style: "font-size:12px;margin-right:6px" }));
+      Object.assign(status.style, { fontSize: "12px", color: message.failed ? "var(--error)" : "var(--mute)", justifySelf: "end" });
+      if (!message.pending && !message.failed) status.prepend?.(element(document, "span", { "aria-hidden": "true", text: "✓", style: "font-size:12px;margin-right:8px" }));
       article.append(status);
     }
     if (message.failed) {
@@ -6302,15 +8384,41 @@ function chatPanel(app, t) {
         },
       }));
     }
-    transcript.append(article);
+    // One-line messages in a row share one frame; any other message closes it.
+    if (oneLine) {
+      if (!lineGroup || transcript.lastChild !== lineGroup) { lineGroup = element(document, 'div', { class: 'rm-lines', 'data-room-lines': 'true' }); transcript.append(lineGroup); }
+      lineGroup.append(article);
+    } else { lineGroup = null; transcript.append(article); if (sketchNode) transcript.append(sketchNode); }
+    // An agent that is also a member of another room and names it read it there (B21d, an agent in two rooms).
+    const readIn = room && !own ? alsoReadIn(message, room, [...app.store.indexes.groups.values()], roomPeopleAll) : null;
+    if (readIn) { lineGroup = null; transcript.append(renderAlsoRead(document, { language: app.language, name: messageSender(app, message), room: displayName(readIn.title), id: readIn.id })); }
     if (own && !plansMounted) { transcript.append(...cards); plansMounted = true; }
-  }
+    // The round the person's message opened: the word the leader passed, and once a group's round is over, who read it only.
+    const round = own ? rounds.get(message.id) : null;
+    if (round) {
+      for (const pass of round.passed ?? []) {
+        transcript.append(renderPassLine(document, { language: app.language, lead: unitById(app, pass.by) ? unitDisplayName(unitById(app, pass.by)) : pass.by, to: unitById(app, pass.to) ? unitDisplayName(unitById(app, pass.to)) : pass.to, at: pass.at }));
+      }
+      if (round.done && round.readBy > 0) readBy = round.readBy;
+    }
+  };
+  // An agent's conversation on the desktop holds its sessions (B21b): each one's setup summary and brief where it started, the
+  // messages, each turn's folded process, the setup of a session not started yet, and the state line above the message box.
+  let sessionState = null;
+  if (sessionUnit) {
+    sessionState = appendSessions(app, sessionHost(app), { unit: sessionUnit, transcript, messages: windowed.items, appendMessage, overseer: sessionUnit.role === 'overseer' });
+    if (transcript.querySelector?.('.ss-setup, .ss-sum')) transcript.querySelector('[data-empty="chat"]')?.remove?.();
+  } else for (const message of windowed.items) appendMessage(message);
+  placeRecords(null);
+  flushRead();
   if (!plansMounted) transcript.append(...cards);
   if (contextNotice) transcript.append(contextNotice);
-  if (app.planDraft?.draft.chatId === thread.chat.id && app.layout !== 'phone') transcript.append(renderPlanDraft(app));
-  if (group && app.layout !== 'phone') {
+  // The plan being edited opens larger, as a sheet over the chat and the canvas; closing it returns to the card in the chat (B21b).
+  const planSheet = app.planDraft?.draft.chatId === thread.chat.id && app.layout !== 'phone' ? renderPlanSheet(app) : null;
+  // A room's plan is asked for in its chat and kept in its Work tab (B21d); a cluster keeps its Start a plan.
+  if (group && !room && app.layout !== 'phone') {
     const lead = clusterLead(group, app.unitList?.catalog ?? []);
-    transcript.append(mapButton(app, 'start-plan', startText(app.language, lead ? 'startPlan' : 'choosePlanner'), () => openPlanDraft(app, group).catch(error => noteAction(app, error))));
+    transcript.append(mapButton(app, 'start-plan', startText(app.language, 'startPlan'), () => openPlanDraft(app, group).catch(error => noteAction(app, error))));
     if (app.waitingRecord?.item?.planId && app.waitingRecord.item.chatId === thread.chat.id) transcript.append(renderWaitingRecord(app, t));
   }
   if (thread.unseen) transcript.append(element(document, "p", { "data-new-messages": "true", text: t("newMessages") }));
@@ -6369,7 +8477,7 @@ function chatPanel(app, t) {
     }, app.api.now());
     work.scrollTop = sessionView.scrollTop; work.addEventListener('scroll', () => { sessionView.scrollTop = work.scrollTop; });
     panel.append(work);
-  } else panel.append(transcript, row);
+  } else panel.append(finalHooked(app, 'transcript', transcript, { unit: subject ?? directUnit, chat: thread.chat }), row, ...(sessionState ? [sessionState] : []));
   if (caps.includes("chat.post")) {
     const composer = element(document, "input", { class: "composer", "data-composer": "true", "data-chat": thread.chat.id, "data-keep": keepId("chat", thread.chat.id), "aria-label": t("send") });
     const savedChat = inputDrafts(app).chats.get(thread.chat.id);
@@ -6381,9 +8489,10 @@ function chatPanel(app, t) {
       thread.composer = draft.value;
       syncViewerDirty(app);
     });
-    // Enter sends, as in any chat; a composition in progress (an accent or an IME) is left to finish first.
+    // Enter sends, as in any chat; a composition in progress (an accent or an IME) is left to finish first. While the @ list of a
+    // room is open, Enter picks from it instead.
     composer.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing || (room && thread.mentionPick)) return;
       event.preventDefault?.();
       submitComposer(app, composer);
     });
@@ -6397,7 +8506,10 @@ function chatPanel(app, t) {
       onclick: () => submitComposer(app, composer),
     }, icon(document, "send"));
     const recipient = directUnit?.role === 'overseer' && !directUnit.alias ? (app.language === 'es' ? 'el Overseer' : 'the Overseer') : directUnit ? unitDisplayName(directUnit) : '';
-    const name = group ? t("messageTheGroup") : directUnit ? t(app.layout !== 'phone' && app.mode === 'map' ? 'messageTo' : 'messageUnit', { name: recipient, unit: directUnit.alias || displayName(directUnit.unit) }) : t("composerLabel");
+    // A conversation whose next session is being set up asks for its first message, like one that has not started: the box draws no model chip (G5, board dv-kit chipFor).
+    const settingUp = Boolean(sessionUnit && pendingSetup(app, sessionUnit));
+    const name = settingUp ? sessionText(app.language, sessionUnit.role === 'overseer' ? 'firstMessageOverseer' : 'firstMessage')
+      : group ? t("messageTheGroup") : directUnit ? t(app.layout === 'phone' || app.mode === 'map' ? 'messageTo' : 'messageUnit', { name: recipient, unit: directUnit.alias || displayName(directUnit.unit) }) : t("composerLabel");
     const hint = group ? startText(app.language, 'goesToLead') : directUnit ? startText(app.language, 'readsNext') : t("composerHint");
     composer.setAttribute("aria-label", name);
     composer.setAttribute("placeholder", name);
@@ -6405,13 +8517,94 @@ function chatPanel(app, t) {
     if (app.layout === 'phone' || app.mode !== 'map' || !directUnit) composer.setAttribute("aria-describedby", hintId);
     const attach = element(document, "button", { type: "button", class: "composer-attach", "data-action": "attach", "aria-label": t("attachToMessage"), title: t("attachToMessage"),
       onclick: () => openAttachDialog(app, thread) }, icon(document, "plus"));
-    panel.append(element(document, "label", { class: "field composer-field" },
+    if (room) {
+      panel.append(...[roomComposer(app, { thread, room, members: roomPeople, leader: roomLeader(room, roomPeopleAll), composer, attach, send })].flat());
+      if (planSheet) panel.append(planSheet);
+      return panel;
+    }
+    panel.append(finalHooked(app, 'composer', element(document, "label", { class: "field composer-field" },
       element(document, "span", { class: "field-label visually-hidden", text: name }),
       thread.parts?.length ? renderPendingParts(document, thread.parts, { t, titleOf: (action) => chatActionTitle(app, action), onRemove: (part) => removePart(app, thread, part) }) : null,
       element(document, "div", { class: "composer-row" }, attach, composer, send),
-      app.layout !== 'phone' && app.mode === 'map' && directUnit ? null : element(document, "p", { class: "field-hint", id: hintId, text: hint })));
+      app.layout !== 'phone' && app.mode === 'map' && directUnit ? null : element(document, "p", { class: "field-hint", id: hintId, text: hint })), { unit: directUnit ?? subject, chat: thread.chat, ...(settingUp ? { setup: true } : {}) }));
   }
+  if (planSheet) panel.append(planSheet);
   return panel;
+}
+
+// A room's message box (B21d): the text, then the line that says who answers before sending and Send. Typing @ opens the list of the
+// members not named yet; the arrows move in it, Enter or Tab names the marked one, Escape closes it.
+function roomComposer(app, { thread, room, members, leader, composer, attach, send }) {
+  const document = app.root.ownerDocument;
+  const name = roomText(app.language, 'messageTo', { name: displayName(room.title) });
+  composer.setAttribute('aria-label', name); composer.setAttribute('placeholder', name);
+  composer.setAttribute('aria-autocomplete', 'list'); composer.setAttribute('aria-controls', 'room-mention-list');
+  const line = element(document, 'div', { class: 'rm-answers-host' });
+  const host = () => composer.closest?.('[data-room-panel]') ?? composer.closest?.('.chat-panel');
+  const pick = unit => {
+    const next = insertMention(composer.value, composer.selectionStart ?? composer.value.length, unit);
+    composer.value = next.value; composer.setSelectionRange?.(next.caret, next.caret);
+    thread.mentionPick = null;
+    const draft = fieldDraft(composer); inputDrafts(app).chats.set(thread.chat.id, draft); thread.composer = draft.value;
+    refresh(); composer.focus?.();
+  };
+  const paint = () => {
+    host()?.querySelector?.('.rm-pick')?.remove?.();
+    composer.setAttribute('aria-expanded', String(Boolean(thread.mentionPick)));
+    if (!thread.mentionPick) { composer.removeAttribute('aria-activedescendant'); return; }
+    const list = renderMentionPicker(document, { language: app.language, items: thread.mentionPick.choices, active: thread.mentionPick.active, onPick: pick, leadId: leader?.id ?? null });
+    composer.setAttribute('aria-activedescendant', `room-mention-${thread.mentionPick.active}`);
+    const panel = host();
+    if (panel) { panel.append(list); placeMentionPicker(panel); }
+  };
+  const refresh = () => {
+    const named = mentionsIn(composer.value, members);
+    line.replaceChildren(renderAnswerLine(document, answerLine(app.language, { members, leader, mentions: named })));
+    const query = mentionQuery(composer.value, composer.selectionStart ?? composer.value.length);
+    const choices = query ? mentionChoices(members, named, query.query) : [];
+    thread.mentionPick = choices.length ? { choices, active: Math.min(thread.mentionPick?.active ?? 0, choices.length - 1) } : null;
+    paint();
+  };
+  composer.addEventListener('input', refresh);
+  composer.addEventListener('click', refresh);
+  composer.addEventListener('keydown', event => {
+    const open = thread.mentionPick;
+    if (!open) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      open.active = (open.active + (event.key === 'ArrowDown' ? 1 : -1) + open.choices.length) % open.choices.length; paint();
+    } else if ((event.key === 'Enter' && !event.isComposing) || event.key === 'Tab') pick(open.choices[open.active]);
+    else if (event.key === 'Escape') { thread.mentionPick = null; paint(); }
+    else return;
+    event.preventDefault?.(); event.stopPropagation?.();
+  });
+  // The first draw: the answer line for what is already written, and the list when the draft ends in an open @.
+  const named = mentionsIn(composer.value, members);
+  line.append(renderAnswerLine(document, answerLine(app.language, { members, leader, mentions: named })));
+  const field = finalHooked(app, 'composer', element(document, 'label', { class: 'field composer-field rm-composer', 'data-room-composer': room.id },
+    element(document, 'span', { class: 'field-label visually-hidden', text: name }),
+    thread.parts?.length ? renderPendingParts(document, thread.parts, { t: key => text(app.language, key), titleOf: action => chatActionTitle(app, action), onRemove: part => removePart(app, thread, part) }) : null,
+    element(document, 'div', { class: 'composer-row' }, composer),
+    element(document, 'div', { class: 'rm-composer-foot' }, attach, line, send)), { unit: null, chat: thread.chat });
+  if (thread.mentionPick) {
+    const query = mentionQuery(composer.value, composer.value.length);
+    const choices = query ? mentionChoices(members, named, query.query) : [];
+    thread.mentionPick = choices.length ? { choices, active: Math.min(thread.mentionPick.active ?? 0, choices.length - 1) } : null;
+    if (thread.mentionPick) {
+      composer.setAttribute('aria-expanded', 'true'); composer.setAttribute('aria-activedescendant', `room-mention-${thread.mentionPick.active}`);
+      return [renderMentionPicker(document, { language: app.language, items: thread.mentionPick.choices, active: thread.mentionPick.active, onPick: pick, leadId: leader?.id ?? null }), field];
+    }
+  }
+  return field;
+}
+
+function renderPlanSheet(app) {
+  const document = app.root.ownerDocument, draft = app.planDraft.draft;
+  const close = () => { if (!app.planDraft?.busy) { app.planDraft = null; renderShell(app); } };
+  const sheet = element(document, 'section', { class: 'ss-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': draft.title || startText(app.language, 'plan'), 'data-plan-sheet': draft.id ?? 'new',
+    onkeydown: event => { if (event.key === 'Escape') { event.preventDefault?.(); close(); } } },
+  element(document, 'button', { type: 'button', class: 'icon-button ss-sheet-close', 'data-action': 'close-plan-sheet', 'aria-label': startText(app.language, 'close'), title: startText(app.language, 'close'), onclick: close }, icon(document, 'close')),
+  renderPlanDraft(app));
+  return element(document, 'div', { class: 'ss-scrim', 'data-plan-scrim': 'true', onclick: event => { if (event.target?.classList?.contains?.('ss-scrim')) close(); } }, sheet);
 }
 
 // A picture of a chat is fetched once with the credential and kept as a blob URL; the view asks again on every draw.
@@ -6614,6 +8807,7 @@ function showChat(app, chat) {
   if (saved) app.thread.composer = saved.value;
   return settle(app, `chat-load:${chat.id}`, text(app.language, "loadingConversation"), async () => {
     await loadMessages(app.api, thread);
+    thread.read = true;
   });
 }
 
@@ -6679,10 +8873,10 @@ function firstMessageComposer(app, t, unit) {
     onclick: () => sendFirstMessage(app, unit, composer) }, icon(document, "send"));
   const hintId = `composer-hint-${key}`;
   composer.setAttribute("aria-describedby", hintId);
-  return element(document, "label", { class: "field composer-field" },
+  return finalHooked(app, 'composer', element(document, "label", { class: "field composer-field" },
     element(document, "span", { class: "field-label visually-hidden", text: name }),
     element(document, "div", { class: "composer-row" }, composer, send),
-    element(document, "p", { class: "field-hint", id: hintId, text: hint }));
+    element(document, "p", { class: "field-hint", id: hintId, text: hint })), { unit, chat: null });
 }
 
 // The first message opens the direct conversation with the agent, then goes out as any other message.
@@ -6697,6 +8891,8 @@ function sendFirstMessage(app, unit, composer) {
     const thread = app.thread;
     await loading;
     clearInputDraft(app, "chat", `first:${unit.id}`);
+    // A session not started yet starts with the setup above, after the message is in the conversation (B21b).
+    if (pendingSetup(app, unit)) { await startUnitSession(app, sessionHost(app), unit, body); syncViewerDirty(app); return; }
     await postMessage(app.api, thread, { body });
     syncViewerDirty(app);
   }).finally(() => { if (!app.disposed) renderShell(app); });
@@ -6706,11 +8902,23 @@ function submitComposer(app, composer) {
   const thread = app.thread;
   const chatId = thread?.chat?.id;
   const draft = composer.value;
+  // The first message of a session not started yet starts it with the setup above (B21b).
+  const agent = thread?.chat?.kind === 'direct' ? unitById(app, (thread.chat.members ?? []).find(id => id !== 'root:master')) : null;
+  if (app.layout !== 'phone' && pendingSetup(app, agent)) {
+    if (!draft.trim()) return;
+    composer.value = ''; clearInputDraft(app, 'chat', chatId);
+    startUnitSession(app, sessionHost(app), agent, draft.trim());
+    return;
+  }
   const parts = thread?.parts ?? [];
   // A picture still uploading has no id yet, so the message waits for it.
   if (!chatId || (!draft.trim() && !parts.length) || parts.some((part) => part.uploading || !part.path)) return;
   const attachments = parts.map(({ kind, path, label }) => ({ kind, path, ...(label ? { label } : {}) }));
-  const task = postMessage(app.api, thread, attachments.length ? { body: draft, attachments } : { body: draft });
+  // A room message names its agents (B21d): the service wakes them, or the leader, or the group in turn.
+  const roomGroup = groupOfChat(app, thread.chat);
+  const mentions = roomGroup && app.layout !== 'phone' && (roomGroup.standIn || isRoom(roomGroup, roomUnits(app))) ? mentionsIn(draft, roomMembers(roomGroup, roomUnits(app))) : [];
+  thread.mentionPick = null;
+  const task = postMessage(app.api, thread, { body: draft, ...(attachments.length ? { attachments } : {}), ...(mentions.length ? { mentions } : {}) });
   for (const part of parts) releasePart(app, part);
   thread.parts = [];
   composer.value = "";
@@ -6812,9 +9020,13 @@ function renderInspector(app, t, selected) {
     details.append(renderGrants(document, data.grants, t, (grant) => revokeSelectedGrant(app, selected, grant), busyGrant));
   }
   const cards = element(document, "div", { class: "action-cards", "data-action-cards": "true" });
+  // What waits on the person here is one queue of asks (B21a): permissions, reviews, the agent's own asks and, for the Overseer, join requests.
+  const entries = [];
   if (caps.includes("approval.answer")) {
     for (const approval of data.approvals ?? []) {
-      cards.append(renderApproval(document, approval, t, (item, decision) => answerSelected(app, item, decision), activityPending(app, `approval:${approval.id}`), app.store.audience !== 'phone'));
+      const node = approvalCard(app, t, approval, selected ? askMeta(app, selected.id, approval.id) : {});
+      if (approval.state === "pending") entries.push({ id: approval.id, node });
+      else cards.append(node);
     }
   }
   const tasks = data.tasks ?? [];
@@ -6837,12 +9049,21 @@ function renderInspector(app, t, selected) {
     const noteDraft = inputDrafts(app).notes.get(task.id);
     const phone = app.store.audience === "phone";
     const taskBusy = activityPending(app, `task:${task.id}`) || activityPending(app, `undo:${task.id}`);
-    cards.append(renderTask(document, task, t, (item, status, note) => status === "open" ? confirmSendBack(app, item, note) : setTaskStatus(app, item, status, note), !phone && caps.includes("task.undo") ? (item) => undoSelected(app, item) : null, noteDraft?.value ?? "", (value, start, end) => {
+    const node = renderTask(document, task, t, (item, status, note) => status === "open" ? confirmSendBack(app, item, note) : setTaskStatus(app, item, status, note), !phone && caps.includes("task.undo") ? (item) => undoSelected(app, item) : null, noteDraft?.value ?? "", (value, start, end) => {
       inputDrafts(app).notes.set(task.id, { value, start: Number.isInteger(start) ? start : value.length, end: Number.isInteger(end) ? end : value.length });
       syncViewerDirty(app);
-    }, phone ? canAccept(task) : canSendBack(task), taskBusy));
-    cards.append(openTaskDetail(document, task, t));
+    }, phone ? canAccept(task) : canSendBack(task), taskBusy, null, task.status === "review" && selected ? askMeta(app, selected.id, task.id) : null);
+    // A review is the ask card alone: what the task carries is inside it. Any other task keeps its detail beside it.
+    if (task.status === "review") entries.push({ id: task.id, node });
+    else cards.append(node, openTaskDetail(document, task, t));
   }
+  if (selected) {
+    loadCopies(app, selected.id);
+    const native = nativeAskCards(app, selected, app.store.audience === "phone");
+    entries.push(...native.pending);
+    cards.append(...native.shown);
+  }
+  if (selected && entries.length) queueAskEntries(app, selected, entries, cards);
   if (cards.children?.length) panel.append(cards);
   details.append(renderWaiting(document, data.waiting, t, (item) => openWaitingItem(app, item), data.waiting?.length ? null : showMapButton(app, document, t)));
   panel.append(details);
@@ -6948,6 +9169,7 @@ function loadInspector(app, unitId, own = null) {
     if (changed) refreshInspectorWaiting(app);
     app.store.indexes.units.set(unitId, unit.data);
     refreshCheckout(app, unitId);
+    loadAskRecords(app, unitId);
     if (app.layout !== 'phone') {
       const view = sessionViewFor(app, sessions.items.find(session => session.state !== 'stopped') ?? sessions.items[0]);
       if (view && unit.data.role === 'overseer') await loadSessionView(app.api, view, { context: true });
@@ -6955,6 +9177,13 @@ function loadInspector(app, unitId, own = null) {
     if (!app.disposed) renderShell(app);
     if (app.sessionRequestId || (app.answerId && app.answerApprovalId) || app.revocationRequestId) recheckTracked(app);
   });
+}
+
+// The permission card of a request. The Always box keeps its tick when the shell draws again.
+function approvalCard(app, t, approval, meta = {}) {
+  const ticks = app.approvalAlways ??= new Map();
+  return renderApproval(app.root.ownerDocument, approval, t, (item, decision) => answerSelected(app, item, decision), activityPending(app, `approval:${approval.id}`), app.store.audience !== 'phone',
+    { checked: ticks.get(approval.id) === true, onChange: value => ticks.set(approval.id, value) }, meta);
 }
 
 function answerSelected(app, approval, decision) {
@@ -6990,15 +9219,27 @@ function revokeSelectedGrant(app, unit, grant) {
   });
 }
 
+// Send back needs a note (the service refuses an empty one, files.md: what is missing, written in the Report). The Work tab's card has the note beside its button; the group's plan card and
+// the room's review ask have none, so this dialog carries the same field (its prompt is the review card's), and Send back stays off until something is written.
 function confirmSendBack(app, task, note) {
-  showDialog(app.root.ownerDocument, {
+  let typed = String(note ?? '');
+  const document = app.root.ownerDocument;
+  const dialog = confirmModal(document, {
     title: text(app.language, "sendBackTaskTitle"),
     body: text(app.language, "sendBackTaskBody"),
     confirm: text(app.language, "sendBack"),
     cancel: text(app.language, "cancel"),
     retry: text(app.language, "retry"),
-    onConfirm: async () => { setTaskStatus(app, task, "open", note); return true; },
+    onConfirm: async () => { if (!typed.trim()) throw new Error(askText(app.language, 'reviewNote')); setTaskStatus(app, task, "open", typed); return true; },
   });
+  if (typed.trim() || !dialog?.querySelector) return dialog;
+  const field = element(document, 'textarea', { class: 'ask-note', rows: '3', placeholder: askText(app.language, 'reviewNote'), 'aria-label': text(app.language, "sendBack"), 'data-send-back-note': task.id });
+  const confirmButton = dialog.querySelector('.dialog-actions .o-btn:not(.quiet)');
+  if (confirmButton) confirmButton.disabled = true;
+  field.addEventListener('input', () => { typed = field.value; if (confirmButton) confirmButton.disabled = !typed.trim(); });
+  dialog.querySelector('.o-pick-b')?.after(field);
+  field.focus?.();
+  return dialog;
 }
 
 function setTaskStatus(app, task, status, note) {
@@ -7061,13 +9302,14 @@ function replaceApproval(app, approval) {
 }
 
 function finalApprovalState(state) {
-  return state === "approved" || state === "denied" || state === "expired";
+  return state === "approved" || state === "denied" || state === "expired" || state === "cancelled";
 }
 
 function approvalLabel(app, approval) {
   if (approval?.state === "approved") return text(app.language, "approved");
   if (approval?.state === "denied") return text(app.language, "denied");
   if (approval?.state === "expired") return text(app.language, "approvalExpired");
+  if (approval?.state === "cancelled") return text(app.language, "approvalCancelled");
   if (approval?.state === "answering") return text(app.language, "answerQueued");
   return null;
 }
@@ -7108,6 +9350,8 @@ async function refreshOwnerSurface(app, unitId) {
 }
 
 async function recheckTracked(app) {
+  // The stream opened or came back: whatever changed while it was away is read again, for every package a frame shows.
+  void reconcileAccess(app.api);
   const jobs = [];
   for (const thread of app.chatThreads?.values() ?? []) {
     for (const entry of thread.pendingSends.values()) {

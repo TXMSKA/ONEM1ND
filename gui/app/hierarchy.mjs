@@ -1,4 +1,4 @@
-import { element, icon } from './components.mjs';
+import { element, icon, isRestoredScroll } from './components.mjs';
 import { AGENT_ROLES, roleLabel } from './start-copy.mjs';
 
 // The roles a person can pick beyond Executor and Overlord, each with the existing icon that suits it. The Map draws the same ones.
@@ -182,11 +182,17 @@ export function unitDisplayName(unit) {
   return alias ? alias + ' (' + id + ')' : id;
 }
 
+const contextMenus = new WeakMap();
+
+export function closeContextMenu(document) {
+  contextMenus.get(document)?.(false);
+}
+
 // The right-click menu of a Map node, a Map cluster and a Hierarchy row. It opens at the pointer, stays on screen and closes on
 // Escape, on a click elsewhere, on scrolling and on a choice. Each item is { id, label, danger, disabled, rule, glyph, run }; rule draws a line above it
 // and glyph puts an icon before the label.
-export function openContextMenu(document, { x = 0, y = 0, items = [], label = '', title = '' } = {}) {
-  document.querySelector?.('[data-context-menu]')?.remove();
+export function openContextMenu(document, { x = 0, y = 0, items = [], label = '', title = '', anchor, bounds, pointer = false, fixedWidth = 0 } = {}) {
+  closeContextMenu(document);
   const view = document.defaultView, invoker = document.activeElement;
   // The Map and the list draw themselves again while the menu is open, so the control that opened it may be gone by then.
   const mark = ['data-unit-id', 'data-group-id', 'data-id'].map(key => [key, invoker?.getAttribute?.(key)]).find(([, value]) => value);
@@ -195,11 +201,16 @@ export function openContextMenu(document, { x = 0, y = 0, items = [], label = ''
     if (mark) document.querySelector?.(`[${mark[0]}="${String(mark[1]).replace(/["\\]/g, '\\$&')}"]`)?.focus?.();
   };
   const menu = element(document, 'div', { class: 'context-menu', role: 'menu', 'aria-label': label, 'data-context-menu': 'true' });
+  // A menu with a width of its own (the bar's menu, board 11-4c) is that wide whatever its entries say.
+  if (fixedWidth > 0) menu.style.width = `${fixedWidth}px`;
   // A title says what the entries make, as when a dropped connection offers a new agent.
   if (title) menu.append(element(document, 'p', { class: 'context-title', role: 'presentation', 'data-context-title': 'true', text: title }));
   const entries = items.map(item => {
     const entry = element(document, 'button', { type: 'button', class: `context-item${item.primary ? ' is-primary' : ''}${item.danger ? ' is-danger' : ''}`, role: 'menuitem',
-      'data-action': `context-${item.id}`, disabled: item.disabled ? '' : null, text: item.glyph ? null : item.label }, item.glyph ? [icon(document, item.glyph), item.label] : []);
+      'data-action': `context-${item.id}`, 'aria-label': item.accessibleLabel, 'aria-describedby': item.hint && item.accessibleLabel ? `context-hint-${item.id}` : null, disabled: item.disabled ? '' : null, text: item.glyph ? null : item.label },
+      item.glyph ? icon(document, item.glyph) : null, item.glyph ? item.label : null,
+      item.badge != null ? element(document, 'span', { class: 'context-badge', 'aria-hidden': 'true', text: item.badge }) : null,
+      item.hint ? element(document, 'span', { class: 'context-hint', id: `context-hint-${item.id}`, text: item.hint }) : null);
     entry.addEventListener('click', () => { close(false); item.run?.(); });
     if (item.rule) menu.append(element(document, 'div', { class: 'context-rule', role: 'separator' }));
     menu.append(entry);
@@ -207,15 +218,18 @@ export function openContextMenu(document, { x = 0, y = 0, items = [], label = ''
   });
   const enabled = () => entries.filter(entry => !entry.disabled && entry.getAttribute('disabled') === null);
   function close(restore = true) {
+    if (contextMenus.get(document) !== close) return;
+    contextMenus.delete(document);
     document.removeEventListener?.('pointerdown', outside, true);
     document.removeEventListener?.('keydown', keys, true);
     view?.removeEventListener?.('resize', dismiss);
     view?.removeEventListener?.('blur', dismiss);
-    document.removeEventListener?.('scroll', dismiss, true);
+    document.removeEventListener?.('scroll', onScroll, true);
     menu.remove();
     if (restore) refocus();
   }
   function dismiss() { close(false); }
+  function onScroll(event) { if (!isRestoredScroll(event.target)) dismiss(); }
   function outside(event) { if (!menu.contains?.(event.target)) close(false); }
   function keys(event) {
     const live = enabled(), index = live.indexOf(document.activeElement);
@@ -225,15 +239,19 @@ export function openContextMenu(document, { x = 0, y = 0, items = [], label = ''
       : event.key === 'Home' ? live[0] : event.key === 'End' ? live.at(-1) : null;
     if (next) { event.preventDefault?.(); next.focus?.(); }
   }
+  contextMenus.set(document, close);
   document.addEventListener?.('pointerdown', outside, true);
   document.addEventListener?.('keydown', keys, true);
   view?.addEventListener?.('resize', dismiss);
   view?.addEventListener?.('blur', dismiss);
-  document.addEventListener?.('scroll', dismiss, true);
+  document.addEventListener?.('scroll', onScroll, true);
   document.body.append(menu);
   const box = menu.getBoundingClientRect?.(), width = box?.width ?? 0, height = box?.height ?? 0;
   menu.style.left = `${Math.max(8, Math.min(x, (view?.innerWidth ?? x + width + 8) - width - 8))}px`;
-  menu.style.top = `${Math.max(8, Math.min(y, (view?.innerHeight ?? y + height + 8) - height - 8))}px`;
-  enabled()[0]?.focus?.();
+  const bottom = Math.min(bounds?.bottom ?? Infinity, view?.innerHeight ?? y + height + 8);
+  const top = anchor && y + height > bottom - 8 ? anchor.top - height - 6 : y;
+  menu.style.top = `${Math.max((bounds?.top ?? 0) + 8, Math.min(top, bottom - height - 8))}px`;
+  // Opened with the pointer, the menu itself takes the focus, so no entry shows the focus fill until the keyboard moves into it.
+  if (pointer) { menu.setAttribute('tabindex', '-1'); menu.focus?.({ preventScroll: true }); } else enabled()[0]?.focus?.();
   return { menu, close };
 }

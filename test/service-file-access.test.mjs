@@ -176,3 +176,31 @@ test('D1-5 a cluster-id header naming a cluster the agent is not in reads as abs
   assert.equal(choice.ambiguous, false);
   assert.equal(choice.clusterId, cluster.id);
 });
+
+test('Ask first and the guarded folders reach the service file tools; an approved native change is not asked twice', async t => {
+  const { actor, context, root } = await world(t);
+  const { NATIVE_APPROVED } = await import('../engine/service/native-permission.mjs');
+  const write = (file, extra = {}) => writeScopedFile(actor, { path: file, text: 'x', expectedRevision: null, requestId: randomUUID(), ...extra });
+  await write(path.join(root, 'free.txt'));
+  await mkdir(path.join(root, '.claude'));
+  await assert.rejects(write(path.join(root, '.claude', 'settings.json')), { code: 'outside_scope' });
+  await writeFile(path.join(context.paths.localDirectory, 'client-permissions.json'), JSON.stringify({ permissions: [{ id: randomUUID(), machine: 'DESKTOP', client: 'codex',
+    actions: ['native.ask-first'], scope: 'hivem1nd-started-sessions', unitId: 'root:worker', grantedAt: new Date(context.now()).toISOString(), grantedBy: 'root:master' }] }));
+  await assert.rejects(write(path.join(root, 'asked.txt')), { code: 'outside_scope' });
+  await write(path.join(root, 'approved.txt'), { [NATIVE_APPROVED]: true });
+  assert.equal(await readFile(path.join(root, 'approved.txt'), 'utf8'), 'x');
+});
+
+test('an agent with no folder asks for what it does in its own start folder, and nothing else of the service opens', async t => {
+  const { actor, context, prepared } = await world(t, false);
+  const { requestNativeOperation } = await import('../engine/service/file-access.mjs');
+  const { listApprovals } = await import('../engine/service/approvals.mjs');
+  assert.equal(path.basename(prepared.cwd), 'work');
+  const boundary = { verified: true, confined: false, authorize: async () => ({ authorized: true }) };
+  const ask = { ...actor, nativeApprovalTimeoutMs: 30 };
+  assert.equal(await requestNativeOperation(ask, { kind: 'process', command: 'node a.mjs', cwd: prepared.cwd, nativeSessionId: 'owned', id: 'one' }, boundary), false, 'nobody answered');
+  const cards = await listApprovals(context, { state: 'cancelled' });
+  assert.equal(cards.items.length, 1, 'it asked, and the unanswered card is closed');
+  assert.equal(await requestNativeOperation(ask, { kind: 'write', paths: [path.join(prepared.directory, 'scope.json')], nativeSessionId: 'owned', id: 'two' }, boundary), false);
+  assert.equal((await listApprovals(context, { state: 'cancelled' })).items.length, 1, 'the file of its authority is never offered');
+});

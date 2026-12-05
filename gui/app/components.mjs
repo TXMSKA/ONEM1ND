@@ -1,5 +1,24 @@
 import { text } from "./i18n.mjs";
 
+const restoredOffsets = new WeakMap();
+
+// Setting scrollTop during a repaint queues the same scroll event as moving the scrollbar.
+export function restoreScrollTop(node, top) {
+  if (node.scrollTop === top) return;
+  const before = node.scrollTop;
+  node.scrollTop = top;
+  if (node.scrollTop === before) return;
+  if (!restoredOffsets.has(node)) {
+    node.addEventListener('scroll', () => restoredOffsets.delete(node), { once: true });
+  }
+  restoredOffsets.set(node, { top: node.scrollTop, left: node.scrollLeft });
+}
+
+export function isRestoredScroll(node) {
+  const saved = restoredOffsets.get(node);
+  return Boolean(saved && saved.top === node.scrollTop && saved.left === node.scrollLeft);
+}
+
 const LAMP = "M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9V16h7v-2.1A6 6 0 0 0 12 3z";
 
 const ICONS = {
@@ -11,6 +30,7 @@ const ICONS = {
   inspector: "M4 5h16v14H4zM14 5v14",
   waiting: "M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4a1.5 1.5 0 0 1 3 0v8M14 12V6.5a1.5 1.5 0 0 1 3 0V15c0 4-2.5 6-6 6",
   phone: "M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM10 17h4",
+  devices: "M3 5h13v9H3zM6.5 18h6M9.5 14v4M18 8h3v11h-3z",
   bell: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4",
   plus: "M12 5v14M5 12h14",
   more: "M5 12h.1M12 12h.1M19 12h.1",
@@ -27,17 +47,52 @@ const ICONS = {
   document: "M6 3h9l3 3v15H6zM15 3v4h4",
   focus: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
   settings: "M4 7h10M18 7h2M4 12h2M10 12h10M4 17h12",
+  look: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 3v18",
   close: "M6 6l12 12M18 6 6 18",
   chevron: "M6 9l6 6 6-6",
   chevronRight: "M9 6l6 6-6 6",
   alert: "M12 4 3 19h18zM12 10v4M12 16h.1",
   crown: "M3 8l4 4 5-7 5 7 4-4-2 11H5z",
+  stop: "M7 7h10v10H7z",
+  play: "M8 5v14l11-7z",
   person: [{ tag: "circle", cx: "12", cy: "8", r: "4" }, { tag: "path", d: "M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8" }],
   adjutant: [{ tag: "circle", cx: "9", cy: "8", r: "4" }, { tag: "path", d: "M2 21c0-4 3-7 7-7s7 3 7 7" }, { tag: "path", d: "M16 11l2 2 4-4" }],
   executor: [{ tag: "rect", x: "3", y: "4", width: "18", height: "16", rx: "2" }, { tag: "path", d: "M7 9l3 3-3 3M13 15h4" }],
   genesis: LAMP,
   executive: [{ tag: "path", d: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12" }, { tag: "circle", cx: "16", cy: "6", r: "2" }, { tag: "circle", cx: "10", cy: "12", r: "2" }, { tag: "circle", cx: "18", cy: "18", r: "2" }],
+  // The glyphs a widget's container and the controls an agent picks for its title bar are drawn with. The first group is the
+  // twenty host names (play, phone, plus, minus, settings and check are above); the second the container's own buttons.
+  pause: "M9 6v12M15 6v12",
+  refresh: "M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6",
+  desktop: "M3 5h18v11H3zM8 20h8M12 16v4",
+  filter: "M4 5h16l-6 8v6l-4-2v-4z",
+  clear: "M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13",
+  search: "M4 11a7 7 0 1 0 14 0a7 7 0 1 0-14 0M20 20l-3.6-3.6",
+  download: "M12 4v11M7.5 11 12 15.5 16.5 11M5 20h14",
+  copy: "M9 9h11v11H9zM5 15V4h11",
+  next: "M6 6l9 6-9 6zM18 6v12",
+  prev: "M18 6 9 12l9 6zM6 6v12",
+  timer: "M12 9v4l3 2M9 3h6M12 21a8 8 0 1 0 0-16a8 8 0 1 0 0 16",
+  list: "M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1",
+  grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  edit: "M4 16 16 4l4 4L8 20H4z",
+  widget: "M4 4h16v16H4zM4 9h16",
+  minimize: "M6 12h12",
+  restore: "M6 15l6-6 6 6",
+  detach: "M14 4h6v6M20 4l-9 9M18 13v7H4V6h7",
+  attach: "M20 4l-8 8M12 7v5h5M10 4H4v16h16v-6",
+  // The glyphs of the permission and export screens, drawn from the board: the internet, the internet turned off and a file.
+  globe: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3.5 9h17M3.5 15h17M12 3c-3 3.5-3 14.5 0 18M12 3c3 3.5 3 14.5 0 18",
+  nonet: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3.5 9h17M3.5 15h17M4 4l16 16",
+  doc: "M6 3h8l4 4v14H6zM14 3v4h4",
 };
+
+// The names an agent may give a control of a widget's title bar; each one is drawn with the glyph of the same name above.
+export const WIDGET_ICON_NAMES = Object.freeze(["play", "pause", "refresh", "desktop", "phone", "filter", "clear", "plus", "minus", "search",
+  "settings", "download", "copy", "check", "next", "prev", "timer", "list", "grid", "edit"]);
+export function hasIcon(name) {
+  return Object.prototype.hasOwnProperty.call(ICONS, name);
+}
 
 export function element(document, tag, attributes = {}, ...children) {
   const node = document.createElement(tag);
@@ -314,7 +369,7 @@ function appendChild(document, node, child) {
   else node.append(child);
 }
 
-function trapFocus(dialog, event) {
+export function trapFocus(dialog, event) {
   if (event.key !== "Tab") return;
   const controls = [...dialog.querySelectorAll("button, [href], input, select, textarea, summary")].filter((item) => !item.disabled
     && item.getAttribute("tabindex") !== "-1" && item.getAttribute("type") !== "hidden" && !item.closest("[hidden], [aria-hidden='true']")

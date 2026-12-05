@@ -1,4 +1,5 @@
 import {CoreError} from './identity.mjs';
+import {acceptsAuto} from './sessions.mjs';
 // `account` names one of the client's several accounts; absent means the default account, so older records stay valid.
 // A choice that names the default account is stored without the key.
 const ACCOUNT_CLIENTS=['claude','codex'];
@@ -20,7 +21,7 @@ export function validateRunsIn(choice, clients) {
   const model=source?.models.find(m=>m.id===choice.model);if(!model)invalid();
   if(choice.client==='lyra'){
     if(choice.effort!==null||!['fast','normal','thinking'].includes(choice.mode)||!model.modes.includes(choice.mode))invalid();
-  }else if(choice.mode!==null||typeof choice.effort!=='string'||!model.efforts.includes(choice.effort))invalid();
+  }else if(choice.mode!==null||typeof choice.effort!=='string'||!(model.efforts.includes(choice.effort)||acceptsAuto(choice,model)))invalid();
   return Object.freeze({client:choice.client,model:choice.model,effort:choice.effort,mode:choice.mode,...(account===null?{}:{account})});
 }
 // A pick checked against the report of the one account it runs on.

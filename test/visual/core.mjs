@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { createNativeAdapter } from '../../engine/service/adapters.mjs';
 import { composeCore } from '../../engine/service/service.mjs';
-import { createStore } from '../../engine/service/store.mjs';
+import { createProjectionCache, createStore } from '../../engine/service/store.mjs';
 import { dispose, makeCoreFixture } from '../core-fixture.mjs';
 import { createFinalCoreFixture } from '../gui-fixture.mjs';
 
 // The actual core on a free loopback port: production HTTP, authentication, persistence and recovery,
 // a temporary M1ND, and the 26 fixture repositories the actual-core T064 tests use.
 export async function bootWorld({ language = 'en', look = 'modern', prepare = null } = {}) {
-  const fx = await createFinalCoreFixture({ language, look, prepare }, { makeCoreFixture, dispose, composeCore, createStore, createNativeAdapter });
+  const fx = await createFinalCoreFixture({ language, look, prepare }, { makeCoreFixture, dispose, composeCore, createStore, createProjectionCache, createNativeAdapter });
   const world = {
     fx,
     get origin() { return fx.origin; },

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { request } from 'node:http';
 import { test } from 'node:test';
-import { eligibleAddresses } from '../engine/service/home.mjs';
+import { closeHome, eligibleAddresses, openHome } from '../engine/service/home.mjs';
 import { composeCore } from '../engine/service/service.mjs';
 import { advanceClock, dispose, makeCoreFixture } from './core-fixture.mjs';
+import { pairPhone } from './phone-pairing.mjs';
 
 for (const reason of ['closed', 'replaced', 'expired']) {
   test(`Home ${reason} delivers a disabled notice before closing an authenticated phone stream`, async (t) => {
@@ -27,16 +28,12 @@ for (const reason of ['closed', 'replaced', 'expired']) {
     });
     assert.equal(local.status, 201);
     const desktop = local.json.data.token;
-    const opened = await call(localOrigin, 'POST', '/api/v1/settings/home-network', desktop, {
-      enabled: true, addresses: [address.address],
-    });
-    assert.equal(opened.status, 201);
-    const grant = opened.json.data;
+    // Home access is opened and closed by the service itself (Add a phone, B21e); no route opens it.
+    const grant = await openHome(core.http.home, { addresses: [address.address] });
     const origin = grant.addresses[0].origin;
     assert.equal((await call(origin, 'GET', '/api/v1/view')).status, 401);
-    const exchanged = await call(origin, 'POST', '/api/v1/auth/home', null, { key: grant.key });
-    assert.equal(exchanged.status, 200);
-    const phone = exchanged.json.data.token;
+    // The phone signs in through the approved pairing (B21e), the only way in.
+    const phone = (await pairPhone(core.http.home)).token;
     const stream = await openStream(origin, phone);
     const localStream = await openStream(localOrigin, phone);
     t.after(() => stream.close());
@@ -48,16 +45,11 @@ for (const reason of ['closed', 'replaced', 'expired']) {
       assert.equal(settings.status, 200);
       assert.equal(settings.json.data.home.enabled, false);
     } else {
-      const changed = await call(localOrigin, 'POST', '/api/v1/settings/home-network', desktop, {
-        enabled: reason === 'replaced', addresses: [address.address],
-      });
-      assert.equal(changed.status, reason === 'replaced' ? 201 : 200);
+      const changed = { json: { data: reason === 'replaced' ? await openHome(core.http.home, { addresses: [address.address] }) : await closeHome(core.http.home) } };
       assert.equal(changed.json.data.enabled, reason === 'replaced');
       if (reason === 'replaced') {
-        const next = await call(changed.json.data.addresses[0].origin, 'POST', '/api/v1/auth/home', null, { key: changed.json.data.key });
-        assert.equal(next.status, 200);
-        assert.equal(core.credentials.verify(next.json.data.token).audience, 'phone');
-        assert.notEqual(changed.json.data.key, grant.key);
+        const next = await pairPhone(core.http.home, { peer: '10.0.0.22' });
+        assert.equal(core.credentials.verify(next.token).audience, 'phone');
       }
     }
     await Promise.all([stream.ended, localStream.ended]);
@@ -70,8 +62,6 @@ for (const reason of ['closed', 'replaced', 'expired']) {
         enabled: false, openedAt: null, expiresAt: null, addresses: [], remainingSeconds: 0, phoneCount: 0,
       });
       const serialized = JSON.stringify(endedStream.frames);
-      assert.equal(serialized.includes(grant.key), false);
-      assert.equal(serialized.includes(grant.shortCode), false);
       assert.equal(serialized.includes(phone), false);
     }
     assert.throws(() => core.credentials.verify(phone), { status: 401, code: 'invalid_session' });
@@ -87,15 +77,15 @@ test('actual Settings reports the signed-in phone count through pairing and logo
   const origin = `http://127.0.0.1:${core.http.port}`;
   const desktop = (await call(origin, 'POST', '/api/v1/auth/local', core.bootstrap.secret,
     { embedded: false, hostOrigin: null, look: null, language: null })).json.data.token;
-  const opened = await call(origin, 'POST', '/api/v1/settings/home-network', desktop, { enabled: true });
-  assert.equal(opened.json.data.phoneCount, 0);
-  const grant = opened.json.data, homeOrigin = grant.addresses[0].origin;
-  const first = (await call(homeOrigin, 'POST', '/api/v1/auth/home', null, { key: grant.key })).json.data.token;
-  const second = (await call(homeOrigin, 'POST', '/api/v1/auth/home', null, { code: grant.shortCode })).json.data.token;
+  const grant = await openHome(core.http.home, {});
+  assert.equal(grant.phoneCount, 0);
+  const homeOrigin = grant.addresses[0].origin;
+  const first = (await pairPhone(core.http.home, { peer: '10.0.0.21' })).token;
+  const second = (await pairPhone(core.http.home, { peer: '10.0.0.22' })).token;
   const settings = async () => {
     const result = await call(origin, 'GET', '/api/v1/settings', desktop);
     assert.equal(result.status, 200);
-    for (const secret of [grant.key, grant.shortCode, first, second]) assert.equal(JSON.stringify(result.json).includes(secret), false);
+    for (const secret of [first, second]) assert.equal(JSON.stringify(result.json).includes(secret), false);
     return result.json.data.home;
   };
   assert.equal((await settings()).phoneCount, 2);
@@ -113,8 +103,9 @@ test('a restarted service retains no home grant and rejects the former phone cre
   const first = await composeCore(options); cores.push(first);
   const origin = `http://127.0.0.1:${first.http.port}`;
   const local = await call(origin, 'POST', '/api/v1/auth/local', first.bootstrap.secret, { embedded: false, hostOrigin: null, look: null, language: null });
-  const grant = (await call(origin, 'POST', '/api/v1/settings/home-network', local.json.data.token, { enabled: true })).json.data;
-  const phone = (await call(grant.addresses[0].origin, 'POST', '/api/v1/auth/home', null, { key: grant.key })).json.data.token;
+  assert.equal(local.status, 201);
+  await openHome(first.http.home, {});
+  const phone = (await pairPhone(first.http.home)).token;
   await first.http.close();
   assert.throws(() => first.credentials.verify(phone), { code: 'invalid_session' });
   const next = await composeCore(options); cores.push(next);

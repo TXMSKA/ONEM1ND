@@ -363,14 +363,18 @@ test("a committed layout event is visible on the desktop stream", async (context
 test("phone credentials cannot write, including on the desktop listener", async (context) => {
   const fixture = await open(context);
   const phoneOrigin = new URL(fixture.phoneUrl).origin;
-  const home = await fetch(`${phoneOrigin}/api/v1/auth/home`, {
+  // A phone signs in only through the approved pairing: it asks, and the fixture approves it as the person does on the computer.
+  const ask = async body => fetch(`${phoneOrigin}/api/v1/auth/phone`, {
     method: "POST",
     headers: { Origin: phoneOrigin, "Content-Type": "application/json" },
-    body: JSON.stringify({ key: FIXTURE_HOME_KEY }),
+    body: JSON.stringify(body),
   });
+  const asked = await (await ask({ action: "ask" })).json();
+  const home = await ask({ action: "poll", id: asked.data.id, poll: asked.data.poll });
   const opened = await home.json();
   assert.equal(home.status, 200);
   assert.equal(opened.data.audience, "phone");
+  assert.equal((await ask({ key: FIXTURE_HOME_KEY })).status, 422, "a key is not a way in");
   const denied = await request(fixture, "PATCH", "/api/v1/layout", {
     key: randomUUID(),
     headers: { Authorization: `Bearer ${opened.data.token}` },
@@ -624,7 +628,7 @@ test("the fixture command prints only its origin and stores viewer links private
     }
   }
   assert.ok(links?.desktop.includes("#session="));
-  assert.ok(links.phone.includes("#home="));
+  assert.ok(links.phone.endsWith("/phone"));
   child.stdin.write("quit\n");
   const exit = await new Promise((resolve) => child.once("exit", resolve));
   assert.equal(exit, 0);

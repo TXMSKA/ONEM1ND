@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createNativeAdapter } from '../../engine/service/adapters.mjs';
 import { uuidV8 } from '../../engine/service/identity.mjs';
 import { acceptRepositories, agentCredential, choice, createAgent, createOverseer } from './seed.mjs';
-import { placeNodes } from './map-helpers.mjs';
+import { buildCanvasModel } from '../../gui/app/canvas-model.mjs';
 
 // Preconditions and shared GUI steps for the chat references (rows 3.x). Everything here is written through the
 // actual core's HTTP API (or, for what only a native client or another machine produces, the record that client or
@@ -37,9 +37,7 @@ export const chatsBoot = {
   },
 };
 
-// Accepted shop and blog repositories, the Overseer, executor-shop and executor-shop-2, and the saved layout the Map
-// needs (the core stores position 0,0 for new units, which would stack the circles). Returns the units and the chat
-// of executor-shop.
+// The chat shares the screen with the card canvas. Seed its saved positions with that canvas's initial layout.
 export async function seedChats(world, { first = choice, second = choice, overseer = true } = {}) {
   const clusters = await acceptRepositories(world, ['shop', 'blog']);
   const shop = clusters.find(cluster => cluster.title === 'shop'), blog = clusters.find(cluster => cluster.title === 'blog');
@@ -48,7 +46,11 @@ export async function seedChats(world, { first = choice, second = choice, overse
   const lead = await createAgent(world, shop.id, 'overlord', choice);
   const a = await createAgent(world, shop.id, 'executor', first);
   const b = await createAgent(world, shop.id, 'executor', second);
-  await placeNodes(world);
+  const layout = await world.call('GET', '/layout');
+  // The canvas places a card inside the project that holds it, so the model needs the projects as the app reads them.
+  const groups = (await world.call('GET', '/clusters')).items;
+  const { positions } = buildCanvasModel({ units: [lead, a, b], groups });
+  await world.call('PATCH', '/layout', { nodes: positions, expectedRevision: layout.revision });
   const chat = await world.call('POST', '/chats', { members: [a.id] });
   return { shop, blog, lead, a, b, chat };
 }

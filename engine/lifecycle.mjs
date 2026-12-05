@@ -1,3 +1,4 @@
+import { readDurableFile, readRequiredDurableFile, listDurableDirectory, lstatDurableFile } from './relan/durable-files.mjs';
 import { execFile, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -5,8 +6,9 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { measureMind } from "./measure.mjs";
+import { requireProgram } from "./program-path.mjs";
 import { compareRecords, formatVersionRecord, lineOfPackage, migrationApplies, parseVersionRecord } from "./version-line.mjs";
-import { assertSafePath as assertRecordSafePath, atomicWriteFile, parseMachineRecord, readManagedFiles } from "./records.mjs";
+import { assertSafePath as assertRecordSafePath, atomicWriteFile, parseMachineRecord, readManagedFiles, readTextIfPresent, withMachineRecordLock, writeTextRevision } from "./records.mjs";
 
 const execFileAsync = promisify(execFile);
 const VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
@@ -49,18 +51,26 @@ function resolveOptions(options = {}) {
 }
 
 async function readText(filePath, fallback = null) {
-  try {
-    return await fs.readFile(filePath, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT" && fallback !== null) {
-      return fallback;
-    }
-    throw error;
-  }
+  if (fallback === null) return readRequiredDurableFile(filePath, "utf8");
+  return (await readDurableFile(filePath))?.toString("utf8") ?? fallback;
 }
 
 async function writeText(filePath, content, root = path.dirname(filePath)) {
   await atomicWriteFile(filePath, content, { root });
+}
+
+async function updateText(filePath, root, transform, { allowMissing = false } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const current = allowMissing ? await readTextIfPresent(filePath) : await readText(filePath);
+    const next = transform(current ?? "");
+    if (next === current || next === null) return false;
+    try {
+      await writeTextRevision(filePath, current, next, root);
+      return true;
+    } catch (error) {
+      if (attempt >= 3 || !["ESTALE", "EEXIST"].includes(error.code)) throw error;
+    }
+  }
 }
 
 export function headerValue(content, name) {
@@ -138,11 +148,13 @@ async function runGit(cwd, args, options = {}) {
   }
 
   try {
-    const result = await execFileAsync("git", args, {
+    // Git from PATH, never a `git.exe` in the folder it runs in (program-path.mjs).
+    const env = options.env ? { ...process.env, ...options.env } : process.env;
+    const result = await execFileAsync(requireProgram("git", env), args, {
       cwd,
       encoding: "utf8",
       maxBuffer: 10 * 1024 * 1024,
-      env: options.env ? { ...process.env, ...options.env } : process.env,
+      env,
     });
     return { ok: true, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
   } catch (cause) {
@@ -163,11 +175,12 @@ async function runGit(cwd, args, options = {}) {
 
 async function runGitWithInput(cwd, args, input, options = {}) {
   return await new Promise((resolve, reject) => {
-    const child = spawn("git", args, {
+    const env = options.env ? { ...process.env, ...options.env } : process.env;
+    const child = spawn(requireProgram("git", env), args, {
       cwd,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: options.env ? { ...process.env, ...options.env } : process.env,
+      env,
     });
     let stdout = "";
     let stderr = "";
@@ -232,30 +245,26 @@ async function registryVersion(packageName) {
 async function machineFilePath(mindPath, hostname) {
   const machinesPath = path.join(mindPath, "user", "machines");
   const direct = path.join(machinesPath, `${hostname}.md`);
-  try {
-    await fs.access(direct);
-    return direct;
-  } catch {
-    const entries = await fs.readdir(machinesPath, { withFileTypes: true }).catch(() => []);
-    const match = entries.find((entry) => entry.isFile()
-      && entry.name.toLowerCase() === `${hostname}.md`.toLowerCase());
-    if (match) return path.join(machinesPath, match.name);
-    throw lifecycleError("MACHINE_NOT_FOUND", `No machine record exists for ${hostname}.`);
-  }
+  if (await lstatDurableFile(direct)) return direct;
+  const entries = await listDurableDirectory(machinesPath, { withFileTypes: true });
+  const match = entries.find((entry) => entry.isFile() && entry.name.toLowerCase() === `${hostname}.md`.toLowerCase());
+  if (match) return path.join(machinesPath, match.name);
+  throw lifecycleError("MACHINE_NOT_FOUND", `No machine record exists for ${hostname}.`);
 }
 
 async function updateLastCheck(mindPath, hostname, date) {
   const filePath = await machineFilePath(mindPath, hostname);
-  const content = await readText(filePath);
-  await writeText(filePath, setHeader(content, "last-check", date), mindPath);
+  return withMachineRecordLock(filePath, () => updateText(filePath, mindPath, content => {
+    if (headerValue(content, "machine").toLowerCase() !== hostname.toLowerCase()) {
+      throw lifecycleError("MACHINE_CHANGED", `The machine record changed: ${filePath}.`);
+    }
+    return setHeader(content, "last-check", date);
+  }));
 }
 
 async function loadMigrations(kitPath) {
   const directory = path.join(kitPath, "migrations");
-  const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error) => {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  });
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   const migrations = [];
   const seen = new Set();
 
@@ -323,8 +332,12 @@ async function applyMigrations({ kitPath, mindPath, fromRecord, toRecord, ...con
       version: migration.version,
     });
     applied.push(migration.version);
-    completed.add(migration.version);
-    await writeText(recordPath, `${[...completed].sort(compareVersions).join("\n")}\n`, mindPath);
+    await updateText(recordPath, mindPath, content => {
+      const latest = new Set(content.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
+      for (const version of latest) parseVersion(version, recordPath);
+      latest.add(migration.version);
+      return `${[...latest].sort(compareVersions).join("\n")}\n`;
+    }, { allowMissing: true });
   }
   return applied;
 }
@@ -375,16 +388,6 @@ async function pullBaseRepository(kitPath, env, userAdditions) {
 
 export async function evolve(options = {}) {
   const resolved = resolveOptions(options);
-  const rebrandFile = path.join(resolved.kitPath, 'migrations', '3.0.0-onem1nd.mjs');
-  if (await fs.access(rebrandFile).then(() => true, () => false)) {
-    const rebrand = await import(pathToFileURL(rebrandFile).href);
-    const result = await rebrand.migrate(resolved);
-    for (const move of result.relocatedPaths ?? []) {
-      if (resolved.mindPath === move.source) resolved.mindPath = move.destination;
-      const relative = path.relative(move.source, resolved.kitPath);
-      if (relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) resolved.kitPath = path.join(move.destination, relative);
-    }
-  }
   const versionPath = path.join(resolved.mindPath, "user", "VERSION");
   await assertSafePath(resolved.mindPath, versionPath, { allowMissing: false });
   const selectedMachinePath = await machineFilePath(resolved.mindPath, resolved.hostname);
@@ -523,7 +526,13 @@ export async function evolve(options = {}) {
     if (service?.status === "failed") completed = false;
   }
   if (completed) {
-    await writeText(versionPath, formatVersionRecord(toVersion, toRecord.line), resolved.mindPath);
+    await updateText(versionPath, resolved.mindPath, content => {
+      const current = parseRecord(content, versionPath);
+      if (compareRecords(toRecord, current, compareVersions) < 0) {
+        throw lifecycleError("VERSION_DOWNGRADE", `Installed version ${current.version} is newer than base version ${toVersion}.`);
+      }
+      return formatVersionRecord(toVersion, toRecord.line);
+    });
     await updateLastCheck(resolved.mindPath, resolved.hostname, lastCheck);
   }
 
@@ -656,7 +665,7 @@ export async function checkForUpdates(options = {}) {
     if (compareVersions(selectedVersion, latestVersion) > 0) latestVersion = selectedVersion;
   }
 
-  await writeText(machinePath, setHeader(machine, "last-check", date), resolved.mindPath);
+  await updateLastCheck(resolved.mindPath, resolved.hostname, date);
   const updateAvailable = compareRecords({ line: packageManifest.line, version: latestVersion }, currentRecord, compareVersions) > 0;
   return {
     action: "check",
@@ -710,10 +719,8 @@ function escapePattern(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-async function registerPylon({ mindPath, hostname, repoPath, environment }) {
-  const project = path.basename(repoPath);
-  const routesPath = path.join(mindPath, "user", "routes.md");
-  const routeLines = splitLines(await readText(routesPath, ""));
+function registerProjectRoute(content, project, environment) {
+  const routeLines = splitLines(content);
   let routeChanged = upsertBullet(
     routeLines,
     "Projects",
@@ -744,27 +751,30 @@ async function registerPylon({ mindPath, hostname, repoPath, environment }) {
       ) || routeChanged;
     }
   }
-  if (routeChanged) await writeText(routesPath, `${routeLines.join("\n").trim()}\n`, mindPath);
+  return routeChanged ? `${routeLines.join("\n").trim()}\n` : null;
+}
 
+async function registerPylon({ mindPath, hostname, repoPath, environment }) {
+  const project = path.basename(repoPath);
+  const routesPath = path.join(mindPath, "user", "routes.md");
+  const routeChanged = await updateText(routesPath, mindPath, content => registerProjectRoute(content, project, environment), { allowMissing: true });
   const machinePath = await machineFilePath(mindPath, hostname);
-  const machineLines = splitLines(await readText(machinePath));
-  const pathChanged = upsertBullet(
-    machineLines,
-    "Paths",
-    (line) => new RegExp(`^-\\s+${escapePattern(project)}:\\s`, "i").test(line),
-    `- ${project}: ${repoPath}`,
-  );
-  if (pathChanged) await writeText(machinePath, `${machineLines.join("\n").trim()}\n`, mindPath);
+  const pathChanged = await withMachineRecordLock(machinePath, () => updateText(machinePath, mindPath, content => {
+    const lines = splitLines(content);
+    const changed = upsertBullet(lines, "Paths",
+      line => new RegExp(`^-\\s+${escapePattern(project)}:\\s`, "i").test(line), `- ${project}: ${repoPath}`);
+    return changed ? `${lines.join("\n").trim()}\n` : null;
+  }));
   return { route: routeChanged, path: pathChanged };
 }
 
 async function appendUniqueLine(filePath, line, root = path.dirname(filePath)) {
-  const content = await readText(filePath, "");
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  if (lines.some((entry) => entry.trim() === line)) return false;
-  const prefix = content && !content.endsWith("\n") ? `${content}\n` : content;
-  await writeText(filePath, `${prefix}${line}\n`, root);
-  return true;
+  return updateText(filePath, root, content => {
+    const lines = content.replace(/\r\n/g, "\n").split("\n");
+    if (lines.some(entry => entry.trim() === line)) return null;
+    const prefix = content && !content.endsWith("\n") ? `${content}\n` : content;
+    return `${prefix}${line}\n`;
+  }, { allowMissing: true });
 }
 
 function parseWorktrees(content) {
@@ -778,12 +788,7 @@ function parseWorktrees(content) {
 }
 
 async function pathExists(targetPath) {
-  try {
-    await fs.access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
+  return Boolean(await lstatDurableFile(targetPath));
 }
 
 async function gitIdentity(repoPath, env) {
@@ -1030,19 +1035,13 @@ export async function pylon(options = {}) {
 }
 
 export async function listDirectories(directory) {
-  const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error) => {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  });
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
     .sort((left, right) => left.localeCompare(right, "en"));
 }
 
 export async function listFiles(directory) {
-  const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error) => {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  });
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   return entries.filter((entry) => entry.isFile() && entry.name !== ".gitkeep")
     .map((entry) => entry.name)
     .sort((left, right) => left.localeCompare(right, "en"));

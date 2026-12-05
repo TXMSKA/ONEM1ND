@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises';
+import { listDurableDirectory } from '../relan/durable-files.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CoreError, canonicalTaskId, hashBytes, isPersonAlias, parseTaskId, parseUnitId, replaceHeader, taskDirectory, uuidV8 } from './identity.mjs';
@@ -25,13 +25,7 @@ export async function loadTask(context, taskId) {
   let aliases;
   for (const relativeDir of directories) {
     const directory = path.join(context.paths.mind, ...relativeDir.split('/'));
-    let names = [];
-    try {
-      names = (await readdir(directory)).filter((name) => name.endsWith('.md') && !name.includes('.conflict-')).sort();
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      throw error;
-    }
+    const names = (await listDurableDirectory(directory)).filter((name) => name.endsWith('.md') && !name.includes('.conflict-')).sort();
     for (const name of names) {
       const relative = `${relativeDir}/${name}`;
       const bytes = await readBytes(context.store, absolute(context, relative));
@@ -59,9 +53,7 @@ export function taskAllocator(context) {
   return async function prepare({ title, body = '', toId, clusterId = null, planId = null }) {
     const unit = parseUnitId(toId), directory = taskDirectory(unit.scope);
     if (!counters.has(directory)) {
-      let names = [];
-      try { names = await readdir(absolute(context, directory)); }
-      catch (error) { if (error?.code !== 'ENOENT') throw error; }
+      const names = await listDurableDirectory(absolute(context, directory));
       counters.set(directory, names.reduce((high, name) => Math.max(high, Number(name.match(/^(\d+)/)?.[1] ?? 0)), 0) + 1);
     }
     const number = counters.get(directory); counters.set(directory, number + 1);
@@ -164,7 +156,7 @@ async function writeChange(context, taskId, input, receipt) {
   const line = leadApproval ? `Approved for review by ${task.leadUnit} on ${task.date}` : auditLine(context, actor, note || nextStatus);
   const next = appendAudit(replaceHeader(task.bytes, 'status', nextStatus), line);
   const delivery = task.status === 'open' && nextStatus === 'review';
-  return commitChange(context, task, {
+  const committed = await commitChange(context, task, {
     kind: 'status',
     previousStatus: task.status,
     status: nextStatus,
@@ -174,6 +166,11 @@ async function writeChange(context, taskId, input, receipt) {
     delivery,
     receipt,
   });
+  // Accepting a delivery joins the copy its agent worked in (A:Q18); the line "Joined N files" or the conflict card follows behind the answer.
+  if (task.status === 'review' && nextStatus === 'done' && task.toId && !leadApproval) {
+    setImmediate(() => import('./work-copies.mjs').then(module => module.joinForUnit({ ...context, receipt: null }, task.toId, { accepted: true })).catch(() => {}));
+  }
+  return committed;
 }
 
 // Who may change a status, as the transitions table of files.md says.
@@ -301,6 +298,8 @@ function describe(bytes, relative, expectedId, aliases) {
     to: headers.get('to') || '',
     date: headers.get('date') || '',
     planId: headers.get('plan-id') || null,
+    // The effort the task giver set for it (B21b); an agent on Auto runs this task with it.
+    effort: /^(?:minimal|low|medium|high|xhigh|max)$/.test(headers.get('effort') ?? '') ? headers.get('effort') : null,
     aliases,
     bytes,
     body: bytes.toString('utf8'),
@@ -334,13 +333,7 @@ async function assigneeLead(context, unitId) {
 
 async function changeRecords(context, taskId) {
   const directory = absolute(context, `user/relay/task-undo/${Buffer.from(taskId).toString('base64url')}`);
-  let names = [];
-  try {
-    names = (await readdir(directory)).filter((name) => name.endsWith('.json')).sort();
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = (await listDurableDirectory(directory)).filter((name) => name.endsWith('.json')).sort();
   const records = [];
   for (const name of names) {
     const bytes = await readBytes(context.store, path.join(directory, name));
@@ -372,6 +365,13 @@ function appendAudit(bytes, line) {
   }
   const insert = at + '## Report'.length + relative;
   return Buffer.from(`${text.slice(0, insert)}${ending}${line}${text.slice(insert)}`, 'utf8');
+}
+
+// Lines of a protocol check, each one under the task's Report (files.md: the verdict of each step is appended to the Report).
+export function appendReportLines(bytes, lines) {
+  let result = bytes;
+  for (const line of lines) result = appendAudit(result, line);
+  return result;
 }
 
 function auditLine(context, actor, note) {

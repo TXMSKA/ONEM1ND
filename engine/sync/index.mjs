@@ -1,5 +1,5 @@
-import { readFile, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { durableFileFailure, listDurableDirectory, readRequiredDurableFile, removeDurableFile } from '../relan/durable-files.mjs';
 import { CoreError, canonicalJson, hashBytes, validateMachineName } from '../service/identity.mjs';
 import { createStore, readBytes } from '../service/store.mjs';
 import { applyPack, recoverIncomingGroups } from './apply.mjs';
@@ -146,7 +146,7 @@ export async function createSyncCoordinator({ store, domain, codec, origin, limi
     await writeJson(quarantinePath(key), safe);
     if (canonicalJson(previous) !== canonicalJson(safe)) report(error, operation, owner, sequence);
   }
-  const clearQuarantine = (key) => unlink(quarantinePath(key)).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+  const clearQuarantine = (key) => removeDurableFile(quarantinePath(key), { store: localStore });
   transport.quarantine = async (error, ids) => {
     const file = path.join(directory, 'outgoing', 'publication.json');
     const journal = await readJson(file);
@@ -204,12 +204,27 @@ export async function createSyncCoordinator({ store, domain, codec, origin, limi
         if (remote === null) { await pendingIncoming(owner, null, 'head_missing'); continue; }
         key = `head:${owner}:${hashBytes(Buffer.from(canonicalJson(Buffer.isBuffer(remote) ? remote.toString('base64') : remote)))}`;
         if (!retryQuarantined && await quarantined(key)) continue;
-        const previous = await readJson(path.join(directory, 'received', owner, 'head.json'));
+        const received = path.join(directory, 'received', owner);
+        const previous = await readJson(path.join(received, 'head.json'));
         const head = validateHead(remote, { machine: owner, previous });
         await clearQuarantine(key);
         await transport.clearQuarantineInput({ machine: owner, sequence: null, digest: 'head' });
-        const complete = previous && await readJson(path.join(directory, 'received', owner, `${previous.sequence}.applied.json`));
-        let next = previous ? previous.sequence + (complete ? 1 : 0) : 1;
+        const readMarker = (number) => readJson(path.join(received, `${number}.applied.json`));
+        let next = 1;
+        for (const entry of previous?.packs ?? []) {
+          if (entry.sequence !== next) break;
+          sequence = next;
+          const marker = await readMarker(next);
+          if (marker === null) break;
+          if (marker.sequence !== entry.sequence || marker.packHash !== entry.hash || !Array.isArray(marker.targets)) {
+            throw new CoreError(422, 'corrupt_resource', 'The applied marker does not match the received head.');
+          }
+          next += 1;
+        }
+        if (previous && next < previous.sequence) {
+          sequence = next;
+          throw new CoreError(422, 'corrupt_resource', 'The received checkpoint has an incomplete prefix.');
+        }
         for (const pack of head.packs.filter((item) => item.sequence >= next)) {
           sequence = pack.sequence;
           if (sequence !== next) { await pendingIncoming(owner, next, 'sequence_incomplete'); break; }
@@ -220,19 +235,24 @@ export async function createSyncCoordinator({ store, domain, codec, origin, limi
           key = `pack:${owner}:${sequence}:${pack.hash}:${digest}`;
           if (!retryQuarantined && await quarantined(key)) break;
           if (digest !== pack.hash || bytes.length !== pack.bytes) throw new CoreError(422, 'corrupt_resource', 'The pack digest does not match.');
+          if (await readMarker(sequence)) {
+            throw new CoreError(422, 'corrupt_resource', 'The applied marker has no matching received checkpoint.');
+          }
           const result = await applyPack(sync, Buffer.from(bytes), { provider: transport, ledger, expectedMachine: owner, expectedSequence: sequence, retryQuarantined });
+          if (result.status === 'refused') break;
           if (result.status === 'pending') { await pendingIncoming(owner, sequence, result.code ?? 'dependency_missing'); break; }
           await clearQuarantine(key);
           await transport.clearQuarantineInput({ machine: owner, sequence, digest });
-          await unlink(path.join(directory, 'received', 'pending', owner, `${sequence}.json`)).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+          await removeDurableFile(path.join(directory, 'received', 'pending', owner, `${sequence}.json`), { store: localStore });
           next += 1;
         }
-        await unlink(path.join(directory, 'received', 'pending', owner, '0.json')).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+        await removeDurableFile(path.join(directory, 'received', 'pending', owner, '0.json'), { store: localStore });
       } catch (error) {
+        if (durableFileFailure(error)) throw error;
         const safe = shape(error, 'reconcile', owner, sequence);
         if (!safe.retryable && key) {
           await quarantine(key, error, 'reconcile', owner, sequence);
-          await unlink(path.join(directory, 'received', 'pending', owner, `${sequence ?? 0}.json`)).catch((failure) => { if (failure.code !== 'ENOENT') throw failure; });
+          await removeDurableFile(path.join(directory, 'received', 'pending', owner, `${sequence ?? 0}.json`), { store: localStore });
         }
         else { report(error, 'reconcile', owner, sequence); await pendingIncoming(owner, sequence, safe.code); }
       }
@@ -336,13 +356,13 @@ function publicError(record) {
 }
 
 async function recordsBelow(directory) {
-  const entries = await readdir(directory, { withFileTypes: true }).catch((error) => { if (error.code === 'ENOENT') return []; throw error; });
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   const records = [];
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const file = path.join(directory, entry.name);
     if (entry.isDirectory()) records.push(...await recordsBelow(file));
-    else if (entry.name.endsWith('.json')) records.push(JSON.parse(await readFile(file, 'utf8')));
+    else if (entry.name.endsWith('.json')) records.push(JSON.parse(await readRequiredDurableFile(file, 'utf8')));
   }
   return records;
 }

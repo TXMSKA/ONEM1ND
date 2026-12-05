@@ -246,7 +246,10 @@ export function decodePack(bytes, { expectedHash = null, machine = null, keyProv
 export function validateHead(head, { machine = null, previous = null, packBytes = null, sequence = null } = {}) {
   const value = Buffer.isBuffer(head) || typeof head === 'string' ? parseJson(asBuffer(head)) : head;
   assertPlain(value);
-  exactKeys(value, ['format', 'machine', 'packs', 'sequence', 'updatedAt'], 'head');
+  // The author's signature (ReLAN, task 070 B21e security) travels with the head it covers; history from before it has none.
+  const signed = Object.hasOwn(value, 'signature');
+  exactKeys(value, ['format', 'machine', 'packs', 'sequence', 'updatedAt', ...(signed ? ['signature'] : [])], 'head');
+  if (signed && (typeof value.signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(value.signature))) throw new CoreError(422, 'invalid_pack', 'The head signature is not valid.');
   if (value.format !== 'hivem1nd-head-v1') throw new CoreError(422, 'invalid_pack', 'The head format is not supported.'); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
   const owner = validateMachineName(value.machine);
   if (machine && owner !== machine) throw new CoreError(422, 'invalid_record_owner', 'The head owner does not match its directory.');
@@ -270,7 +273,7 @@ export function validateHead(head, { machine = null, previous = null, packBytes 
   } else if (value.sequence !== packs[packs.length - 1].sequence) {
     throw new CoreError(422, 'invalid_pack', 'The head sequence must match its last pack.');
   }
-  const normalized = { format: 'hivem1nd-head-v1', machine: owner, sequence: value.sequence, updatedAt: value.updatedAt, packs }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
+  const normalized = { format: 'hivem1nd-head-v1', machine: owner, sequence: value.sequence, updatedAt: value.updatedAt, packs, ...(signed ? { signature: value.signature } : {}) }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
   if (previous) {
     const prior = validateHead(previous, { machine: owner });
     if (normalized.sequence < prior.sequence) throw new CoreError(422, 'invalid_pack', 'The head sequence regressed.');
@@ -290,12 +293,18 @@ export function validateHead(head, { machine = null, previous = null, packBytes 
   return normalized;
 }
 
-// A pack reached through several dependency paths is resolved once per call: without the memo every path decoded it
-// again, so each publication of a large M1ND decoded its earlier packs many times over.
-export async function resolveDependencies(packBytes, provider, state = { stack: new Set(), seen: 0, memo: new Map() }) {
-  state.memo ??= new Map();
+export function decodeIncomingPack(packBytes, provider) {
   const buffer = asBuffer(packBytes);
-  const decoded = await (provider?.decodePack ? provider.decodePack(buffer) : decodePack(buffer, { keyProvider: provider?.keyProvider }));
+  return provider?.decodePack ? provider.decodePack(buffer) : decodePack(buffer, { keyProvider: provider?.keyProvider });
+}
+
+export async function resolveDependencies(packBytes, provider, state) {
+  return resolveDecodedDependencies(await decodeIncomingPack(packBytes, provider), provider, state);
+}
+
+// A pack reached through several dependency paths is resolved once per call.
+export async function resolveDecodedDependencies(decoded, provider, state = { stack: new Set(), seen: 0, memo: new Map() }) {
+  state.memo ??= new Map();
   const here = `${decoded.header.machine}:${decoded.header.sequence}`;
   if (state.stack.has(here)) throw new CoreError(422, 'invalid_pack', 'Pack dependencies form a cycle.');
   state.seen += 1;

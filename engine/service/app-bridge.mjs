@@ -1,5 +1,6 @@
+import { listDurableDirectory, lstatDurableFile, readDurableFile, durableFileFailure, removeDurableFile, retryDurableOperation, writeDurableFile } from '../relan/durable-files.mjs';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, opendir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { opendir } from 'node:fs/promises';
 import path from 'node:path';
 import { CoreError, hashBytes } from './identity.mjs';
 import { assertNoLinks } from './paths.mjs';
@@ -79,12 +80,9 @@ async function contained(project, relative, dotVoid = false) {
 }
 
 async function bytesOf(file, limit = FILE_LIMIT) {
-  await assertNoLinks(file);
-  const stats = await lstat(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-  if (!stats) return null;
-  if (!stats.isFile()) fail('denied');
-  if (stats.size > limit) fail('invalid');
-  return readFile(file);
+  return readDurableFile(file, { maxBytes: limit, tooLarge: () => fail('invalid'),
+    validate(stats) { if (!stats.isFile()) fail('denied'); },
+  });
 }
 
 function currentProject(context, clientId) {
@@ -124,6 +122,16 @@ function noteFile(context, project, relative, revision, { clientId = null, by = 
   else appEvent(context, 'void', 'void.files.changed', [change], context.bridgeApp === 'void' ? clientId : null);
 }
 
+// A text saved elsewhere since the editor read it: the draft that could not be saved is kept as one conflict ask (B21c) before
+// the editor hears "conflict", so the person chooses which version stays. A failure to keep it never hides the conflict.
+async function draftConflict(context, file, bytes, saved) {
+  if (bytes && saved && context.paths?.localDirectory && /\.(md|txt)$/i.test(file)) {
+    try { await (await import('./conflicts.mjs')).recordDraftConflict(context, { file, draft: bytes, savedBy: stateFor(context).files.get(appPathKey(file))?.by ?? null }); }
+    catch { /* the editor still hears the conflict */ }
+  }
+  fail('conflict');
+}
+
 // `expectedRevision`: null means the file must not exist, undefined skips the check, otherwise the SHA-256 of what is replaced.
 // `bytes` null removes the file.
 async function putFile(context, project, relative, bytes, expectedRevision, clientId, dotVoid = false) {
@@ -131,28 +139,21 @@ async function putFile(context, project, relative, bytes, expectedRevision, clie
   const file = await contained(project, relative, dotVoid);
   return withLocalChanges(context.store, () => withLocks(context.store, [`app-file:${appPathKey(file)}`], async () => {
     const before = await bytesOf(file);
-    if (expectedRevision !== undefined && (before ? hashBytes(before) : null) !== expectedRevision) fail('conflict');
+    if (expectedRevision !== undefined && (before ? hashBytes(before) : null) !== expectedRevision) await draftConflict(context, file, bytes, before);
     if (bytes === null) {
       if (!before) return '';
-      await rm(file);
+      await removeDurableFile(file);
       noteFile(context, project, relative, null, { clientId, by: context.principal?.unitId ?? null });
       return '';
     }
-    await mkdir(path.dirname(file), { recursive: true });
-    await assertNoLinks(file);
-    const temporary = `${file}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(temporary, bytes, { flag: 'wx' });
+    await writeDurableFile(file, bytes, { mode: 0o666, directoryMode: 0o777, async beforeRename() {
       const fresh = await bytesOf(file);
-      if (expectedRevision !== undefined && (fresh ? hashBytes(fresh) : null) !== expectedRevision) fail('conflict');
-      await assertNoLinks(file);
-      await rename(temporary, file);
-    } finally {
-      await rm(temporary, { force: true });
-    }
+      if (expectedRevision !== undefined && (fresh ? hashBytes(fresh) : null) !== expectedRevision) await draftConflict(context, file, bytes, fresh);
+    } });
     const revision = hashBytes(bytes);
     noteFile(context, project, relative, revision, { clientId, by: context.principal?.unitId ?? null });
-    const stats = await lstat(file);
+    const stats = await lstatDurableFile(file);
+    if (!stats) fail('not_found');
     stateFor(context).files.get(appPathKey(file)).signature = `${stats.size}:${stats.mtimeMs}:${stats.ino}`;
     return revision;
   }));
@@ -213,7 +214,7 @@ async function blueprintCall(context, method, params, clientId) {
   const location = identity(project).id;
   if (method === 'blueprint.list') {
     const directory = await contained(project, 'docs/flows/boards');
-    const names = await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+    const names = await listDurableDirectory(directory);
     const boards = [];
     for (const name of names.filter(name => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.json$/.test(name) && name !== 'index.json')) {
       const file = await contained(project, `docs/flows/boards/${name}`);
@@ -221,7 +222,7 @@ async function blueprintCall(context, method, params, clientId) {
       if (!bytes) continue;
       let document;
       try { document = JSON.parse(bytes); } catch { continue; }
-      boards.push({ id: name.slice(0, -5), title: document.title ?? name.slice(0, -5), updatedAt: Math.round((await lstat(file)).mtimeMs), location, revision: hashBytes(bytes) });
+      boards.push({ id: name.slice(0, -5), title: document.title ?? name.slice(0, -5), updatedAt: Math.round((await lstatDurableFile(file))?.mtimeMs ?? 0), location, revision: hashBytes(bytes) });
     }
     return { boards };
   }
@@ -261,12 +262,12 @@ async function blueprintCall(context, method, params, clientId) {
     }
     return withLocks(context.store, [`app-assets:${appPathKey(path.resolve(project.localPath, 'docs/flows'))}`], async () => {
       const directory = await contained(project, 'docs/flows/assets');
-      const names = await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+      const names = await listDurableDirectory(directory);
       let total = 0, count = 0;
       for (const name of names) {
         const file = await contained(project, `docs/flows/assets/${name}`);
-        const stats = await lstat(file);
-        if (stats.isFile()) { count++; total += stats.size; }
+        const stats = await lstatDurableFile(file);
+        if (stats?.isFile()) { count++; total += stats.size; }
       }
       if (count >= APP_UPLOAD_LIMITS.count || total + bytes.length > APP_UPLOAD_LIMITS.totalBytes) fail('invalid');
       const id = `${randomUUID()}.${extension}`, relative = `docs/flows/assets/${id}`;
@@ -287,8 +288,11 @@ async function blueprintCall(context, method, params, clientId) {
 
 async function storageCall(context, method, params, clientId, resolved = null) {
   const project = resolved ?? (params.location ? projectFor(context, params.location) : currentProject(context, clientId));
-  if (!project) fail('not_found');
   if (typeof params.key !== 'string' || !params.key || params.key.length > 200) fail('invalid');
+  if (!project) {
+    if (method === 'void.storage.load') return null;
+    fail('not_found');
+  }
   const file = path.join(context.paths.localDirectory, 'app-bridge', hashBytes(Buffer.from(appPathKey(project.localPath))), `${hashBytes(Buffer.from(params.key))}.json`);
   return withLocks(context.store, [`app-storage:${file}`], async () => {
     await assertNoLinks(file);
@@ -305,15 +309,16 @@ async function storageCall(context, method, params, clientId, resolved = null) {
 async function listDirectory(context, project, relative) {
   const directory = relative === '' ? path.resolve(project.localPath) : await contained(project, relative, true);
   await assertNoLinks(directory);
-  const stats = await lstat(directory);
-  if (!stats.isDirectory()) fail('not_found');
-  const names = (await readdir(directory, { withFileTypes: true })).filter(entry => !entry.isSymbolicLink() && !entry.name.startsWith('.') && !SKIP_DIRECTORIES.has(entry.name));
+  const stats = await lstatDurableFile(directory);
+  if (!stats?.isDirectory()) fail('not_found');
+  const names = (await listDurableDirectory(directory, { withFileTypes: true })).filter(entry => !entry.isSymbolicLink() && !entry.name.startsWith('.') && !SKIP_DIRECTORIES.has(entry.name));
   const truncated = names.length > LIST_LIMIT;
   const entries = [];
   for (const entry of truncated ? names.sort((a, b) => a.name.localeCompare(b.name, 'en')).slice(0, LIST_LIMIT) : names) {
     if (entry.isDirectory()) entries.push({ name: entry.name, kind: 'dir', size: 0, mtime: 0 });
     else if (entry.isFile()) {
-      const found = await lstat(path.join(directory, entry.name));
+      const found = await lstatDurableFile(path.join(directory, entry.name));
+      if (!found) continue;
       entries.push({ name: entry.name, kind: 'file', size: found.size, mtime: Math.round(found.mtimeMs) });
     }
   }
@@ -385,7 +390,10 @@ export async function callAppBridge(context, input) {
     return await (app === 'blueprint' ? blueprintCall(context, method, params, clientId) : voidCall(context, method, params, clientId));
   } catch (error) {
     if (['not_found', 'conflict', 'invalid', 'denied', 'unavailable', 'no_agent'].includes(error?.code)) throw error;
-    if (error?.code === 'ENOENT') fail('not_found');
+    if (error?.code === 'ENOENT') {
+      if (durableFileFailure(error)) throw error;
+      fail('not_found');
+    }
     if (['unsafe_path', 'invalid_path', 'EACCES', 'EPERM', 'ELOOP'].includes(error?.code)) fail('denied');
     fail('unavailable');
   }
@@ -487,9 +495,9 @@ async function* observationEntries(scopes) {
     try {
       if (depth > 32 || relative.length > 2048) fail('denied');
       await assertNoLinks(file);
-      handle = await opendir(file);
+      handle = await retryDurableOperation(() => opendir(file));
     } catch (error) {
-      if (error.code !== 'ENOENT') yield { error, file };
+      if (error.code !== 'ENOENT' || await lstatDurableFile(file)) yield { error, file };
       return;
     }
     try {
@@ -565,7 +573,7 @@ export async function observeAppFiles(context, { baseline = false, rescan = fals
             if (state.files.get(key) !== previous) return;
             const file = path.resolve(scope.project.localPath, ...previous.relative.split('/'));
             await assertNoLinks(file);
-            try { await lstat(file); return; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+            if (await lstatDurableFile(file)) return;
             if (!scope.baseline && previous.revision !== null) noteFile(context, scope.project, previous.relative, null);
             state.files.delete(key);
           });
@@ -584,8 +592,8 @@ export async function observeAppFiles(context, { baseline = false, rescan = fals
       scan.present.add(key);
       try {
         await withLocalChanges(context.store, async () => {
-          const stats = await lstat(file);
-          if (!stats.isFile() || stats.isSymbolicLink() || stats.size > FILE_LIMIT) { result.skipped++; return; }
+          const stats = await lstatDurableFile(file);
+          if (!stats?.isFile() || stats.isSymbolicLink() || stats.size > FILE_LIMIT) { result.skipped++; return; }
           const signature = `${stats.size}:${stats.mtimeMs}:${stats.ino}`, previous = state.files.get(key);
           if (previous?.signature === signature) return;
           if (scope.baseline && !previous) {

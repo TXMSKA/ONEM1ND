@@ -120,7 +120,7 @@ Every role is a command, and a few more operate the system. Every command also w
 | Command | Description |
 | --- | --- |
 | `/relay` | Starts and ends a role's session. On entry it reads the state and the inbox through Relay and, for a session the desktop app did not start, registers it and aligns the repos with the recorded branches; on exit it writes the state and the log, and commits or pushes only on an explicit instruction. |
-| `/evolve` | Updates the mind base, applies private migrations in order and reinstalls the included commands for this machine. |
+| `/evolve` | Updates the mind base, applies private migrations in order and reinstalls the included commands for this device. |
 | `/task` | Creates a task file with the next id for a unit and leaves it a message that the task is ready. |
 | `/msg` | Sends a message to a unit through Relay, or writes it into the unit's inbox when Relay is not available. |
 | `/link` | Gives a short code that joins another session into one message thread with this one, or joins the thread of a code. |
@@ -128,7 +128,7 @@ Every role is a command, and a few more operate the system. Every command also w
 | `/migrate` | Absorbs a structure a person already has, the rules and memories of their agents and repositories, into the mind, without touching the original. |
 | `/pylon` | Adds shared team state to a repository without switching or changing its code branch. |
 | `/swarm` | Lists every active unit, open or delivered task, and unread inbox in the mind. |
-| `/uninstall` | Removes what was installed on this machine: commands, skills and the auto rule line for each attached agent. |
+| `/uninstall` | Removes what was installed on this device: commands, skills and the auto rule line for each attached agent. |
 | `/protocol` | Creates or runs a protocol: a strict sequence of steps, each with a task, a time and a result. A task whose work matches a protocol's scope lists it in its plan and runs it before the report once the user confirms. |
 
 </details>

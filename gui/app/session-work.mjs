@@ -1,5 +1,5 @@
 import { createOperation, request } from './api.mjs';
-import { element, icon, progressMark } from './components.mjs';
+import { element, icon, pathIcon, progressMark } from './components.mjs';
 import { formatClock } from './i18n.mjs';
 import { roleLabel, startText } from './start-copy.mjs';
 
@@ -133,13 +133,19 @@ export function renderSessionWork(document, view, language, actions = {}, now = 
   return root;
 }
 
+const GAUGE = 'M4.5 17a8 8 0 1 1 15 0M12 15l3.5-4.5';
+
+// The context meter is one row above the message field: a gauge, "Context 34%" and the bar (board 4-10a); an estimate or an unknown reading keeps its longer words.
 export function renderContext(document, view, language, onAction) {
   const t = (key, values) => startText(language, key, values), context = view.context;
   const percent = Number.isFinite(context?.percent) ? Math.max(0, Math.min(100, context.percent)) : null;
   const estimated = context?.estimated === true, waiting = percent !== null && percent >= 80;
   const root = element(document, 'section', { class: 'session-context', 'data-context-generation': context?.generationId ?? '', 'data-estimated': String(estimated) });
   const label = percent === null ? t('contextUnknown') : t(estimated ? 'contextEstimated' : 'contextFull', { percent: Math.round(percent) });
-  root.append(element(document, 'div', { class: 'context-label' }, element(document, 'span', { text: t('context') }), element(document, 'span', { text: label })));
+  const plain = percent !== null && !estimated;
+  root.append(element(document, 'div', { class: 'context-label' }, pathIcon(document, GAUGE, 'icon ctx-gauge'), plain
+    ? element(document, 'span', { class: 'ctx-words', title: label, text: `${t('context')} ${Math.round(percent)}%` })
+    : [element(document, 'span', { class: 'ctx-words', text: t('context') }), element(document, 'span', { class: 'ctx-detail', text: label })]));
   if (percent !== null) {
     const fill = element(document, 'span', { class: 'context-fill' }); fill.style.width = `${percent}%`;
     root.append(element(document, 'div', { class: 'context-bar' + (waiting ? ' is-full' : ''), role: 'meter', 'aria-label': label,

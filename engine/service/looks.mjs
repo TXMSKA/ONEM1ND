@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { durableFileFailure, readDurableFile } from '../relan/durable-files.mjs';
 import path from 'node:path';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { CoreError, canonicalJson, hashBytes, uuidV8 } from './identity.mjs';
@@ -38,12 +38,7 @@ async function readCatalogBytes(context) {
   if (!context?.paths?.mind) return null;
   const file = absolute(context, LOOKS_FILE);
   if (context.store) return readBytes(context.store, file);
-  try {
-    return await readFile(file);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    return null;
-  }
+  return readDurableFile(file);
 }
 
 function sanitize(entry) {
@@ -73,7 +68,8 @@ export async function readLookCatalog(context) {
     const parsed = JSON.parse(bytes.toString('utf8'));
     if (!parsed || parsed.format !== 'hivem1nd-looks-v1' || !Array.isArray(parsed.looks)) return [];
     return parsed.looks.map(sanitize).filter(Boolean);
-  } catch {
+  } catch (error) {
+    if (durableFileFailure(error)) throw error;
     return [];
   }
 }

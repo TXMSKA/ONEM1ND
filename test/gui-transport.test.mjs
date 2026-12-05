@@ -133,10 +133,10 @@ test("credentials are read once and API routes keep a single prefix", async () =
   assert.equal(history.replaced.state.kept, true);
   const reopened = harness({ hash: "" }).api;
   assert.equal(reopened.token, null);
-  assert.equal(reopened.homeKey, null);
+  assert.equal(Object.hasOwn(reopened, "homeKey"), false);
 
   await request(api, "POST", "/auth/local", { body: { embedded: false, hostOrigin: null, look: null, language: null }, headers: { Authorization: "Bearer bootstrap-secret" } });
-  await request(api, "POST", "/auth/home", { body: { key: "home-key" } });
+  await request(api, "POST", "/auth/phone", { body: { action: "ask" } });
   await request(api, "GET", "/layout");
   await request(api, "GET", "/viewer");
   const events = [];
@@ -148,7 +148,7 @@ test("credentials are read once and API routes keep a single prefix", async () =
   const urls = calls.map((call) => call.url);
   assert.deepEqual(urls, [
     "http://127.0.0.1:9/api/v1/auth/local",
-    "http://127.0.0.1:9/api/v1/auth/home",
+    "http://127.0.0.1:9/api/v1/auth/phone",
     "http://127.0.0.1:9/api/v1/layout",
     "http://127.0.0.1:9/api/v1/viewer",
     "http://127.0.0.1:9/api/v1/events?unitId=root%3Amaster",

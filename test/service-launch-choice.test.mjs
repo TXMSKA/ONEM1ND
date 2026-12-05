@@ -38,6 +38,7 @@ test('every external choice reaches real native arguments or acknowledged protoc
         let result = {};
         if (message.method === 'initialize') result = { authMethods: [{ id: 'existing-login' }] };
         if (message.method === 'account/read') result = { account: { type: 'chatgpt' }, requiresOpenaiAuth: true };
+        if (message.method === 'config/read') result = { config: { mcp_servers: {} } };
         if (message.method === 'thread/start') result = { thread: { id: 'owned' }, model: message.params.model,
           reasoningEffort: message.params.config.model_reasoning_effort, sandbox: { type: 'readOnly' } };
         if (message.method === 'turn/start') result = { turn: { id: 'turn' } };
@@ -102,7 +103,8 @@ test('stored choices and explicitly selected defaults survive creation while unl
   const launches = [], original = adapter.create.bind(adapter); adapter.create = async input => { launches.push(input); return original(input); };
   const started = await enqueueStart(context, { unitId: first.unit.id, runMode: 'chat', stateRevision: first.unit.revision });
   assert.deepEqual(launches[0].runsIn, choice('codex')); assert.deepEqual(launches[0].launchScope.writeRoots, []);
-  assert.equal(path.dirname(launches[0].cwd), path.join(fixture.paths.localDirectory, 'sessions'));
+  // With no folder the agent starts in one of its own, apart from the file of its authority.
+  assert.deepEqual([path.dirname(path.dirname(launches[0].cwd)), path.basename(launches[0].cwd)], [path.join(fixture.paths.localDirectory, 'sessions'), 'work']);
   await stopSession(context, started.result.sessionId, { confirmed: true });
   adapter.describe = async () => ({ ...report('codex'), models: [] });
   await assert.rejects(enqueueStart(context, { unitId: first.unit.id, runMode: 'chat', stateRevision: first.unit.revision }), { code: 'unsupported_launch_choice' });

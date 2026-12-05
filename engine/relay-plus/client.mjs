@@ -14,6 +14,47 @@ export class RelayPlusError extends Error {
   }
 }
 
+class QuantumHttpError extends RelayPlusError {}
+export class RelayHeadListingChanged extends RelayPlusError {
+  constructor() { super(503, 'relay_head_listing_changed'); }
+}
+
+const networkFailures = new WeakSet();
+async function networkOperation(action) {
+  try { return await action(); }
+  catch (cause) {
+    const error = cause instanceof Error ? cause : new Error('Quantum request failed', { cause });
+    networkFailures.add(error);
+    throw error;
+  }
+}
+
+export async function readRelayBody(response, binary = false) {
+  if (binary) return Buffer.from(await networkOperation(() => response.arrayBuffer()));
+  if (response.status === 204) return null;
+  // Parse after the stream completes so malformed JSON remains a protocol error.
+  return JSON.parse(await networkOperation(() => response.text()));
+}
+
+// Five minutes lets an enabled account check again even after a bad server clock or header.
+export function relayRetryAfter(header, now = Date.now()) {
+  if (!header) return null;
+  const seconds = /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - now) / 1000);
+  return Number.isNaN(seconds) ? null : Math.min(300, Math.max(0, seconds));
+}
+
+function retryableStatus(status) { return status === 408 || status === 429 || status >= 500; }
+
+export function syncRetryPolicy(error, failures, now = Date.now()) {
+  if (classifyRelayFailure(error)) return null;
+  const http = error instanceof QuantumHttpError;
+  const retryable = error instanceof RelayHeadListingChanged || (http && retryableStatus(error.status));
+  if (!retryable && !networkFailures.has(error)) return null;
+  const backoff = Math.min(30_000, 2000 * 2 ** Math.min(failures, 4));
+  const serverDelay = http ? Math.max(0, (error.retryUntil ?? now) - now) : 0;
+  return { delay: Math.max(backoff, serverDelay), serverDelay };
+}
+
 function copyPolicies(value) {
   if (!Array.isArray(value)) return [];
   return value.map(item => ({ id: item?.id ?? null, version: item?.version ?? null, path: item?.path ?? null }));
@@ -38,7 +79,8 @@ export function classifyRelayFailure(error) {
   return null;
 }
 
-export function createRelayPlusClient({ baseUrl = DEFAULT_QUANTUM_URL, getAccessToken = null, getGeneration = null, onUnauthorized = null, fetch: request = globalThis.fetch } = {}) {
+export function createRelayPlusClient({ baseUrl = DEFAULT_QUANTUM_URL, getAccessToken = null, getGeneration = null, onUnauthorized = null,
+  beforeRequest, onRetryAfter, now = Date.now, fetch: request = globalThis.fetch } = {}) {
   const base = new URL(baseUrl);
   if (base.username || base.password || base.search || base.hash || base.pathname !== '/' ||
       !(base.protocol === 'https:' || base.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname))) {
@@ -58,17 +100,23 @@ export function createRelayPlusClient({ baseUrl = DEFAULT_QUANTUM_URL, getAccess
     } else if (body != null && !headers.has('Content-Type')) headers.set('Content-Type', 'application/octet-stream');
     const timeout = AbortSignal.timeout(40_000);
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    const result = await request(new URL(route, base), { method: options.method ?? 'GET', headers, body,
-      signal, redirect: 'error', credentials: 'omit' });
+    const url = new URL(route, base);
+    beforeRequest?.();
+    const result = await networkOperation(() => request(url, { method: options.method ?? 'GET', headers, body,
+      signal, redirect: 'error', credentials: 'omit' }));
     assertCurrent(generation);
     if (!result.ok) {
+      // The server's wait starts at the headers, even if the error body stalls.
+      const received = now();
+      const seconds = relayRetryAfter(result.headers.get('Retry-After'), received);
+      const retryUntil = seconds == null ? null : received + seconds * 1000;
+      if (seconds > 0 && retryableStatus(result.status)) onRetryAfter?.(retryUntil);
       const failure = await result.json().catch(() => ({}));
       assertCurrent(generation);
-      const detail = failure.error ?? failure;
-      const retry = result.headers.get('Retry-After');
-      throw new RelayPlusError(result.status, detail.code ?? 'request_failed', detail.fields ?? {},
-        retry === null ? null : /^\d+$/.test(retry) ? Number(retry) : Math.max(0, Math.ceil((Date.parse(retry) - Date.now()) / 1000)),
-        detail.reason);
+      const detail = failure?.error ?? failure ?? {};
+      const error = new QuantumHttpError(result.status, detail.code ?? 'request_failed', detail.fields ?? {}, seconds, detail.reason);
+      error.retryUntil = retryUntil;
+      throw error;
     }
     return result;
   }
@@ -94,7 +142,7 @@ export function createRelayPlusClient({ baseUrl = DEFAULT_QUANTUM_URL, getAccess
     async request(route, options = {}) {
       const generation = getGeneration?.();
       const result = await response(route, options);
-      const value = options.binary ? Buffer.from(await result.arrayBuffer()) : result.status === 204 ? null : await result.json();
+      const value = await readRelayBody(result, options.binary);
       assertCurrent(generation);
       return value;
     },

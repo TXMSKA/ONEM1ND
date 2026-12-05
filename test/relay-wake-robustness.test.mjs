@@ -123,7 +123,7 @@ test('R-03: a worker rides out a truncated policy and routes that are empty for 
   assert.equal((await wake.status(binding)).worker.state, 'running');
 
   // A loss that stays ends it, but only after ten polls over at least thirty seconds, and its consent no longer reads as running.
-  await writeFile(routesFile, '');
+  await writeFile(routesFile, '## Environments\n\n## Projects\n');
   for (let poll = 0; poll < 9; poll += 1) await clock.step(5000);
   assert.equal(clock.ended, false, 'nine polls are not enough even over forty-five seconds');
   await clock.step(5000);

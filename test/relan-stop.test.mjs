@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -47,6 +47,11 @@ test('a configured ReLAN host stops promptly with an active member and received 
   await host.startSync();
   const endpoint = host.relan.status().listeners[0];
   await member.relan.join(code, endpoint);
+  // B21e security: the code join is a join ask; the person of the host approves it, then the member imports and publishes.
+  await eventually(() => host.relan.status().enrollments.length === 1);
+  const ask = host.relan.status().enrollments[0];
+  await host.relan.approveEnrollment({ id: ask.id, binding: ask.binding });
+  await eventually(() => member.relan.status().publishing === true);
   await member.startSync();
   for (let index = 0; index < 5; index += 1) {
     const changes = await stageTransaction(member.sync, [{ target: { kind: 'mind', path: `user/stop-${index}.txt` }, bytes: Buffer.from(`probe ${index}`) }]);
@@ -82,4 +87,35 @@ test('a configured ReLAN host stops promptly with an active member and received 
   const elapsed = performance.now() - started;
   t.diagnostic(`host stop with active member: ${Math.round(elapsed)} ms`);
   assert.ok(elapsed < 2000, `Stopping the host took ${Math.round(elapsed)} ms.`);
+});
+
+test('a service with a chosen folder stops promptly and stops watching the folder', async t => {
+  const fixture = await makeCoreFixture({ machine: 'STOP-FOLDER' });
+  let handle;
+  t.after(async () => { if (handle) await stopService(handle, { force: true }); await dispose(fixture); });
+  const medium = path.join(fixture.root, 'chosen');
+  const config = bootstrapConfig({ mindPath: fixture.paths.mind, machine: fixture.machine, stagingPath: fixture.paths.staging,
+    origin: { kind: 'relan', path: path.join(fixture.root, 'mirror') }, medium: { kind: 'folder', path: medium } });
+  await writeFile(fixture.paths.configFile, JSON.stringify(config));
+  handle = await runConfiguredService({ platform: fixture.platform, mindPath: fixture.paths.mind, cosmicPath: fixture.paths.cosmic,
+    hostname: fixture.machine, store: fixture.store, env: fixture.env, aclRunner: fixture.store.aclRunner, now: Date.now,
+    userKey: randomUUID(), guardPort: 0, projects: [], clients: [], deferSync: false,
+    relan: { addresses: () => [], port: 0, allowLoopback: true, discovery: { port: 0, targets: [] },
+      timers: { initialMs: 40, announceMs: 50, hostLossMs: 400, tickMs: 20, retryMs: 50, mediumMs: 60 } } });
+  const runtime = handle.runtime;
+  await eventually(() => runtime.relan.status().paired, 10000);
+  await runtime.startSync();
+  const changes = await stageTransaction(runtime.sync, [{ target: { kind: 'mind', path: 'user/stop-folder.txt' }, bytes: Buffer.from('before stop') }]);
+  await runtime.pulse.changed(changes.map(change => change.id), { prompt: true });
+  await eventually(async () => (await readFile(path.join(medium, 'machines', fixture.machine, 'head.json'), 'utf8').catch(() => null)) !== null, 10000);
+  const started = performance.now();
+  await stopService(handle, { force: true });
+  handle = null;
+  const elapsed = performance.now() - started;
+  t.diagnostic(`stop with a chosen folder: ${Math.round(elapsed)} ms`);
+  assert.ok(elapsed < 2000, `Stopping took ${Math.round(elapsed)} ms.`);
+  const before = (await readFile(path.join(medium, 'machines', fixture.machine, 'head.json'), 'utf8').catch(() => '')).length;
+  await writeFile(path.join(medium, 'noise.txt'), 'after stop');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal((await readFile(path.join(medium, 'machines', fixture.machine, 'head.json'), 'utf8')).length, before);
 });

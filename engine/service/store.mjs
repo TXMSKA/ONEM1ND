@@ -1,6 +1,7 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { listDurableDirectory, lstatDurableFile, retryDurableOperation, readDurableFile, writeDurableFile, removeDurableFile } from '../relan/durable-files.mjs';
+import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { lstat, mkdir, open, opendir, readdir, rename, unlink } from 'node:fs/promises';
+import { mkdir, opendir, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { CoreError, canonicalJson, hashBytes, hashText, isUuid, uuidV8 } from './identity.mjs';
 import { assertNoLinks, safeRelative } from './paths.mjs';
@@ -133,19 +134,6 @@ function assertAllowed(store, target) {
     throw new CoreError(422, 'unsafe_path', 'Refusing to write outside the test root.');
   }
   return resolved;
-}
-
-function assertBeside(store, destination, temporary) {
-  const resolved = path.resolve(temporary);
-  if (destination && typeof destination === 'object' && destination.kind === 'project') {
-    const parent = path.dirname(assertAllowed(store, destination));
-    if (path.dirname(resolved) !== parent || !isInside(parent, resolved)) refuseProject();
-    if (store.confineRoot && !isInside(store.confineRoot, resolved)) {
-      throw new CoreError(422, 'unsafe_path', 'Refusing to write outside the test root.');
-    }
-    return resolved;
-  }
-  return assertAllowed(store, temporary);
 }
 
 function sidecarsOf(resource, normalized) {
@@ -283,24 +271,25 @@ export function withoutLocalChanges(operation) {
   return localChanges.exit(operation);
 }
 
-async function readBytesRaw(filePath) {
-  const resolved = path.resolve(filePath);
-  try {
-    const stats = await lstat(resolved);
-    if (stats.isSymbolicLink() || !stats.isFile()) throw new CoreError(422, 'unsafe_path', 'Refusing to read a link.');
-    const handle = await open(resolved, 'r');
-    try {
-      const size = (await handle.stat()).size;
-      const bytes = Buffer.alloc(size);
-      if (size > 0) await handle.read(bytes, 0, size, 0);
-      return bytes;
-    } finally {
-      await handle.close();
+function readBytesRaw(filePath) {
+  return readDurableFile(path.resolve(filePath), { validate(info) {
+    if (!info.isFile()) throw new CoreError(422, 'unsafe_path', 'Refusing to read a link.');
+  } });
+}
+
+function readRevisionBytes(store, filePath) {
+  const tombstones = path.join(store.localDirectory, 'grant-tombstones.json');
+  if (path.relative(tombstones, filePath) !== '') return readBytesRaw(filePath);
+  return retryDurableOperation(async () => {
+    const bytes = await readBytesRaw(filePath);
+    if (bytes === null) return null;
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (parsed?.format !== 'hivem1nd-grant-tombstones-v1' || !Array.isArray(parsed.ids)
+      || !parsed.ids.every(id => typeof id === 'string' && id.length > 0)) {
+      throw new CoreError(422, 'corrupt_resource', 'The stored grant revocation list is invalid.');
     }
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
+    return bytes;
+  });
 }
 
 async function ensureRecovered(store) {
@@ -329,70 +318,49 @@ export function checkRevision(currentBytes, expected) {
   return current;
 }
 
-export async function atomicWrite(store, destination, bytes) {
+async function publishRecord(store, destination, bytes, { exclusive = false, privateFile = false } = {}) {
   const target = assertAllowed(store, destination);
-  const payload = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-  await assertNoLinks(target, { root: store.confineRoot });
-  await mkdir(path.dirname(target), { recursive: true });
-  const temporary = path.join(path.dirname(target), `.${path.basename(target)}.${randomBytes(8).toString('hex')}.tmp`);
-  assertBeside(store, destination, temporary);
-  const handle = await open(temporary, 'wx');
-  try {
-    await handle.writeFile(payload);
-    await handle.sync();
-  } catch (error) {
-    await handle.close();
-    await unlink(temporary).catch(() => {});
-    throw error;
+  const options = { store, exclusive, mode: privateFile ? 0o600 : 0o666, directoryMode: 0o777,
+    prepare: privateFile ? temp => protectLocalFile(temp, { store }) : undefined };
+  if (!exclusive && store.autoRecover === false && store.confineRoot === store.localDirectory
+    && target === path.join(store.localDirectory, 'migration-3.0.0.json')) {
+    await publishMigrationProgress(target, bytes, options);
+  } else {
+    await writeDurableFile(target, bytes, options);
   }
-  await handle.close();
-  await renameReplacing(temporary, target, payload);
   store.writes.push(target);
   noteProjectionChange(store, target);
   return target;
 }
 
-async function renameReplacing(temporary, target, payload) {
-  let last;
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    try {
-      await rename(temporary, target);
-      return;
-    } catch (error) {
-      last = error;
-      if (error?.code === 'ENOENT') {
-        const existing = await readBytesRaw(target);
-        if (existing && existing.equals(payload)) return;
+async function publishMigrationProgress(target, bytes, options) {
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  await writeDurableFile(temporary, bytes, { ...options, exclusive: true });
+  try {
+    const interruption = await retryDurableOperation(async () => {
+      await assertNoLinks(target, { root: options.store.confineRoot });
+      await readBytesRaw(target);
+      try { await rename(temporary, target); }
+      catch (error) {
+        // The setup proof reconciles an interrupted commit when it next opens.
+        // Retrying after rename consumed the stage would hide the original error.
+        if (await lstatDurableFile(temporary) === null) return error;
+        throw error;
       }
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt === 5) break;
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 5 * (attempt + 1));
-        timer.unref?.();
-      });
-    }
-  }
-  await unlink(temporary).catch(() => {});
-  throw last;
-}
-
-export async function exclusiveRecord(store, destination, bytes) {
-  const target = assertAllowed(store, destination);
-  const payload = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-  await assertNoLinks(target, { root: store.confineRoot });
-  await mkdir(path.dirname(target), { recursive: true });
-  const handle = await open(target, 'wx');
-  try {
-    await handle.writeFile(payload);
-    await handle.sync();
+    });
+    if (interruption) throw interruption;
   } catch (error) {
-    await handle.close();
-    await unlink(target).catch(() => {});
+    await removeDurableFile(temporary, options).catch(() => {});
     throw error;
   }
-  await handle.close();
-  store.writes.push(target);
-  noteProjectionChange(store, target);
-  return target;
+}
+
+export function atomicWrite(store, destination, bytes, options) {
+  return publishRecord(store, destination, bytes, options);
+}
+
+export function exclusiveRecord(store, destination, bytes) {
+  return publishRecord(store, destination, bytes, { exclusive: true });
 }
 
 function journalFile(store, id) {
@@ -405,6 +373,11 @@ function receiptFile(store, principalHash, key) {
 
 function journalBytes(journal) {
   return Buffer.from(`${canonicalJson(journal)}\n`, 'utf8');
+}
+
+function writeJournal(store, file, journal) {
+  const privateFile = journal.entries?.some(entry => entry.operation === 'delete' || entry.private);
+  return atomicWrite(store, file, journalBytes(journal), { privateFile });
 }
 
 function receiptResponse(receipt, response) {
@@ -437,29 +410,29 @@ async function readReceipt(store, principalHash, key) {
   return JSON.parse(bytes.toString('utf8'));
 }
 
+async function openReceiptDirectory(directory) {
+  return retryDurableOperation(async () => {
+    await assertNoLinks(directory);
+    try { return await opendir(directory); }
+    catch (error) {
+      if (error.code === 'ENOENT' && !await lstatDurableFile(directory)) return null;
+      throw error;
+    }
+  });
+}
+
 async function* receiptEntries(store) {
   const root = path.join(store.localDirectory, 'receipts');
-  let directory;
-  try {
-    await assertNoLinks(root);
-    directory = await opendir(root);
-  } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
+  const directory = await openReceiptDirectory(root);
+  if (!directory) return;
   for await (const principal of directory) {
     yield null;
     if (!principal.isDirectory() || !/^[a-f0-9]{64}$/.test(principal.name)) continue;
-    const target = path.join(root, principal.name);
-    try {
-      await assertNoLinks(target);
-      const files = await opendir(target);
-      for await (const file of files) {
-        yield file.isFile() && file.name.endsWith('.json') && isUuid(file.name.slice(0, -5))
-          ? { principalHash: principal.name, key: file.name.slice(0, -5) } : null;
-      }
-    } catch (error) {
-      if (!['ENOENT', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code)) throw error;
+    const files = await openReceiptDirectory(path.join(root, principal.name));
+    if (!files) continue;
+    for await (const file of files) {
+      yield file.isFile() && file.name.endsWith('.json') && isUuid(file.name.slice(0, -5))
+        ? { principalHash: principal.name, key: file.name.slice(0, -5) } : null;
     }
   }
 }
@@ -480,25 +453,12 @@ export async function pruneReceipts(store, { limit = 128 } = {}) {
         const { principalHash, key } = entry.value;
         await withLocks(store, [`receipt:${principalHash}:${key}`], async () => {
           const file = receiptFile(store, principalHash, key);
-          let handle;
-          try {
-            await assertNoLinks(file);
-            if (!(await lstat(file)).isFile()) return;
-            handle = await open(file, 'r');
-            // Generated receipts put expiry before response; old document responses need no allocation or parsing.
-            const prefix = Buffer.alloc(4096);
-            const { bytesRead } = await handle.read(prefix, 0, prefix.length, 0);
-            const expiresAt = /"expiresAt"\s*:\s*"([^"]+)"/.exec(prefix.subarray(0, bytesRead).toString('utf8'))?.[1];
-            await handle.close();
-            handle = null;
-            if (Date.parse(expiresAt) <= store.now()) {
-              await unlink(file);
-              removed++;
-            }
-          } catch (error) {
-            if (!['ENOENT', 'EACCES', 'EPERM', 'EBUSY', 'unsafe_path'].includes(error.code)) throw error;
-          } finally {
-            await handle?.close();
+          // Expiry precedes the response. Large historical responses need no allocation.
+          const prefix = await readDurableFile(file, { regularOnly: true, prefixBytes: 4096 });
+          const expiresAt = prefix && /"expiresAt"\s*:\s*"([^"]+)"/.exec(prefix.toString('utf8'))?.[1];
+          if (Date.parse(expiresAt) <= store.now()) {
+            await removeDurableFile(file, { store });
+            removed++;
           }
         });
       }
@@ -587,7 +547,7 @@ async function commitLocked(store, prepared) {
     destinations.add(recordPath);
     await assertNoLinks(path.dirname(recordPath), { root: store.confineRoot });
     await assertNoLinks(recordPath, { root: store.confineRoot });
-    const current = await readBytesRaw(recordPath);
+    const current = await readRevisionBytes(store, recordPath);
     checkRevision(current, entry.beforeRevision ?? null);
     const afterBytes = operation === 'delete' ? null : Buffer.isBuffer(entry.afterBytes) ? entry.afterBytes : Buffer.from(entry.afterBytesBase64 ?? '', 'base64');
     const afterRevision = revisionOf(afterBytes);
@@ -648,10 +608,9 @@ async function commitLocked(store, prepared) {
     journal.recordPath = entries[0].recordPath;
     journal.record = entries[0].record;
   }
+  await writeJournal(store, journalFile(store, prepared.id), journal);
   for (const entry of checked) store.hidden.set(entry.recordPath, entry.current);
-  await atomicWrite(store, journalFile(store, prepared.id), journalBytes(journal));
   try {
-    if (entries.some((entry) => entry.operation === 'delete')) await protectLocalFile(journalFile(store, prepared.id), { store });
     if (store.fault?.afterPrepared) {
       store.fault = null;
       throw new CoreError(500, 'injected_crash', 'Injected crash after journal preparation.');
@@ -681,7 +640,7 @@ async function commitLocked(store, prepared) {
       throw new CoreError(500, 'injected_crash', 'Injected crash after receipt publication.');
     }
     const committed = { ...journal, phase: 'committed', emitted: true, staged: true };
-    await atomicWrite(store, journalFile(store, prepared.id), journalBytes(committed));
+    await writeJournal(store, journalFile(store, prepared.id), committed);
     for (const entry of entries) store.hidden.delete(entry.recordPath);
     noteProjectionChange(store);
     emit(store, journal.events);
@@ -701,13 +660,11 @@ export async function recoverTransactions(store, { beforeRecover } = {}) {
 async function applyJournalEntry(store, entry, destination) {
   if (entry.operation === 'delete') {
     const file = assertAllowed(store, destination);
-    await assertNoLinks(file, { root: store.confineRoot });
-    await unlink(file).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+    await removeDurableFile(file, { store });
     store.writes.push(file);
     noteProjectionChange(store, file);
   } else {
-    await atomicWrite(store, destination, Buffer.from(entry.afterBytesBase64, 'base64'));
-    if (entry.private) await protectLocalFile(entry.recordPath, { store });
+    await atomicWrite(store, destination, Buffer.from(entry.afterBytesBase64, 'base64'), { privateFile: entry.private });
   }
 }
 
@@ -718,13 +675,7 @@ async function recoverTransactionsLocked(store, beforeRecover) {
     // Owner-local project bindings must be readable without recursively replaying journals.
     await beforeRecover?.();
     const directory = path.join(store.localDirectory, 'transactions');
-    let names;
-    try {
-      names = (await readdir(directory)).filter((name) => name.endsWith('.json')).sort();
-    } catch (error) {
-      if (error?.code === 'ENOENT') return [];
-      throw error;
-    }
+    const names = (await listDurableDirectory(directory)).filter(name => name.endsWith('.json')).sort();
     const recovered = [];
     // Completed journals are immutable history. Read that history in bounded batches; only unfinished journals need
     // resource locks and an ordered replay. Serially opening every historical journal twice delays every restart.
@@ -771,7 +722,7 @@ async function recoverOne(store, id) {
       }
       if (entry.target && fresh.catalogs && !catalogAllows(entry.operation === 'delete' ? fresh.catalogs.before : fresh.catalogs.after, entry.target.project, entry.target.path)) refuseProject();
       const recordPath = materialize(store, entry);
-      const current = await readBytesRaw(recordPath);
+      const current = await readRevisionBytes(store, recordPath);
       const revision = revisionOf(current);
       let state = 'conflict';
       if (revision === entry.afterRevision) state = 'applied';
@@ -803,15 +754,16 @@ async function recoverOne(store, id) {
         emitted: false,
         staged: false,
       };
-      await atomicWrite(store, file, journalBytes(finished));
+      await writeJournal(store, file, finished);
       return finished.id;
     }
     for (const item of classified) {
       if (item.state === 'pending') {
         const destination = item.entry.target?.kind === 'project' ? item.entry.target : item.recordPath;
         await applyJournalEntry(store, item.entry, destination);
+      } else if (item.entry.private && item.entry.operation !== 'delete') {
+        await retryDurableOperation(() => protectLocalFile(item.recordPath, { store }));
       }
-      if (item.entry.private && item.entry.operation !== 'delete') await protectLocalFile(item.recordPath, { store });
       store.hidden.delete(item.recordPath);
     }
     await stageJournal(store, fresh);
@@ -820,7 +772,7 @@ async function recoverOne(store, id) {
       if (!existing) await writeReceipt(store, fresh.receipt);
     }
     const finished = { ...fresh, phase: 'committed', conflicts: [], emitted: true, staged: true };
-    await atomicWrite(store, file, journalBytes(finished));
+    await writeJournal(store, file, finished);
     if (!fresh.emitted) {
       emit(store, fresh.events ?? []);
       if (fresh.sync) for (const event of fresh.events ?? []) store.changeBus?.emit(event);
@@ -869,10 +821,10 @@ export async function prepareChangeUndo(context, { id, permission, resourceIds, 
   const directory = path.join(context.store.localDirectory, 'change-undo');
   await assertNoLinks(directory, { root: context.store.confineRoot });
   await mkdir(directory, { recursive: true });
-  await protectLocalFile(directory, { store: context.store });
+  await retryDurableOperation(() => protectLocalFile(directory, { store: context.store }));
   const transactions = path.join(context.store.localDirectory, 'transactions');
   await mkdir(transactions, { recursive: true });
-  await protectLocalFile(transactions, { store: context.store });
+  await retryDurableOperation(() => protectLocalFile(transactions, { store: context.store }));
   const undoUntil = new Date(context.now() + 10000).toISOString();
   const record = { format: 'hivem1nd-change-undo-v1', id, permission, resourceIds, undoUntil, undone: false, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     entries: entries.map((entry) => {

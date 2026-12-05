@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
-import { actionName, composerPart, encodeBase64, galleryState, messageParts, renderActions, renderAttachDialog, renderGallery, renderPendingParts, stepGallery } from '../gui/app/chat-media.mjs';
+import { actionName, appendMessageText, plainLine, composerPart, encodeBase64, galleryState, messageParts, renderActions, renderAttachDialog, renderGallery, renderPendingParts, stepGallery } from '../gui/app/chat-media.mjs';
 import { text } from '../gui/app/i18n.mjs';
+import { conversationRows } from '../gui/app/conversation-list.mjs';
+import { renderConversationHeader } from '../gui/app/workspace.mjs';
+import { readFile } from 'node:fs/promises';
 
 class Node {
   constructor(tag, value = '') {
@@ -37,7 +40,8 @@ test('a message shows only the parts whose target has the shape of its kind', ()
   ]);
   assert.deepEqual(images, [{ id: ID(0), label: 'Checkout' }]);
   assert.deepEqual(actions.map((action) => [action.kind, action.target]), [['link', 'https://github.com/TXMSKA/HIVEM1ND/pull/61'], ['board', BOARD], ['task', 'project:shop:029']]); // Compatibility: repository URLs retain their existing hosting location.
-  assert.deepEqual(messageParts(undefined), { images: [], actions: [] });
+  // Board change (P18): a message also carries the team the Overseer made and the offers under a refusal (6-09a, 6-09b).
+  assert.deepEqual(messageParts(undefined), { images: [], actions: [], widgets: [], floating: [], files: [], answer: null, teams: [], offers: [], shots: [], consoles: [], sketches: [], sketched: [] });
   assert.deepEqual(composerPart('link', ' https://example.com/a ', ' Docs '), { kind: 'link', path: 'https://example.com/a', label: 'Docs' });
   assert.equal(composerPart('link', 'ftp://example.com'), null);
   assert.equal(composerPart('link', 'https://example.com/a b'), null);
@@ -120,7 +124,7 @@ test('a link opens outside the app and the other buttons open their board, text 
   assert.deepEqual([link.getAttribute('href'), link.getAttribute('target'), link.getAttribute('rel'), link.textContent], ['https://github.com/TXMSKA/HIVEM1ND/pull/61', '_blank', 'noopener noreferrer', 'github.com']); // Compatibility: repository URLs retain their existing hosting location.
   assert.equal(mail.textContent, 'Write');
   assert.equal(board.tagName, 'BUTTON');
-  assert.equal(board.textContent, 'Checkout flow');
+  assert.equal(board.textContent, 'Checkout flowBlueprint'); // the card of the file (4-07c): its name, then the word Blueprint
   assert.equal(task.textContent, 'Task 029');
   board.click();
   task.click();
@@ -178,4 +182,72 @@ test('the composer lists what will be sent and lets each part be taken out', () 
 test('a large picture is encoded the same as Node encodes it', () => {
   const bytes = randomBytes(0x8000 * 2 + 17);
   assert.equal(encodeBase64(new Uint8Array(bytes)), bytes.toString('base64'));
+});
+
+test('a package widget is taken with its package, hash and permissions, and a widget file is a card, never a widget', () => {
+  const PKG = '1c2f6c1e-6f4e-4a4b-9a4c-2f1d3c5b7a91.m1w';
+  const FILE = '2d3f6c1e-6f4e-4a4b-9a4c-2f1d3c5b7a92.m1w';
+  const HTML = '3e4f6c1e-6f4e-4a4b-9a4c-2f1d3c5b7a93.html';
+  const HASH = 'ab'.repeat(32);
+  const options = { id: 'radio', display: 'floating', width: 420, height: 300, detachable: true, chrome: 'default', controls: [], barWidth: null, barHeight: null };
+  const permissions = { network: ['https://stream.example.fm', 'https://cdn.example.fm'], networkReason: 'To play the stations you pick.' };
+  const parts = messageParts([
+    { kind: 'widget', path: PKG, label: ' Radio ', widget: options, package: true, hash: HASH, permissions },
+    { kind: 'widget', path: HTML, label: 'Cart', widget: { ...options, id: 'cart', display: 'inline' } },
+    { kind: 'widget-file', path: FILE, label: 'Forecast', size: 24_000, widget: { ...options, id: 'forecast' }, package: true, hash: HASH, permissions },
+    { kind: 'widget-file', path: HTML, label: 'Plain', size: 1_200, widget: { ...options, id: 'plain' } },
+    { kind: 'widget-file', path: 'forecast.m1w', label: 'No', size: 5 },
+    { kind: 'widget-file', path: FILE.replace('.m1w', '.png'), label: 'No', size: 5 },
+    { kind: 'widget-file', path: FILE, label: '', size: 'big' },
+  ]);
+  assert.deepEqual(parts.floating, [{ assetId: PKG, label: 'Radio', id: 'radio', height: 300, widget: options, package: true, hash: HASH, permissions }]);
+  assert.deepEqual(parts.widgets, [{ assetId: HTML, label: 'Cart', id: 'cart', height: 300, widget: { ...options, id: 'cart', display: 'inline' } }], 'a single-file widget has no package fields');
+  assert.deepEqual(parts.files, [
+    { assetId: FILE, label: 'Forecast', size: 24_000 }, { assetId: HTML, label: 'Plain', size: 1_200 }, { assetId: FILE, label: '', size: null },
+  ]);
+  assert.equal(parts.widgets.some((item) => item.id === 'forecast' || item.id === 'plain'), false, 'a widget file is never drawn as a widget');
+  assert.equal(parts.floating.some((item) => item.id === 'forecast' || item.id === 'plain'), false);
+  // A package part carries only what the part says, checked again.
+  const odd = messageParts([{ kind: 'widget', path: PKG, label: 'R', widget: { ...options, display: 'inline' }, package: true, hash: 'short', permissions: { network: ['https://a.example', 7, ''], networkReason: { en: ' To play. ', es: 'Para tocar.', fr: 7, xx: '' } } }]).widgets[0];
+  assert.equal(odd.package, true);
+  assert.equal('hash' in odd, false, 'a hash that is not one is left out');
+  assert.deepEqual(odd.permissions, { network: ['https://a.example'], networkReason: { en: 'To play.', es: 'Para tocar.' } });
+  const bare = messageParts([{ kind: 'widget', path: PKG, label: 'R', widget: { ...options, display: 'inline' }, package: true, permissions: 'all' }]).widgets[0];
+  assert.deepEqual([bare.package, 'hash' in bare, 'permissions' in bare], [true, false, false]);
+  const notPackage = messageParts([{ kind: 'widget', path: HTML, label: 'R', widget: { ...options, display: 'inline' }, package: true, hash: HASH, permissions }]).widgets[0];
+  assert.deepEqual([notPackage.package, notPackage.hash, notPackage.permissions], [undefined, undefined, undefined], 'only a package file is a package');
+  assert.deepEqual(messageParts([{ kind: 'widget-answer', path: PKG }]).answer, { assetId: PKG }, 'an answer from a package widget names its file');
+});
+
+// N6: a message is drawn formatted; one that cannot be drawn shows its words, and plain words stay as they were.
+test('plain words are shown as written, and words that cannot be formatted fall back to plain text', () => {
+  const plain = appendMessageText(document, new Node('div'), 'ready');
+  assert.deepEqual([plain.textContent, plain.children.length], ['ready', 0]);
+  // This document cannot build formatted content, as when a part of it fails.
+  const broken = appendMessageText(document, new Node('div'), '**ready** https://a.test');
+  assert.deepEqual([broken.textContent, broken.children.length], ['**ready** https://a.test', 0]);
+  const long = appendMessageText(document, new Node('div'), `**x** ${'a'.repeat(100001)}`);
+  assert.equal(long.children.length, 0);
+  assert.equal(plainLine('# Title **bold** `code`'), 'Title bold code');
+});
+
+// The list of conversations shows the words of the last message on one line, without the marks that format them.
+test('a conversation row shows the last message as plain words', () => {
+  const body = '- basil\n- mint\n\n```\nnpm test\n```\n\n**Done** [here](https://a.test)';
+  const rows = conversationRows({ units: [{ id: 'root:builder', unit: 'builder', role: 'executor', name: 'Builder' }],
+    chats: [{ id: 'direct-1', kind: 'direct', members: ['root:master', 'root:builder'], lastMessage: { body } },
+      { id: 'room-1', kind: 'group', title: 'Room', lastMessage: { subject: '## Plan' } }] });
+  assert.deepEqual(rows.map(row => row.preview), ['basil mint npm test Done here', 'Plan']);
+});
+
+// A long agent name takes one line of the conversation header and shows whole on hover.
+test('the conversation header keeps a long agent name on one line with the whole name on hover', async () => {
+  const name = 'Executor 74ca70ce2768822f860ffde1b90421f7';
+  const header = renderConversationHeader(document, { unit: { id: 'root:x', unit: name, role: 'executor', live: { kind: 'ready' } }, language: 'en' });
+  const find = node => node.className === 'o-cn' || node.attributes?.class === 'o-cn' ? node : (node.children ?? []).map(find).find(Boolean);
+  const title = find(header);
+  assert.equal(title.title ?? title.attributes?.title, title.textContent);
+  assert.match(title.textContent, /74ca70ce/);
+  const styles = await readFile(new URL('../gui/app/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.o-ch \.o-cn \{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; \}/);
 });

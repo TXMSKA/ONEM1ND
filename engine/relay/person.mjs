@@ -1,3 +1,4 @@
+import { acceptedPolicy, recordPaths } from '../relay/record-auth.mjs';
 import { readdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,7 @@ function oneLine(value) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, MAX_SUBJECT);
 }
 
-async function enabledWakeUnits(mindPath, now) {
+async function enabledWakeUnits(mindPath, hostname, now) {
   const folder = path.join(mindPath, 'user', 'relay', 'wake', 'policies');
   let names;
   try { names = await readdir(folder); } catch { return new Set(); }
@@ -18,7 +19,7 @@ async function enabledWakeUnits(mindPath, now) {
   for (const name of names.filter((item) => /^[a-f0-9]{64}\.json$/i.test(item))) {
     // A policy OneDrive has not finished syncing reads as invalid for a moment; the next poll sees it.
     let policy;
-    try { policy = JSON.parse(await readFile(path.join(folder, name), 'utf8')); } catch { continue; }
+    try { policy = acceptedPolicy(recordPaths(mindPath, hostname), name.slice(0, -5), JSON.parse(await readFile(path.join(folder, name), 'utf8'))); } catch { continue; }
     if (wakeCanRun(policy, now) && typeof policy.binding?.unit === 'string') units.add(policy.binding.unit.toLowerCase());
   }
   return units;
@@ -39,7 +40,7 @@ export async function createPersonRelay({ mindPath, tool, hostname = os.hostname
       .sort((a, b) => Number(b.role === 'executor' || b.unit.startsWith('executor-')) - Number(a.role === 'executor' || a.unit.startsWith('executor-'))
         || String(b.date ?? '').localeCompare(String(a.date ?? '')));
     if (!candidates.length) return [];
-    const enabled = relay.awake ? null : await enabledWakeUnits(path.resolve(mindPath), clock());
+    const enabled = relay.awake ? null : await enabledWakeUnits(path.resolve(mindPath), hostname, clock());
     return Promise.all(candidates.map(async (selected) => {
       const id = selected.id ?? selected.unitId ?? `project:${project}:${selected.unit}`;
       const awake = relay.awake ? await relay.awake(id) : enabled.has(selected.unit.toLowerCase());

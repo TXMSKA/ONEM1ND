@@ -1,5 +1,9 @@
 # Changelog
 
+## ONEM1ND 1.0.0 - 2026-11-17
+
+First release of ONEM1ND 1.0.0. It follows 1.0.0-beta.1 on the same line with no new migration, and evolve records the mind's version as `onem1nd 1.0.0`.
+
 ## ONEM1ND 1.0.0-beta.1 - 2026-11-05
 
 First Beta of ONEM1ND. The product is renamed from HIVEM1ND and numbers its own line from this version; the HIVEM1ND releases up to 3.0.0 stay as history below, and any version a mind recorded under HIVEM1ND counts as older than every ONEM1ND version.

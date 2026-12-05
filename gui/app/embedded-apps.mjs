@@ -52,7 +52,7 @@ export function syncEmbeddedApp(app) {
       state.resize.observe(stage);
     }
   }
-  const covered = document.querySelector?.("dialog[open], [data-context-menu], [data-phone-panel], [data-queue-panel], [data-service-banner], [data-overlay=\"true\"]");
+  const covered = document.querySelector?.("dialog[open], [data-context-menu], [data-queue-panel], [data-service-banner], [data-overlay=\"true\"]");
   const rect = stage?.getBoundingClientRect?.();
   const visible = !app.disposed && !app.bootReading && !app.bootFailed && app.layout !== "phone" && app.api.token && !document.hidden && !covered && rect?.width > 0 && rect?.height > 0;
   const bounds = rect ? { x: Math.ceil(rect.left), y: Math.ceil(rect.top), width: Math.max(0, Math.floor(rect.right ?? rect.left + rect.width) - Math.ceil(rect.left)),
@@ -68,7 +68,11 @@ export function syncEmbeddedApp(app) {
   const signature = JSON.stringify(payload);
   if (signature === state.signature) return;
   state.signature = signature;
-  Promise.resolve(host.embeddedUpdate(payload)).catch(() => { state.signature = null; });
+  Promise.resolve(host.embeddedUpdate(payload)).catch(() => {
+    if (state.signature !== signature) return;
+    if (payload.app) state.onStatus?.({ app: payload.app, state: "unavailable" });
+    else state.signature = null;
+  });
 }
 
 export function startEmbeddedApps(app, repaint) {
@@ -84,13 +88,14 @@ export function startEmbeddedApps(app, repaint) {
     state.mutations = new view.MutationObserver(state.update);
     state.mutations.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["open", "hidden"] });
   }
-  state.unsubscribe = host.onEmbeddedStatus?.(status => {
+  state.onStatus = status => {
     if (app.disposed || !Object.hasOwn(APP_URLS, status?.app) || !["loading", "ready", "unavailable"].includes(status.state)) return;
     app.embeddedStatus ??= {};
     if (app.embeddedStatus[status.app] === status.state) return;
     app.embeddedStatus[status.app] = status.state;
     if (embeddedName(app.mode) === status.app) repaint();
-  });
+  };
+  state.unsubscribe = host.onEmbeddedStatus?.(state.onStatus);
 }
 
 // The mode an agent's open request switches to; null when this window cannot embed the app.

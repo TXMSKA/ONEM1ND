@@ -1,16 +1,18 @@
-import { lstat, readFile, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { listDurableDirectory, readDurableFile, readRequiredDurableFile, removeDurableFile, retryDurableOperation } from '../relan/durable-files.mjs';
 import { CoreError, canonicalJson, hashBytes, isUuid, recordHeaders, replaceHeader, uuidV8 } from '../service/identity.mjs';
 import { assertNoLinks, resolveTarget } from '../service/paths.mjs';
-import { MAX_AGGREGATE_BYTES, MAX_INDEX_ITEMS, compressObject, countLogicalMessages, isDeterministicNotice, sessionVerdict, validateChange, validateHead } from './pack.mjs';
+import { MAX_AGGREGATE_BYTES, MAX_INDEX_ITEMS, compressObject, countLogicalMessages, decodeIncomingPack, isDeterministicNotice, sessionVerdict, validateChange, validateHead } from './pack.mjs';
 import { reserveReceipt } from './limits.mjs';
 import { openLedger } from './limits.mjs';
-import { projectPathSet, resolveIncoming, targetKey } from './store.mjs';
+import { projectPathSet, removeSyncRevision, resolveIncoming, targetKey } from './store.mjs';
 import { bindProjects, resolveAuthorized, withLocalChanges } from '../service/store.mjs';
-import { writeDurable } from './origin.mjs';
+import { readHead, withOriginWrite, writeDurable } from './origin.mjs';
 import { validateCanvasBundle } from '../service/canvas.mjs';
 import { validateWorkspaceBundle } from '../service/clusters.mjs';
 import { stateUnitId } from '../service/state.mjs';
+import { acceptedHead, acceptedRemoval, acceptedRoster, recordVerdict, witnessPolicy } from '../relay/record-auth.mjs';
+import { headDigest } from '../relan/roster.mjs';
 
 const FUTURE_MS = 30000;
 const RESULT_FORMATS = new Set([
@@ -66,7 +68,10 @@ export function validateOwner({ packMachine, target, record = null, headers = nu
   }
   if (isMessage(target, headers)) {
     const fromId = headers['from-id'];
-    if (fromId) {
+    if (target?.kind === 'mind' && fromId === 'root:master' && headers.kind === 'message') {
+      // The desktop author has no agent session registration; its message belongs to its publisher.
+      if (headers.machine !== packMachine) ownerError();
+    } else if (fromId) {
       const actors = actorMachines(bindings, fromId);
       if (actors.length === 0) return pendingOwner(`actor:${fromId}`);
       if (!actors.includes(packMachine)) ownerError();
@@ -76,7 +81,10 @@ export function validateOwner({ packMachine, target, record = null, headers = nu
 }
 
 export async function applyPack(sync, packBytes, options = {}) {
-  return withLocalChanges(sync.store, () => applyPackLocked(sync, packBytes, options));
+  const apply = () => applyPackLocked(sync, packBytes, options);
+  // A host freezes this same writer's origin before committing its signed removal.
+  return withLocalChanges(sync.store, () => options.expectedMachine && sync.paths.origin && !sync.domain
+    ? withOriginWrite(sync.paths.origin, options.expectedMachine, apply) : apply());
 }
 
 export async function recoverIncomingGroups(sync) {
@@ -84,27 +92,32 @@ export async function recoverIncomingGroups(sync) {
     if (sync.domain) return recoverConsumerGroups(sync);
     bindProjects(sync.store, sync.projects ?? []);
     const directory = path.join(sync.paths.localDirectory, 'received', 'groups');
-    const names = await readdir(directory).catch(error => {
-      if (error.code === 'ENOENT') return [];
-      throw error;
-    });
+    const names = await listDurableDirectory(directory);
     const recovered = [];
     for (const name of names.sort()) {
       if (!name.endsWith('.json') || !isUuid(name.slice(0, -5))) continue;
-      const progress = await readJsonAbsolute(path.join(directory, name));
+      const file = path.join(directory, name);
+      const progress = await readJsonAbsolute(file);
       if (!progress) continue;
-      if (progress.id !== name.slice(0, -5) || !Array.isArray(progress.ops) || !Array.isArray(progress.events)
-        || !Number.isInteger(progress.done) || progress.done < 0 || progress.done > progress.ops.length) {
-        throw new CoreError(422, 'corrupt_resource', 'The incoming transaction journal is not valid.');
-      }
+      validateGroupProgress(progress, name.slice(0, -5));
       if (progress.done === progress.ops.length && progress.emitted === true) continue;
+      if (!await canFinishHistory(sync, progress.machine ?? progress.changes?.[0]?.machine, progress.source)) continue;
       for (const op of progress.ops) await validateRecoveryOp(sync, op);
       await validateClusterOperations(sync, progress.ops);
-      await runGroup(sync, progress.id, progress.ops, progress.events, writeRoots(sync, sync.projects), progress.changes);
+      await runGroup(sync, progress.id, progress.ops, progress.events, writeRoots(sync, sync.projects), progress.changes, { file, progress });
       recovered.push(progress.id);
     }
     return recovered;
   });
+}
+
+async function canFinishHistory(sync, machine, source) {
+  const roster = acceptedRoster(sync.paths);
+  const removed = acceptedRemoval(roster, machine);
+  if (!removed) return true;
+  if (!source || !Number.isSafeInteger(source.sequence) || source.sequence > removed.sequence || !sync.paths.origin) return false;
+  const head = await readHead(sync, machine);
+  return acceptedHead(head, roster) && head.packs.some(entry => entry.sequence === source.sequence && entry.hash === source.digest);
 }
 
 async function validateRecoveryOp(sync, op) {
@@ -134,30 +147,52 @@ function insideRoot(root, file) {
 }
 
 async function applyPackLocked(sync, packBytes, { provider = { async readHead() { return null; }, async readPack() { return null; } }, bindings = {}, projects = null, ledger = null, expectedMachine = null, expectedSequence = null, retryQuarantined = false } = {}) {
-  if (sync.domain) return applyConsumerPack(sync, packBytes, provider, ledger, expectedMachine, expectedSequence, retryQuarantined);
-  const resolvedProjects = projects ?? sync.projects ?? [];
-  const incoming = await resolveIncoming(sync, packBytes, provider);
-  const decoded = incoming.decoded;
-  const appliedMarker = path.join(sync.paths.localDirectory, 'received', decoded.header.machine, `${decoded.header.sequence}.applied.json`);
+  const decoded = await decodeIncomingPack(packBytes, provider);
+  const { machine, sequence } = decoded.header;
+  if (expectedMachine !== null && machine !== expectedMachine || expectedSequence !== null && sequence !== expectedSequence) {
+    throw new CoreError(422, 'invalid_record_owner', 'The incoming packet does not match its head.');
+  }
+  const roster = acceptedRoster(sync.paths);
+  if (roster) {
+    const source = provider;
+    provider = { ...source, async readHead(owner) {
+      const head = await source.readHead?.(owner);
+      return head?.machine === owner && acceptedHead(head, acceptedRoster(sync.paths)) ? head : null;
+    } };
+    const head = await provider.readHead(machine);
+    if (!head) return { status: 'refused', machine, sequence };
+    validateHead(head, { machine, packBytes, sequence });
+  }
+  const appliedMarker = path.join(sync.paths.localDirectory, 'received', machine, `${sequence}.applied.json`);
   const applied = await readJsonAbsolute(appliedMarker);
   if (applied) {
-    if (applied.packHash === decoded.packHash) return { status: 'applied', replayed: true, sequence: decoded.header.sequence };
+    if (applied.packHash === decoded.packHash && applied.sequence === sequence) return { status: 'applied', replayed: true, machine, sequence };
     throw new CoreError(409, 'revision_conflict', 'An applied pack sequence cannot be reused for different bytes.');
   }
-  const verified = await readJsonAbsolute(path.join(sync.paths.localDirectory, 'received', decoded.header.machine, 'head.json'));
+  const verified = await readJsonAbsolute(path.join(sync.paths.localDirectory, 'received', machine, 'head.json'));
+  // REC: A committed pack can finish its interrupted receipt without applying its edits twice.
+  if (verified?.packs?.some(entry => entry.sequence === sequence)) {
+    validateHead(verified, { machine, packBytes, sequence });
+    await removeDurableFile(path.join(sync.paths.localDirectory, 'received', 'pending', machine, `${sequence}.json`), { store: sync.store });
+    await finishReceipt(sync, decoded, ledger);
+    return { status: 'applied', replayed: true, machine, sequence };
+  }
   const next = (verified?.sequence ?? 0) + 1;
-  if (decoded.header.sequence !== next) {
+  if (sequence !== next) {
     await writePending(sync, decoded, decoded.packHash, 'sequence_incomplete');
     return { status: 'pending', code: 'sequence_incomplete', packHash: decoded.packHash };
   }
+  const incoming = await resolveIncoming(sync, packBytes, provider, decoded);
+  if (sync.domain) return applyConsumerPack(sync, packBytes, incoming, verified, provider, ledger, retryQuarantined);
+  const resolvedProjects = projects ?? sync.projects ?? [];
   const remote = await provider.readHead?.(decoded.header.machine);
-  if (remote) {
-    const listed = Array.isArray(remote.packs) && remote.packs.some((item) => item.sequence === decoded.header.sequence);
+  if (roster && !remote) return { status: 'refused', machine, sequence };
+  if (remote != null) {
     validateHead(remote, {
       machine: decoded.header.machine,
       previous: verified ?? undefined,
-      packBytes: listed ? packBytes : null,
-      sequence: listed ? decoded.header.sequence : null,
+      packBytes,
+      sequence: decoded.header.sequence,
     });
   } else {
     const packs = [...(verified?.packs ?? []), {
@@ -183,6 +218,25 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
     const raw = change.operation === 'delete' ? null : incoming.objects.get(change.hash);
     return { change, raw, record: parseRecord(raw), headers: parseHeaders(raw) };
   }));
+  if (roster) for (const { change, record } of prepared) {
+    const target = change.target.kind === 'mind' && /^user\/relay\/(wake\/policies|\.record-locks)\/([a-f0-9]{64})\.json$/i.exec(change.target.path);
+    if (!target || change.operation === 'delete') continue;
+    const bucket = target[1].toLowerCase() === '.record-locks' ? 'record-locks' : 'policies';
+    const verdict = recordVerdict(roster, bucket, target[2], record, sync.paths);
+    if (record === null) return { status: 'refused', machine, sequence };
+    if (!verdict.refused) {
+      if (bucket === 'policies' && verdict.machine === machine && remote) await witnessPolicy(sync.paths, roster, remote, target[2], record);
+      continue;
+    }
+    const legacyPolicy = bucket === 'policies' && record.kind === 'relay-wake-policy' && record.version === 1 &&
+      record.key === target[2] && !['format', 'signature', 'writer', 'relayAuthor'].some(field => Object.hasOwn(record, field));
+    const attested = remote && (acceptedRemoval(roster, machine)?.digest === headDigest(remote) ||
+      roster.checkpoints.some(entry => entry.machine === machine && entry.digest === headDigest(remote)));
+    if (!remote || bucket !== 'policies' || !(verdict.removed?.machine === machine || legacyPolicy && attested)) {
+      return { status: 'refused', machine, sequence };
+    }
+    await witnessPolicy(sync.paths, roster, remote, target[2], record);
+  }
   const canvasTransactions = new Map();
   for (const item of prepared) {
     const id = item.change.transactionId ?? item.change.id;
@@ -239,37 +293,44 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
   for (const item of prepared) await resolveTarget(sync.paths, item.change.target, { projects: resolvedProjects });
   const versions = await readVersions(sync);
   const committedVersions = structuredClone(versions);
-  const tombstones = new Set(await readGrantTombstones(sync));
+  const tombstones = (await readGrantTombstones(grantPath(sync))).ids;
   for (const item of prepared) {
     if (item.record?.format === 'hivem1nd-grant-revocation-result-v1' && item.record.grantId) tombstones.add(item.record.grantId); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
   }
   const staged = await readStaged(sync);
   const plans = [];
-  const prior = [];
-  for (const item of prepared) {
-    const key = targetKey(item.change.target);
-    const localVersion = competitor(versions.targets[key], staged.get(key));
-    const located = await resolveTarget(sync.paths, item.change.target, { projects: resolvedProjects });
-    const localBytes = await readRegular(located.absolute);
-    prior.push({ localVersion, localBytes, located });
-    if (isImmutable(item) && localBytes && item.raw && !localBytes.equals(item.raw)) {
-      throw new CoreError(422, 'corrupt_resource', 'An immutable record cannot be replaced.');
-    }
-    plans.push(planChange(item, localBytes, localVersion, located, tombstones));
-    if (plans[plans.length - 1].version) versions.targets[key] = plans[plans.length - 1].version;
-  }
+  const batchBytes = new Map();
   const libraryGroups = new Set(prepared.filter((item) => item.change.transactionId && (item.change.target.path === 'docs/flows/library.json' || item.change.target.path.startsWith('user/additions/') || item.change.target.path.startsWith('user/gui/groups/') || item.change.target.path.startsWith('user/gui/canvas/') || item.change.target.path === 'user/gui/layout.json')).map((item) => item.change.transactionId));
-  for (const id of libraryGroups) {
-    const indexes = prepared.map((item, index) => item.change.transactionId === id ? index : -1).filter((index) => index >= 0);
-    const loses = indexes.some((index) => plans[index].version?.id !== prepared[index].change.id
-      && !(prepared[index].raw ? prior[index].localBytes?.equals(prepared[index].raw) : prior[index].localBytes === null));
-    if (!loses) continue;
+  const transactions = Map.groupBy(prepared.keys(), index => prepared[index].change.transactionId ?? prepared[index].change.id);
+  for (const [id, indexes] of transactions) {
+    const before = new Map();
+    let loses = false;
     for (const index of indexes) {
-      const item = prepared[index], previous = prior[index];
+      const item = prepared[index];
+      const key = targetKey(item.change.target);
+      const localVersion = competitor(versions.targets[key], staged.get(key));
+      const located = await resolveTarget(sync.paths, item.change.target, { projects: resolvedProjects });
+      const localBytes = batchBytes.has(key) ? batchBytes.get(key) : await readRegular(located.absolute);
+      if (!before.has(key)) before.set(key, { localVersion, localBytes, located });
+      if (isImmutable(item) && localBytes && item.raw && !localBytes.equals(item.raw)) {
+        throw new CoreError(422, 'corrupt_resource', 'An immutable record cannot be replaced.');
+      }
+      const raw = item.raw && filterGrants(item.raw, item.record, tombstones);
+      const plan = planChange(item, localBytes, localVersion, located, raw);
+      plans[index] = plan;
+      if (plan.version) versions.targets[key] = plan.version;
+      if (plan.version?.id === item.change.id && plan.version.machine === item.change.machine) batchBytes.set(key, raw);
+      else if (item.raw ? !localBytes?.equals(item.raw) : localBytes !== null) loses = true;
+    }
+    if (!loses || !libraryGroups.has(id)) continue;
+    for (const index of indexes) {
+      const item = prepared[index];
       if (item.raw && item.change.target.kind === 'project' && item.change.target.path.startsWith('docs/flows/history/')) continue;
+      const key = targetKey(item.change.target);
+      const previous = before.get(key);
       const ops = item.raw && !previous.localBytes?.equals(item.raw) ? [conflictOp(previous.located, item.raw, item.change)] : [];
       plans[index] = { version: previous.localVersion, ops, events: conflictEvents(item, ops) };
-      const key = targetKey(item.change.target);
+      batchBytes.set(key, previous.localBytes);
       if (previous.localVersion) versions.targets[key] = previous.localVersion;
       else delete versions.targets[key];
     }
@@ -288,7 +349,7 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
     if (tombstones.size > 0) {
       ops.push({ kind: 'write', file: grantPath(sync), bytes: Buffer.from(`${canonicalJson({ format: 'hivem1nd-grant-tombstones-v1', ids: [...tombstones].sort() })}\n`, 'utf8').toString('base64') }); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     }
-    await runGroup(sync, group.id, ops, group.events, roots, group.changes);
+    await runGroup(sync, group.id, ops, group.events, roots, group.changes, null, { sequence, digest: decoded.packHash });
     completed += 1;
   }
   await checkpoint(sync, decoded, packBytes, ledger);
@@ -302,24 +363,9 @@ async function applyPackLocked(sync, packBytes, { provider = { async readHead() 
   };
 }
 
-async function applyConsumerPack(sync, packBytes, provider, ledger, expectedMachine, expectedSequence, retryQuarantined) {
-  const incoming = await resolveIncoming(sync, packBytes, provider);
+async function applyConsumerPack(sync, packBytes, incoming, verified, provider, ledger, retryQuarantined) {
   const decoded = incoming.decoded;
   const { machine, sequence } = decoded.header;
-  if (expectedMachine !== null && machine !== expectedMachine || expectedSequence !== null && sequence !== expectedSequence) {
-    throw new CoreError(422, 'invalid_record_owner', 'The incoming packet does not match its head.');
-  }
-  const applied = await readJsonAbsolute(path.join(sync.paths.localDirectory, 'received', machine, `${sequence}.applied.json`));
-  if (applied) {
-    if (applied.packHash !== decoded.packHash) throw new CoreError(409, 'revision_conflict', 'An applied pack sequence changed.');
-    return { status: 'applied', replayed: true, machine, sequence };
-  }
-  const verified = await readJsonAbsolute(path.join(sync.paths.localDirectory, 'received', machine, 'head.json'));
-  const interruptedCheckpoint = verified?.sequence === sequence && verified.packs?.some(item => item.sequence === sequence && item.hash === decoded.packHash);
-  if (sequence !== (verified?.sequence ?? 0) + 1 && !interruptedCheckpoint) {
-    await writePending(sync, decoded, decoded.packHash, 'sequence_incomplete');
-    return { status: 'pending', code: 'sequence_incomplete', packHash: decoded.packHash };
-  }
   const remote = await provider.readHead(machine);
   if (remote === null) {
     await writePending(sync, decoded, decoded.packHash, 'head_unavailable');
@@ -437,7 +483,7 @@ async function runConsumerGroup(sync, group, context, recovered = null, retryQua
 
 async function recoverConsumerGroups(sync) {
   const directory = path.join(sync.paths.localDirectory, 'received', 'groups');
-  const names = await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const names = await listDurableDirectory(directory);
   const recovered = [];
   for (const name of names.sort()) {
     if (!name.endsWith('.json') || !isUuid(name.slice(0, -5))) continue;
@@ -449,6 +495,7 @@ async function recoverConsumerGroups(sync) {
       throw new CoreError(422, 'corrupt_resource', 'The incoming transaction journal is not valid.');
     }
     if (progress.phase === 'applied' || progress.phase === 'quarantined') continue;
+    if (!await canFinishHistory(sync, progress.context.machine, progress.context)) continue;
     const group = restoredConsumerGroup(progress.group);
     await validateConsumerGroup(sync, group);
     const result = await runConsumerGroup(sync, group, progress.context, progress);
@@ -457,10 +504,9 @@ async function recoverConsumerGroups(sync) {
   return recovered;
 }
 
-function planChange(item, localBytes, localVersion, located, tombstones) {
+function planChange(item, localBytes, localVersion, located, raw) {
   const incoming = { at: item.change.at, machine: item.change.machine, id: item.change.id };
   const wins = !localVersion || compareVersions(incoming, localVersion) > 0;
-  const raw = item.raw ? filterGrants(item.raw, item.record, tombstones) : null;
   const version = {
     hash: item.change.operation === 'delete' ? null : hashBytes(raw),
     at: item.change.at,
@@ -479,7 +525,7 @@ function planChange(item, localBytes, localVersion, located, tombstones) {
     if (!wins) return { version: kept, ops: [], events: [] };
     const ops = [];
     if (localBytes) ops.push(conflictOp(located, localBytes, item.change));
-    ops.push({ kind: 'remove', file: located.absolute, target: projectTarget(located) });
+    ops.push({ kind: 'remove', file: located.absolute, target: projectTarget(located), priorHash: localBytes ? hashBytes(localBytes) : null });
     return { version, ops, events: conflictEvents(item, ops) };
   }
   if (localVersion?.deleted && !wins) {
@@ -496,7 +542,8 @@ function planChange(item, localBytes, localVersion, located, tombstones) {
   const ops = [];
   const baseMismatch = item.change.baseHash === null || (localBytes && hashBytes(localBytes) !== item.change.baseHash);
   if (localBytes && baseMismatch) ops.push(conflictOp(located, localBytes, item.change));
-  ops.push({ kind: 'write', file: located.absolute, target: projectTarget(located), bytes: raw.toString('base64') });
+  ops.push({ kind: 'write', file: located.absolute, target: projectTarget(located), bytes: raw.toString('base64'),
+    priorHash: localBytes ? hashBytes(localBytes) : null });
   ops.push(markerOp(item, raw));
   return { version, ops, events: conflictEvents(item, ops) };
 }
@@ -618,7 +665,7 @@ function orderCanvasChanges(prepared) {
 
 async function recordedChange(sync, change) {
   if (!change.transactionId) return false;
-  const record = await readJsonAbsolute(path.join(sync.paths.localDirectory, 'received', 'groups', `${change.transactionId}.json`));
+  const { progress: record } = await findGroupJournal(sync, change.transactionId, change.machine);
   return record?.id === change.transactionId && record.changes?.some((item) => canonicalJson(item) === canonicalJson(change));
 }
 
@@ -633,25 +680,66 @@ async function validateClusterOperations(sync, ops) {
   await validateClusterBundle(sync, entries);
 }
 
-async function runGroup(sync, id, ops, events, roots, changes = []) {
-  const file = path.join(sync.paths.localDirectory, 'received', 'groups', id + '.json');
-  const existing = await readJsonAbsolute(file);
+function groupJournalKey(id, machine) {
+  return machine === undefined ? id : uuidV8(['incoming-group', machine, id]);
+}
+
+async function findGroupJournal(sync, id, machine) {
+  const directory = path.join(sync.paths.localDirectory, 'received', 'groups');
+  const file = path.join(directory, `${groupJournalKey(id, machine)}.json`);
+  const progress = await readJsonAbsolute(file);
+  if (progress) return { file, progress };
+  const legacy = path.join(directory, `${id}.json`);
+  const previous = await readJsonAbsolute(legacy);
+  if (previous?.changes?.[0]?.machine === machine) return { file: legacy, progress: previous };
+  return { file, progress: null };
+}
+
+function groupFingerprint({ id, machine, changes, ops, events, source }) {
+  return hashBytes(Buffer.from(JSON.stringify({ id, machine, changes, ops, events, source })));
+}
+
+function validateGroupProgress(progress, key) {
+  if (!isUuid(progress.id) || (progress.machine !== undefined && typeof progress.machine !== 'string')
+    || groupJournalKey(progress.id, progress.machine) !== key || !Array.isArray(progress.ops) || !Array.isArray(progress.events)
+    || !Number.isInteger(progress.done) || progress.done < 0 || progress.done > progress.ops.length) {
+    throw new CoreError(422, 'corrupt_resource', 'The incoming transaction journal is not valid.');
+  }
+  if (Object.hasOwn(progress, 'fingerprint') && progress.fingerprint !== groupFingerprint(progress)) {
+    throw new CoreError(422, 'corrupt_resource', 'The incoming transaction journal does not match its fingerprint.');
+  }
+}
+
+async function runGroup(sync, id, ops, events, roots, changes = [], recovered = null, source = undefined) {
+  const machine = changes[0]?.machine;
+  const { file, progress: existing } = recovered ?? await findGroupJournal(sync, id, machine);
+  if (existing && !recovered) {
+    validateGroupProgress(existing, path.basename(file, '.json'));
+    // The plans can change after a partial apply. The validated incoming changes bind the saved plan.
+    if (!Array.isArray(existing.changes) || canonicalJson(existing.changes) !== canonicalJson(changes)) {
+      throw new CoreError(409, 'revision_conflict', 'An incoming transaction id is already in use.');
+    }
+  }
   if (!existing) {
     for (const op of ops) {
       if (op.kind !== 'write' || op.conflict) continue;
       const file = await concreteFile(sync, op);
-      const current = await readRegular(file);
-      op.priorHash = current ? hashBytes(current) : null;
+      const current = path.relative(grantPath(sync), file) === ''
+        ? (await readGrantTombstones(file)).bytes : await readRegular(file);
+      if (!Object.hasOwn(op, 'priorHash')) op.priorHash = current ? hashBytes(current) : null;
       if (current) {
         op.hidden = `${file}.import-hidden`;
         await writeDurable(sync.store, op.hidden, current, roots);
       }
     }
   }
-  const progress = existing ?? { id, done: 0, emitted: false, ops, events, changes };
-  if (!existing) await writeDurable(sync.store, file, Buffer.from(`${JSON.stringify(progress)}\n`, 'utf8'), roots);
+  const progress = existing ?? { id, machine, done: 0, emitted: false, ops, events, changes, source };
+  if (!existing) {
+    progress.fingerprint = groupFingerprint(progress);
+    await writeDurable(sync.store, file, Buffer.from(`${JSON.stringify(progress)}\n`, 'utf8'), roots);
+  }
   while (progress.done < progress.ops.length) {
-    await perform(sync, progress.ops[progress.done], roots);
+    await perform(sync, progress.ops[progress.done], roots, progress.ops[progress.done - 1]);
     progress.done += 1;
     await writeDurable(sync.store, file, Buffer.from(`${JSON.stringify(progress)}\n`, 'utf8'), roots);
     if (sync.applyFault?.afterWrites != null && progress.done >= sync.applyFault.afterWrites) {
@@ -669,15 +757,18 @@ async function runGroup(sync, id, ops, events, roots, changes = []) {
   }
 }
 
-async function perform(sync, op, roots) {
+async function perform(sync, op, roots, previous) {
   if (op.kind === 'write') {
     const bytes = Buffer.from(op.bytes, 'base64');
     let file = await concreteFile(sync, op);
-    if (!op.conflict && Object.hasOwn(op, 'priorHash')) {
-      const current = await readRegular(file);
+    const isGrantList = path.relative(grantPath(sync), file) === '';
+    if (!op.conflict && (isGrantList || Object.hasOwn(op, 'priorHash'))) {
+      const current = isGrantList ? (await readGrantTombstones(file)).bytes : await readRegular(file);
       const currentHash = current ? hashBytes(current) : null;
-      if (current && currentHash !== op.priorHash && !current.equals(bytes)) {
-        await writeDurable(sync.store, `${file}.conflict-replay-${currentHash.slice(0, 8)}`, current, roots);
+      if (Object.hasOwn(op, 'priorHash') && currentHash !== op.priorHash) {
+        if (current && !current.equals(bytes)) {
+          await writeDurable(sync.store, `${file}.conflict-replay-${currentHash.slice(0, 8)}`, current, roots);
+        }
         return;
       }
     }
@@ -687,6 +778,7 @@ async function perform(sync, op, roots) {
       if (existing) file = `${file}-${hashBytes(existing).slice(0, 8)}`;
     }
     await writeDurable(sync.store, file, bytes, roots);
+    if (!op.conflict && op.target) await noteAppliedWrite(sync.store, op.target, bytes);
     return;
   }
   if (op.kind === 'marker') {
@@ -695,10 +787,23 @@ async function perform(sync, op, roots) {
   }
   if (op.kind === 'remove') {
     const file = await concreteFile(sync, op);
-    const stats = await lstat(file).catch((error) => error.code === 'ENOENT' ? null : Promise.reject(error));
-    if (!stats) return;
-    if (stats.isSymbolicLink()) throw new CoreError(422, 'unsafe_path', 'Refusing to follow a link.');
-    await unlink(file);
+    // Older remove journals kept the prior bytes in the immediately preceding conflict copy.
+    let priorHash = op.priorHash;
+    if (priorHash === undefined && previous?.conflict && previous.kind === 'write' && previous.file.startsWith(`${op.file}.conflict-`)) {
+      priorHash = hashBytes(Buffer.from(previous.bytes, 'base64'));
+    }
+    // DELETE: Remove the intended revision, including an earlier batch put, and preserve later saves on every attempt.
+    await removeSyncRevision(sync, file, priorHash);
+  }
+}
+
+// An incoming write to a project file is what the person sees in that file from now on (package G11). Whoever keeps a document of the
+// file (the file watcher, for the editors) learns it here, still under the local-observation lock of the apply, so an outside write
+// that lands before any pass has read these bytes is not measured against an older document. An observer that fails leaves the
+// apply as it is: its own pass reads the file later, as before.
+async function noteAppliedWrite(store, target, bytes) {
+  for (const observe of store?.appliedWriteObservers ?? []) {
+    try { await observe(target, bytes); } catch { /* the observer's next pass reads the file */ }
   }
 }
 
@@ -754,13 +859,22 @@ async function checkpoint(sync, decoded, packBytes, ledger) {
   };
   validateHead(head, { machine, previous: current ?? undefined, packBytes, sequence: decoded.header.sequence });
   await writeDurable(sync.store, file, Buffer.from(`${canonicalJson(head)}\n`, 'utf8'), writeRoots(sync, sync.projects));
-  await writeDurable(sync.store, path.join(sync.paths.localDirectory, 'received', machine, `${decoded.header.sequence}.applied.json`), Buffer.from(`${canonicalJson({
-    packHash: decoded.packHash, sequence: decoded.header.sequence, targets: decoded.changes.map(change => change.target),
-  })}\n`, 'utf8'), writeRoots(sync, sync.projects));
-  if (!ledger) return;
-  const data = await readLedgerFile(ledger);
-  data.applied[machine] = Math.max(data.applied[machine] ?? 0, decoded.header.sequence);
-  await writeDurable(sync.store, ledger.file, Buffer.from(`${canonicalJson(data)}\n`, 'utf8'), writeRoots(sync, sync.projects));
+  await finishReceipt(sync, decoded, ledger);
+}
+
+async function finishReceipt(sync, decoded, ledger) {
+  const { machine, sequence } = decoded.header;
+  const roots = writeRoots(sync, sync.projects);
+  if (ledger) {
+    const data = await readLedgerFile(ledger);
+    if ((data.applied[machine] ?? 0) < sequence) {
+      data.applied[machine] = sequence;
+      await writeDurable(sync.store, ledger.file, Buffer.from(`${canonicalJson(data)}\n`, 'utf8'), roots);
+    }
+  }
+  await writeDurable(sync.store, path.join(sync.paths.localDirectory, 'received', machine, `${sequence}.applied.json`), Buffer.from(`${canonicalJson({
+    packHash: decoded.packHash, sequence, targets: decoded.changes.map(change => change.target),
+  })}\n`, 'utf8'), roots);
 }
 
 async function chargeReceipt(ledger, decoded, packBytes, objects = null) {
@@ -884,12 +998,7 @@ function parseHeaders(raw) {
 async function readStaged(sync) {
   const map = new Map();
   const directory = path.join(sync.paths.localDirectory, 'staging', 'changes');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-  }
+  const names = await listDurableDirectory(directory);
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const parsed = await readJsonAbsolute(path.join(directory, name));
@@ -906,9 +1015,19 @@ async function readVersions(sync) {
   return parsed;
 }
 
-async function readGrantTombstones(sync) {
-  const parsed = await readJsonAbsolute(grantPath(sync));
-  return Array.isArray(parsed?.ids) ? parsed.ids : [];
+async function readGrantTombstones(file) {
+  return retryDurableOperation(async () => {
+    const bytes = await readDurableFile(file, { validate(info) {
+      if (!info.isFile()) throw new CoreError(422, 'unsafe_path', 'The grant revocation list must be a regular file.');
+    } });
+    if (bytes === null) return { ids: new Set(), bytes };
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (parsed?.format !== 'hivem1nd-grant-tombstones-v1' || !Array.isArray(parsed.ids)
+      || !parsed.ids.every(id => typeof id === 'string' && id.length > 0)) {
+      throw new CoreError(422, 'corrupt_resource', 'The stored grant revocation list is invalid.');
+    }
+    return { ids: new Set(parsed.ids), bytes };
+  });
 }
 
 async function readLedgerFile(ledger) {
@@ -928,15 +1047,8 @@ async function readJsonAbsolute(file) {
   return JSON.parse(bytes.toString('utf8'));
 }
 
-async function readRegular(file) {
-  try {
-    const stats = await lstat(file);
-    if (!stats.isFile() || stats.isSymbolicLink()) return null;
-    return await readFile(file);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
+function readRegular(file) {
+  return readDurableFile(file, { regularOnly: true });
 }
 
 function writeRoots(sync, projects) {
@@ -1056,13 +1168,7 @@ function addActor(bindings, unitId, machine) {
 }
 
 async function readOwnerTree(directory, visit) {
-  let entries = [];
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const full = path.join(directory, entry.name);
@@ -1072,7 +1178,7 @@ async function readOwnerTree(directory, visit) {
     }
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     try {
-      visit(JSON.parse(await readFile(full, 'utf8')));
+      visit(JSON.parse(await readRequiredDurableFile(full, 'utf8')));
     } catch (error) {
       if (error instanceof SyntaxError) continue;
       throw error;

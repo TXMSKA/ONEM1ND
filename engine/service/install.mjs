@@ -1,11 +1,13 @@
+import { readDurableFile, writeDurableFile, removeDurableFile } from '../relan/durable-files.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CoreError } from './identity.mjs';
 import { assertLocalStaging, assertNoLinks, localCosmic, mindKeyFor, oneDriveRoots } from './paths.mjs';
 import { aclRunnerFrom, protectBootstrapFiles, protectLocalFile } from './security.mjs';
 import { assertLegacyWakeClosure, requireLegacyClosure } from '../relay/local-wake.mjs';
+import { retireStandaloneDirectory } from '../relay/standalone.mjs';
 
 function fail(status, code, message) {
   throw new CoreError(status, code, message);
@@ -396,6 +398,16 @@ export function bootstrapConfig(config) {
     }
     relayPlus = { ...value };
   }
+  // The folder the person chose, when the origin path is the local mirror: one more place the packs are kept, under the same key.
+  let medium;
+  if (config.medium !== undefined) {
+    const value = config.medium;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'kind,path'
+      || value.kind !== 'folder' || typeof value.path !== 'string' || value.path === '' || !path.isAbsolute(value.path)
+      || /[\u0000\r\n]/.test(value.path)) fail(422, 'invalid_body', 'The folder configuration is not valid.');
+    if (isInside(value.path, config.stagingPath) || isInside(config.stagingPath, value.path)) fail(422, 'invalid_path', 'Staging cannot sit inside the folder.');
+    medium = { kind: 'folder', path: path.resolve(value.path) };
+  }
   if (isInside(config.mindPath, config.stagingPath) || isInside(config.stagingPath, config.mindPath)) {
     fail(422, 'invalid_path', 'Staging cannot sit inside the mind.');
   }
@@ -410,6 +422,7 @@ export function bootstrapConfig(config) {
     mindPath: path.resolve(config.mindPath),
     machine: config.machine,
     origin: { kind: origin.kind, path: path.resolve(origin.path) },
+    ...(medium ? { medium } : {}),
     ...(encryption ? { encryption } : {}),
     ...(relayPlus ? { relayPlus } : {}),
     stagingPath: path.resolve(config.stagingPath),
@@ -530,20 +543,15 @@ export async function configureOwnedService(options = {}) {
   const configFile = path.join(localDirectory, 'config.json');
   const ownershipFile = path.join(localDirectory, 'registration.json');
   let existing = null;
-  await assertNoLinks(configFile);
-  await assertNoLinks(ownershipFile);
-  try {
-    existing = JSON.parse(await readFile(configFile, 'utf8'));
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-  }
+  const configBytes = await readDurableFile(configFile);
+  if (configBytes !== null) existing = JSON.parse(configBytes);
   const stagingPath = path.join(localDirectory, 'staging');
   if (!existing && options.requireOrigin === true && !options.originPath) fail(422, 'invalid_body', 'An existing mind needs an explicit origin folder before service setup.');
   const origin = existing?.origin ?? {
     kind: options.originKind ?? 'folder',
     path: options.originPath ?? path.join(cosmic, 'onem1nd-origin', mindKey),
   };
-  const config = bootstrapConfig({ mindPath, machine, origin, stagingPath, encryption: existing?.encryption,
+  const config = bootstrapConfig({ mindPath, machine, origin, stagingPath, encryption: existing?.encryption, medium: existing?.medium,
     relayPlus: options.relayPlus ?? existing?.relayPlus,
     startWithWindows: Object.hasOwn(options, 'startWithWindows') ? options.startWithWindows : existing?.startWithWindows ?? false,
     syncedRoots: options.syncedRoots ?? oneDriveRoots({ platform, env }) });
@@ -562,11 +570,8 @@ export async function configureOwnedService(options = {}) {
   };
   let current = options.current ?? null;
   if (!current) {
-    try {
-      current = JSON.parse(await readFile(ownershipFile, 'utf8'));
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-    }
+    const registrationBytes = await readDurableFile(ownershipFile);
+    if (registrationBytes !== null) current = JSON.parse(registrationBytes);
   }
   if (current?.name) {
     if (platform === 'win32') registration.name = current.name;
@@ -584,11 +589,9 @@ export async function configureOwnedService(options = {}) {
   }
   let writtenOwnershipFile = null;
   const persistRegistration = async (installed) => {
-    await mkdir(localDirectory, { recursive: true });
-    const temporary = `${ownershipFile}.${process.pid}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(ownershipRecord(installed), null, 2)}\n`, { mode: 0o600 });
-    await rename(temporary, ownershipFile);
-    if (options.protect !== false) await protectLocalFile(ownershipFile, { aclRunner: options.aclRunner, store: options.store });
+    await writeDurableFile(ownershipFile, JSON.stringify(ownershipRecord(installed), null, 2) + '\n', {
+      prepare: options.protect === false ? undefined : file => protectLocalFile(file, options),
+    });
     writtenOwnershipFile = ownershipFile;
   };
   const result = await runServicePhases({
@@ -611,15 +614,10 @@ export async function configureOwnedService(options = {}) {
       query: options.query ?? options.serviceQuery }),
     persistConfig: async (body) => {
       await assertLocalStaging(body.stagingPath, { platform, origin: body.origin.path, syncedRoots: options.syncedRoots ?? [], env });
-      await mkdir(localDirectory, { recursive: true });
-      const temporary = `${configFile}.${process.pid}.tmp`;
-      try {
-        await writeFile(temporary, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
-        if (options.protect !== false) await protectBootstrapFiles(localDirectory, temporary, { aclRunner: options.aclRunner, store: options.store });
-        await rename(temporary, configFile);
-      } finally {
-        await unlink(temporary).catch(error => { if (error?.code !== 'ENOENT') throw error; });
-      }
+      await writeDurableFile(configFile, JSON.stringify(body, null, 2) + '\n', {
+        prepare: options.protect === false ? undefined : file => protectBootstrapFiles(localDirectory, file, options),
+      });
+      await retireStandaloneDirectory(localDirectory);
     },
   });
   if (options.configureOnly && result.phase === 'start' && result.state.config && result.state.registration) {
@@ -641,14 +639,9 @@ export async function removeOwnedRegistration(options = {}) {
   const mindKey = mindKeyFor(path.resolve(options.mindPath), platform);
   const localDirectory = path.join(cosmic, 'onem1nd-service', mindKey, options.hostname);
   const ownershipFile = path.join(localDirectory, 'registration.json');
-  await assertNoLinks(ownershipFile);
-  let current = null;
-  try {
-    current = JSON.parse(await readFile(ownershipFile, 'utf8'));
-  } catch (error) {
-    if (error?.code === 'ENOENT') return { commands: [], removed: false };
-    throw error;
-  }
+  const registrationBytes = await readDurableFile(ownershipFile);
+  if (registrationBytes === null) return { commands: [], removed: false };
+  const current = JSON.parse(registrationBytes);
   const actualDigest = createHash('sha256').update(current.body ?? '').digest('hex');
   if (!current.body || actualDigest !== current.digest) {
     return { commands: [], removed: false, kept: { path: ownershipFile, reason: 'The login registration was modified and was left in place.' } };
@@ -690,7 +683,7 @@ export async function removeOwnedRegistration(options = {}) {
       removedPaths.push(current.path);
       if (platform === 'linux') await options.run(['systemctl', '--user', 'daemon-reload']);
     }
-    await unlink(ownershipFile);
+    await removeDurableFile(ownershipFile);
     removedPaths.push(ownershipFile);
     return { commands: [command], argv, removed: true, removedPath: ownershipFile, removedPaths };
   }

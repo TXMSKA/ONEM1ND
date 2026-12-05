@@ -85,35 +85,11 @@ test('importing the CLI from a packaged browser process does not run the same co
   assert.equal(importCliAsElectron(false), 'CLI_IMPORT_COMPLETE\n');
 });
 
-test('a secondary desktop instance leaves migration and the active service untouched', async () => {
-  let upgraded = false, quit = false;
+test('a secondary desktop instance quits and leaves the active service untouched', async () => {
+  let quit = false;
   await startElectronApp({ app: {
     getPath: () => path.resolve('.work'), getAppPath: () => path.resolve('.'), setPath() {},
     requestSingleInstanceLock: () => false, quit() { quit = true; },
-  } }, ['--user-data-dir', path.resolve('.work', 'electron-profile')], {
-    async upgrade() { upgraded = true; throw new Error('Migration must not run.'); },
-  });
+  } }, ['--user-data-dir', path.resolve('.work', 'electron-profile')]);
   assert.equal(quit, true);
-  assert.equal(upgraded, false);
-});
-
-test('the owning desktop selects its profile and lock before upgrade, then follows relocated mind and kit paths', async () => {
-  const events = [], stop = new Error('Stop before a window is created.');
-  const source = path.resolve('.work', 'old-mind'), destination = path.resolve('.work', 'new-mind');
-  let upgradedOptions;
-  const app = {
-    getPath: () => path.resolve('.work'), getAppPath: () => path.join(source, 'kit'),
-    setPath(name) { events.push(name); }, requestSingleInstanceLock() { events.push('lock'); return true; },
-    async whenReady() { throw stop; },
-  };
-  await assert.rejects(startElectronApp({ app, ipcMain: { handle() {} } },
-    ['--user-data-dir', path.resolve('.work', 'electron-profile'), '--mind-path', source], {
-      async upgrade(options) {
-        events.push('upgrade'); upgradedOptions = options;
-        return { relocatedPaths: [{ source, destination }] };
-      },
-    }), error => error === stop);
-  assert.deepEqual(events, ['userData', 'lock', 'upgrade']);
-  assert.equal(upgradedOptions.mindPath, destination);
-  assert.equal(upgradedOptions.kitPath, path.join(destination, 'kit'));
 });

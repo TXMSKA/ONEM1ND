@@ -1,15 +1,24 @@
-import { mkdir, readdir, readFile, unlink } from 'node:fs/promises';
+import { listDurableDirectory, durableFileFailure, readDurableFile, readRequiredDurableFile } from '../relan/durable-files.mjs';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { CoreError, ROLES, canonicalJson, hashBytes, inboxDirectory, parseUnitId, uuidV8 } from './identity.mjs';
 import { publishDomainEvents } from './events.mjs';
-import { customRoleText, readUnitState, stateCustomRole } from './state.mjs';
+import { customRoleText, readUnitState, stateCustomRole, stateRunsIn } from './state.mjs';
+import { choiceAccount } from './runs-in.mjs';
 import { admitMessage } from '../sync/limits.mjs';
-import { commitTransaction, readBytes, revisionOf, withLocalChanges, withoutLocalChanges } from './store.mjs';
-import { noteSync, openSync, stageTransaction } from '../sync/store.mjs';
-import { ASSET_MAX_BYTES, ASSET_NAME, ASSET_TYPES, MESSAGE_ASSETS, messagePart } from './message-parts.mjs';
+import { commitTransaction, readBytes, revisionOf, withLocalChanges, withLocks, withoutLocalChanges } from './store.mjs';
+import { noteSync, openSync, removeSyncRevision, stageTransaction } from '../sync/store.mjs';
+import { fileURLToPath } from 'node:url';
+import { ASSET_MAX_BYTES, ASSET_NAME, ASSET_TYPES, MESSAGE_ASSETS, WIDGET_NAME, messagePart } from './message-parts.mjs';
+import { WIDGET_PACKAGE_EXT, WidgetPackageError, checkPackage, contentTypeOf, cspFor, widgetFileBytes } from './widget-package.mjs';
+import { grantAnswer } from './widget-grants.mjs';
+import { ZipError, readZipEntry, readZipSpan, zipCrc } from '../zip.mjs';
 import { canvasContext, workContext } from './canvas-connections.mjs';
 import { readRoleSource } from './role-templates.mjs';
+import { noteChatTurn, peekParts, takeParts } from './turn-answer.mjs';
+import { partsOfBytes } from './parts.mjs';
+import { answerRule, assertRoomPost, checkMentions, noteRoomReply, openRound, roomFor, roomNoticeBody } from './rooms.mjs';
 
 const RECORD_MAX = 1000000;
 const MEMBER_MAX = 256;
@@ -24,6 +33,9 @@ export async function createChat(context, input) {
   }
   const direct = selected.length === 1;
   const id = direct ? directChatId(selected[0]) : randomUUID();
+  // Two calls for the same direct chat (the interface opens it as the person does) are one after the other: the first makes the chat, the
+  // second finds it. Without this the second read the chat as absent and its write met the first's.
+  return withLocks(context.store, [`chat-create:${id}`], async () => {
   const existing = await readBytes(context.store, chatPath(context, id));
   if (existing) {
     const current = parseChat(existing, id);
@@ -38,7 +50,7 @@ export async function createChat(context, input) {
     }
     return { status: 200, chat: await storedChat(context, id), created: false };
   }
-  const title = input.title ?? (direct ? parseUnitId(selected[0]).unit : members.filter((item) => item !== 'root:master').join(', ').slice(0, 240));
+  const title = input.title !== undefined ? chatTitle(input.title) : (direct ? parseUnitId(selected[0]).unit : members.filter((item) => item !== 'root:master').join(', ').slice(0, 240));
   const bytes = direct ? directChatBytes(context, selected[0], title)
     : Buffer.from(`id: ${id}\ntitle: ${title}\nmembers: ${canonicalJson(members)}\npinned: false\nlisted: true\ncreated: ${stamp(context)}\ncreated-by: ${author(context)}\nkind: group\n\n`);
   let chat;
@@ -49,10 +61,36 @@ export async function createChat(context, input) {
       { name: 'view.changed', data: { revision: hashBytes(bytes), collections: ['chats'] } },
     ];
   });
+  // Two agents or more make a group, with the lead they would have by their roles, else the first one picked (Q17); one agent stays a chat.
+  if (!direct) {
+    const { adoptChatAsGroup, derivedLead } = await import('./groups.mjs');
+    const lead = (await derivedLead(context, selected)) ?? selected[0];
+    if (await adoptChatAsGroup(context, id, { leaderId: lead }).catch(error => { if (durableFileFailure(error)) throw error; return null; })) chat = await storedChat(context, id);
+  }
   return { status: 201, chat, created: true };
+  });
 }
 
-function directChatId(unitId) {
+// The Overseer's conversation says which client was refused (6-09b) until the person writes again; '' clears it. It is the conversation's own record.
+export async function setChatRefusal(context, chatId, client) {
+  const relative = `user/relay/chats/${chatId}/chat.md`;
+  const current = await readBytes(context.store, absolute(context, relative));
+  if (!current || (parseChat(current, chatId).refusal ?? '') === client) return null;
+  const next = replaceLine(current, 'refusal', client);
+  let chat = null;
+  await commitOne(context, relative, hashBytes(current), next, async () => {
+    chat = await storedChat(context, chatId);
+    return [{ name: 'chat.changed', data: { chat } }, { name: 'view.changed', data: { revision: hashBytes(next), collections: ['chats'] } }];
+  });
+  return chat;
+}
+
+// A chat of agents has the record of a group (D9): it takes one the first time it is opened, written to or changed.
+async function adoptQuietly(context, chatId) {
+  try { await import('./groups.mjs').then(module => module.adoptChatAsGroup(context, chatId)); } catch (error) { if (durableFileFailure(error)) throw error; }
+}
+
+export function directChatId(unitId) {
   return uuidV8(['direct-chat', [...new Set(['root:master', parseUnitId(unitId).id])].sort()]);
 }
 
@@ -79,22 +117,35 @@ export async function prepareDirectChat(context, unitId, title) {
   return { chat: projectChatBytes(bytes, id), entries: [{ resource: relative, recordPath, beforeRevision: null, afterBytes: bytes }] };
 }
 
+// The name of a chat: one line of from 1 to 80 characters.
+export function chatTitle(value) {
+  const title = typeof value === 'string' ? value.trim() : '';
+  if (!title || [...title].length > 80 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(title)) throw new CoreError(422, 'invalid_body', 'A chat name is one line of from 1 to 80 characters.');
+  return title;
+}
+
 export async function patchChat(context, chatId, input) {
+  await adoptQuietly(context, chatId);
   if (await readBytes(context.store, absolute(context, `user/gui/groups/${chatId}.json`))) {
     const { patchGroupChat } = await import('./groups.mjs');
     return patchGroupChat(context, chatId, input);
   }
   const hasPinned = Object.prototype.hasOwnProperty.call(input ?? {}, 'pinned');
   const hasListed = Object.prototype.hasOwnProperty.call(input ?? {}, 'listed');
-  if (!hasPinned && !hasListed) throw new CoreError(422, 'invalid_body', 'A chat patch needs pinned or listed.');
+  const hasTitle = Object.prototype.hasOwnProperty.call(input ?? {}, 'title');
+  if (!hasPinned && !hasListed && !hasTitle) throw new CoreError(422, 'invalid_body', 'A chat patch needs pinned, listed or title.');
   const relative = `user/relay/chats/${chatId}/chat.md`;
   const current = await readBytes(context.store, absolute(context, relative));
   if (!current) throw new CoreError(404, 'chat_not_found', 'The chat does not exist.');
   let next = current;
   if (hasPinned && typeof input.pinned !== 'boolean') throw new CoreError(422, 'invalid_body', 'Pinned must be a boolean.');
   if (hasListed && typeof input.listed !== 'boolean') throw new CoreError(422, 'invalid_body', 'Listed must be a boolean.');
+  const title = hasTitle ? chatTitle(input.title) : null;
+  // Only a group chat is named; a direct chat is named after its agent.
+  if (hasTitle && parseChat(current, chatId).kind !== 'group') throw new CoreError(422, 'invalid_body', 'Only a group chat is named.');
   if (hasPinned) next = replaceLine(next, 'pinned', input.pinned ? 'true' : 'false');
   if (hasListed) next = replaceLine(next, 'listed', input.listed ? 'true' : 'false');
+  if (hasTitle) next = replaceLine(next, 'title', title);
   let chat;
   await commitOne(context, relative, input.expectedRevision, next, async () => {
     chat = await storedChat(context, chatId);
@@ -110,19 +161,36 @@ export async function postChat(context, chatId, input) {
   if (!chat.members.includes(fromId) && context.principal?.audience !== 'desktop') {
     throw new CoreError(403, 'not_chat_member', 'The author is not a member of this chat.');
   }
+  if (chat.kind === 'group') await adoptQuietly(context, chatId);
+  // A room (B21d): the message reaches every member and wakes only who answers it: the leader, the named agents, or the first
+  // member of the group in turn. An agent writing in a room wakes only the members it names.
+  const room = chat.kind === 'group' ? await roomFor(context, chatId) : null;
+  const mentions = checkMentions(room, input?.mentions);
+  let recipients, woken, rule = null;
+  if (room && fromId === 'root:master') {
+    rule = answerRule({ members: room.memberIds, leaderId: room.leaderId, mentions, fromId });
+    recipients = rule.reach; woken = rule.order.slice(0, 1);
+  } else if (room) {
+    await assertRoomPost(context, chatId, fromId);
+    recipients = chat.members.filter((id) => id !== fromId); woken = mentions.filter((id) => id !== fromId);
+  } else {
+    recipients = await chatRecipients(context, chat, fromId); woken = recipients;
+  }
   const message = await buildMessage(context, input, {
     toId: `chat:${chatId}`,
     threadId: chatId,
     destination: 'chat',
     legacyTo: 'chat',
     place: (id) => `user/relay/chats/${chatId}/${id}.md`,
-    recipients: await chatRecipients(context, chat, fromId),
+    recipients,
+    partId: await currentPartOf(context, chatId),
   });
   if (input?.replyTo) {
     const reply = (await chatRecords(context, chatId)).find((item) => item.id === input.replyTo);
     if (!reply) throw new CoreError(422, 'invalid_reply', 'The reply target is not in this chat.');
   }
-  const notices = fanoutFor(message, message.projected.recipientIds, fromId);
+  const notices = fanoutFor(message, woken, fromId);
+  const round = rule ? openRound(context, room, { id: message.id, timestamp: message.projected.timestamp }, rule) : null;
   const relative = `user/relay/chats/${chatId}/${message.id}.md`;
   const fanout = `user/relay/fanout/${message.id}.json`;
   const fanoutBytes = Buffer.from(`${canonicalJson({ format: 'hivem1nd-fanout-v1', messageId: message.id, notices })}\n`); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -132,15 +200,78 @@ export async function postChat(context, chatId, input) {
   await commitMany(context, [
     { relative, before: null, bytes: message.bytes },
     { relative: fanout, before: null, bytes: fanoutBytes },
+    ...(round ? [{ relative: round.relative, before: null, bytes: round.bytes }] : []),
   ], async () => [
     { name: 'message.created', data: { chatId, mailboxId: null, message: message.projected } },
+    ...(round ? [{ name: 'room.changed', chatId, data: { chatId } }] : []),
     ...notices.map((notice) => ({ name: 'notification.changed', data: { noticeKey: notice.key, unitId: notice.unitId, resourceId: message.id, state: 'pending', error: null } })),
     { name: 'chat.changed', data: { chat: await storedChat(context, chatId) } },
-  ]);
+  ], { prompt: true });
+  if (message.earned) takeParts(context, fromId, chatId); // posted: the turn's parts went with it
   const delivered = await deliverNotifications(context, message.id);
+  // The person writing to the Overseer again starts its next turn: what it refused is no longer the state of its row.
+  if (fromId === 'root:master' && chat.refusal) await setChatRefusal(context, chatId, '');
+  if (room && fromId !== 'root:master') await noteRoomReply(context, chatId, fromId, message.id);
   const mine = delivered.filter((notice) => notice.key?.startsWith(`${message.id}:`));
   const { readDetail } = await import('./projection.mjs');
-  return { message: await readDetail(context, 'messages', message.id, { chatId }), notifications: mine.map((notice) => ({ unitId: notice.unitId, state: notice.state, error: notice.error ?? null })) };
+  // `status` says what the HTTP layer answers (it builds its own body from `message` and `notifications`), as createChat's result does.
+  return { status: 201, message: await readDetail(context, 'messages', message.id, { chatId }), notifications: mine.map((notice) => ({ unitId: notice.unitId, state: notice.state, error: notice.error ?? null })) };
+}
+
+// What the agent wrote in its turn, posted in the chat as its message (D1). It wakes nobody: it is an answer.
+// The parts of a turn join a message an agent's own tool wrote as a file in a chat: its header says what it carries.
+export function withTurnParts(context, chatId, bytes) {
+  const text = bytes.toString('utf8'), end = text.search(/\r?\n\r?\n/), head = end < 0 ? text : text.slice(0, end);
+  const from = /^from-id:[ \t]*(\S+)/m.exec(head)?.[1];
+  const earned = from && from !== 'root:master' ? peekParts(context, from, chatId) : [];
+  if (!earned.length) return { bytes, spend() {} };
+  let held = [];
+  try { held = JSON.parse(/^attachments:[ \t]*(.*)$/m.exec(head)?.[1] || '[]'); } catch { held = []; }
+  const merged = [...(Array.isArray(held) ? held : []), ...earned.map(part => messagePart(part, reason => { throw new CoreError(422, 'invalid_body', reason); }))];
+  // The parts are spent when the message is committed, not when it is read: a refused write leaves them for the next one.
+  return { bytes: replaceLine(bytes, 'attachments', canonicalJson(merged)), spend: () => { takeParts(context, from, chatId); } };
+}
+
+export async function postAgentAnswer(context, { chatId, unitId, body, parts = [] }) {
+  const agent = { ...context, receipt: null, principal: { audience: 'agent', unitId } };
+  const chat = await loadChat(agent, chatId);
+  if (!chat.members.includes(unitId)) return null;
+  const message = await buildMessage(agent, { body, ...(parts.length ? { attachments: parts } : {}) }, {
+    toId: `chat:${chatId}`, threadId: chatId, destination: 'chat', legacyTo: 'chat',
+    place: (id) => `user/relay/chats/${chatId}/${id}.md`, recipients: chat.members.filter((id) => id !== unitId),
+    units: [authorUnit(unitId)], partId: await currentPartOf(agent, chatId),
+  });
+  await charge(agent, message.id, message.bytes);
+  await commitMany(agent, [{ relative: message.relative, before: null, bytes: message.bytes }],
+    async () => chatMessageEvents(agent, chatId, message.projected), { prompt: true });
+  if (message.earned) takeParts(agent, unitId, chatId);
+  await noteRoomReply(agent, chatId, unitId, message.id);
+  return message.projected;
+}
+
+// A chat message that another writer of this service put in the chat (the agent's send_message). The file watcher does not
+// report what the service wrote itself, so whoever writes announces it.
+export async function announceChatMessage(context, chatId, relative, bytes) {
+  const { projectMessageBytes } = await import('./projection.mjs');
+  const from = /^from-id:[ \t]*(\S+)/m.exec(bytes.toString('utf8').split(/\r?\n\r?\n/, 1)[0])?.[1];
+  const message = projectMessageBytes(bytes, relative, { units: from && from !== 'root:master' ? [authorUnit(from)] : [] });
+  if (!message) return null;
+  // An agent that names an address on this computer may have started the page: the stop of its session reads what its processes serve (board 10-2).
+  if (from && from !== 'root:master') await import('./served-ports.mjs').then(module => module.noteLoopbackMention(context, from, message.body));
+  publishDomainEvents(context, await chatMessageEvents(context, chatId, message));
+  return message;
+}
+
+// The author as the projection names an agent: without it a published message would have no author.
+function authorUnit(unitId) {
+  return { id: unitId, unit: parseUnitId(unitId).unit, malformed: false };
+}
+
+async function chatMessageEvents(context, chatId, message) {
+  return [
+    { name: 'message.created', chatId, data: { chatId, mailboxId: null, message } },
+    { name: 'chat.changed', chatId, data: { chat: await storedChat(context, chatId) } },
+  ];
 }
 
 export async function postMailbox(context, unitId, input) {
@@ -172,7 +303,7 @@ export async function postMailbox(context, unitId, input) {
     { relative: `user/relay/fanout/${message.id}.json`, before: null, bytes: Buffer.from(`${canonicalJson({ format: 'hivem1nd-fanout-v1', messageId: message.id, notices })}\n`) }, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
   ], [
     { name: 'message.created', data: { chatId: null, mailboxId: unitId, message: message.projected } },
-  ]);
+  ], { prompt: true });
   if (notices.length) await deliverNotifications(context, message.id);
   const { readDetail } = await import('./projection.mjs');
   return { message: await readDetail(context, 'messages', message.id, { mailboxId: unitId }) };
@@ -219,13 +350,14 @@ async function chatRecipients(context, chat, fromId) {
   const bytes = await readBytes(context.store, absolute(context, `user/gui/groups/${chat.id}.json`));
   if (!bytes || fromId !== 'root:master') return chat.members.filter(id => id !== fromId);
   const cluster = JSON.parse(bytes);
+  if (cluster.deleted === true) return chat.members.filter(id => id !== fromId); // an archived group is a plain chat again
   const units = [];
   for (const id of cluster.members ?? []) {
     const state = await readUnitState(context, parseUnitId(id));
     if (state) units.push({ id, headers: headerMap(state.bytes) });
   }
   const leads = units.filter(unit => unit.headers.get('role') === 'overlord' && !units.some(other => other.id === unit.headers.get('lead-id')));
-  let lead = leads.length === 1 ? leads[0] : units.length === 1 ? units[0] : null;
+  let lead = units.find(unit => unit.id === cluster.leaderId) ?? (leads.length === 1 ? leads[0] : units.length === 1 ? units[0] : null); // the lead named on the record first (7-3d)
   if (!lead) {
     const { readPlanRecord } = await import('./plans.mjs');
     const metadata = await readBytes(context.store, chatPath(context, chat.id));
@@ -274,6 +406,7 @@ export async function readMailbox(context, unitId, input) {
     machine: context.paths.machine,
     sources: moving.map((item) => item.relative),
     archives: entries.map((item) => item.relative),
+    revisions: moving.map((item) => revisionOf(item.bytes)),
   };
   entries.push({ relative: `user/relay/mailbox-reads/${batchId}.json`, before: null, bytes: Buffer.from(`${canonicalJson(journal)}\n`) });
   const receipt = { format: 'hivem1nd-mailbox-receipt-v1', unitId: author(context), mailboxId: parsed.id, messageIds: moving.map((item) => item.id), at: stamp(context) }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -289,7 +422,7 @@ export async function readMailbox(context, unitId, input) {
   await commitMany(context, entries, [
     { name: 'message.read', data: { chatId: null, mailboxId: parsed.id, readerId: author(context), messageIds: moving.map((item) => item.id), unread } },
   ]);
-  await removeSources(context, moving.map((item) => item.relative));
+  await removeSources(context, journal);
   return { unitId: parsed.id, readIds: moving.map((item) => item.id), alreadyReadIds };
 }
 
@@ -310,13 +443,7 @@ export async function queueNotice(context, notice) {
 
 export async function recoverNotifications(context) {
   const directory = path.join(context.paths.mind, 'user', 'relay', 'fanout');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   const pending = [];
   for (const name of names) {
     const bytes = await readBytes(context.store, path.join(directory, name));
@@ -338,12 +465,7 @@ async function deliverNotificationsLocked(context, messageId) {
   let names = [];
   if (typeof messageId === 'string' && /^[\w.-]+$/.test(messageId)) names = [`${messageId}.json`];
   else {
-    try {
-      names = await readdir(directory);
-    } catch (error) {
-      if (error?.code === 'ENOENT') return [];
-      throw error;
-    }
+    names = await listDurableDirectory(directory);
   }
   const results = [];
   for (const name of names) {
@@ -365,6 +487,8 @@ async function deliverNotificationsLocked(context, messageId) {
         results.push(notice);
         continue;
       }
+      // A wait the person called off (board 4-03h): the message stays stored.
+      if (prior?.key === notice.key && prior.state === 'pending' && prior.error === 'wait_called_off') { results.push({ ...notice, state: 'pending', error: 'wait_called_off' }); continue; }
       if (typeof context.wake?.notify === 'function') await rememberNotice(context, { ...notice, state: 'ambiguous', error: 'submission_unconfirmed' });
       const outcome = await attemptNotice(context, notice);
       if (outcome.state !== notice.state || outcome.error !== (notice.error ?? null)) {
@@ -400,6 +524,7 @@ async function attemptNotice(context, notice) {
     }
     return { state: 'ambiguous', error: 'delivery_failed' };
   } catch (error) {
+    if (durableFileFailure(error)) throw error;
     return { state: 'ambiguous', error: error?.code || 'delivery_failed' };
   }
 }
@@ -415,20 +540,44 @@ async function builtInNotice(context, notice) {
     const chatId = message?.toId?.startsWith('chat:') ? message.toId.slice(5) : null;
     if (!chatId) return { state: 'pending', error: 'transport_unavailable' };
     const chat = await loadChat(context, chatId);
+    // A room member reads what was said since its last message with the one it answers (B21d).
+    const room = chat.kind === 'group' ? await roomFor(context, chatId).catch(error => { if (durableFileFailure(error)) throw error; return null; }) : null;
+    const roomBody = room ? await roomNoticeBody(context, chatId, message.id, notice.unitId).catch(error => { if (durableFileFailure(error)) throw error; return null; }) : null;
+    const starts = (chat.kind === 'direct' || room?.listed && roomBody !== null) && context.chatAutoStart !== false;
+    // A stored change of Runs in or folders that the live session does not have yet (R1, R7): the message is held, so the running
+    // session gets nothing new. While its turn runs, the end of the turn releases it; when it is idle, the session ends first (outside
+    // this lock, which the end of a program may need) and the first message then opens the next session.
+    if (starts) {
+      const plan = await planChange(context, notice.unitId, message.id);
+      if (plan) {
+        holdForChange(context, notice.unitId, message.id, plan.change ? plan : null);
+        return { state: 'pending', error: 'held_for_change' };
+      }
+      // Where another agent writes in the agent's folder, the message waits its turn, or the agent works in a copy of its own (D15, E:9.1).
+      const queue = await import('./write-queue.mjs');
+      const turn = await queue.admit(context, notice.unitId, message.id);
+      if (turn.hold) {
+        queue.scheduleLook(context, entry => redeliverWaiting(context, entry));
+        return { state: 'pending', error: 'waiting_for_writer' };
+      }
+    }
     const { queueChatNotice } = await import('../relay/store.mjs');
     const outcome = await queueChatNotice(context, {
       recipientId: notice.unitId, chatId, chatTitle: chat.title, messageId: message.id,
-      fromUnit: parseUnitId(message.fromId ?? 'root:master').unit, subject: message.subject ?? '', body: message.body ?? '',
+      fromUnit: message.fromId ? parseUnitId(message.fromId).unit : 'unknown', subject: message.subject ?? '', body: roomBody ?? message.body ?? '',
       attachments: message.attachments ?? [], priority: message.priority, at: message.timestamp ?? stamp(context),
     });
-    // Only a person's direct chat with an agent starts the agent; a group or a plan's chat is served by the sessions already open.
-    // Starting the session runs behind the answer, so sending a message never waits for an agent to start.
-    if (chat.kind === 'direct' && context.chatAutoStart !== false) setTimeout(() => {
-      withoutLocalChanges(() => startOnMessage({ ...context, receipt: null }, notice.unitId))
+    // The turn this message opens answers in its chat (D1).
+    noteChatTurn(context, notice.unitId, chatId, message.body ?? null);
+    // A person's direct chat with an agent starts the agent, and a room of two agents or more starts the member woken to answer (B21d); a one-agent group or a plan's chat is
+    // served by the sessions already open. Starting the session runs behind the answer, so sending never waits for an agent to start.
+    if (starts) setTimeout(() => {
+      withoutLocalChanges(() => startOnMessage({ ...context, receipt: null }, notice.unitId, { chatId, messageId: message.id }))
         .catch((error) => { process.stderr.write(`ONEM1ND: ${notice.unitId} did not start on its message: ${error?.code ?? 'error'} ${error?.message ?? ''}\n`); });
     }, 0).unref?.();
     return { state: outcome?.state ?? 'submitted', error: null };
   } catch (error) {
+    if (durableFileFailure(error)) throw error;
     return { state: 'ambiguous', error: error?.code || 'delivery_failed' };
   }
 }
@@ -437,7 +586,167 @@ async function builtInNotice(context, notice) {
 const startingUnits = new Map();
 const START_WINDOW_MS = 120000;
 
-async function startOnMessage(context, unitId) {
+// Whether a stored choice of Runs in is the one a session started with. A session recorded without its setup cannot be compared,
+// so it counts as the same.
+function sameChoice(choice, setup) {
+  if (!setup || typeof setup !== 'object') return true;
+  if (setup.provider !== choice.client || (setup.account ?? null) !== choiceAccount(choice) || setup.model !== choice.model || (setup.mode ?? null) !== (choice.mode ?? null)) return false;
+  if (choice.effort === 'auto') return setup.effortMode === 'auto';
+  return setup.effortMode !== 'auto' && (setup.effort ?? null) === (choice.effort ?? null);
+}
+
+// The folders a session started with, against the ones the conversation names now. A session recorded without its setup has none to
+// compare, and a conversation that never named folders keeps the place its repository gives it.
+function sameFolders(folders, setup) {
+  const started = setup?.worksIn?.folders ?? [];
+  return !setup || folders.length === started.length && folders.every((folder, index) => folder === started[index]);
+}
+
+// A command-line session is a child of this service, so one registered before the service started ended with the previous service
+// and does not count as open.
+const liveSession = (session, unitId) => session.unitId === unitId && session.state !== 'stopped'
+  && !(session.launchKind === 'cli' && Date.parse(session.registeredAt ?? '') < performance.timeOrigin);
+
+// What a message that is about to start or reach the unit's agent meets: nothing to change (null); a change that waits for the turn
+// that is running ({ hold }); or the sessions to end first, with the record of the change the next session carries ({ change, open }).
+async function planChange(context, unitId, messageId) {
+  if (swapFailed.delete(unitId)) return null;
+  const state = (await readUnitState(context, parseUnitId(unitId)))?.bytes;
+  if (!state) return null;
+  const header = state.toString('utf8').split(/\r?\n\r?\n/, 1)[0];
+  const stored = stateRunsIn(state);
+  if (!stored || /^removed:\s*true\s*$/m.test(header)) return null;
+  const { readCollection } = await import('./projection.mjs');
+  const open = ((await readCollection(context, 'sessions', { unitId }))?.items ?? []).filter((session) => liveSession(session, unitId));
+  if (!open.length) return null;
+  const { foldersOf } = await import('./adapters.mjs');
+  const folders = foldersOf(header.match(/^folders:\s*(.+)$/m)?.[1]);
+  const differing = open.filter((session) => !sameChoice(stored, session.setup) || !sameFolders(folders, session.setup));
+  if (!differing.length) return null;
+  if (open.some((session) => session.activity === 'busy')) return { hold: true };
+  const old = differing[0].setup;
+  return { open, change: { changedFrom: { client: old.provider ?? null, model: old.model ?? null, effort: old.effort ?? null }, openedBy: messageId } };
+}
+
+// The messages held for a change while a turn runs, in the order they came, and the change a swap leaves for the start that follows.
+const heldForChange = new Map();
+const swapNotes = new Map();
+const holdTimers = new Set();
+const HOLD_RETRY_MS = 30000;
+
+const swapping = new Set();
+const swapFailed = new Set();
+
+function holdForChange(context, unitId, messageId, swap = null) {
+  const ids = heldForChange.get(unitId) ?? [];
+  if (!ids.includes(messageId)) ids.push(messageId);
+  heldForChange.set(unitId, ids);
+  if (swap && !swapping.has(unitId)) {
+    swapping.add(unitId);
+    setTimeout(() => {
+      withoutLocalChanges(() => endForChange(context, unitId, swap)).catch(() => {});
+    }, 0).unref?.();
+  }
+  // The end of the turn releases them; this look is for a turn whose end was never seen (a session that went quiet).
+  if (holdTimers.has(unitId)) return;
+  holdTimers.add(unitId);
+  setTimeout(() => { holdTimers.delete(unitId); releaseChangeHeld(context, unitId).catch(() => {}); }, context.heldRetryMs ?? HOLD_RETRY_MS).unref?.();
+}
+
+// The idle sessions of the unit end, the change is left for the start that follows, and the held messages go on.
+async function endForChange(context, unitId, plan) {
+  try {
+    const { stopSession } = await import('./adapters.mjs');
+    // The record comes first: ending a session lets the held messages go on, and the start they bring takes it.
+    swapNotes.set(unitId, plan.change);
+    for (const session of plan.open) {
+      // The end of a turn writes the conversation the program keeps; a stop that meets that write once tries again.
+      for (let attempt = 0; ; attempt += 1) {
+        try { await stopSession({ ...context, receipt: null }, session.id, { confirmed: true }); break; }
+        catch (error) { if (error?.code !== 'revision_conflict' || attempt >= 4) throw error; await new Promise((resolve) => setTimeout(resolve, 200)); }
+      }
+    }
+  } catch (error) {
+    // A session that cannot be ended from here keeps answering: the messages are delivered to it, as before the change.
+    swapNotes.delete(unitId);
+    swapFailed.add(unitId);
+    process.stderr.write(`ONEM1ND: the session of ${unitId} was not ended for its new choice: ${error?.code ?? 'error'}\n`);
+  } finally {
+    swapping.delete(unitId);
+    await releaseChangeHeld(context, unitId);
+  }
+}
+
+// The turn ended or the session stopped: the held messages are delivered again, first one first. The first finds the session idle
+// and opens the next one; the others find that one and go to it.
+export async function releaseChangeHeld(context, unitId) {
+  await endWriterTurn(context, unitId);
+  const ids = heldForChange.get(unitId);
+  if (!ids?.length) return;
+  heldForChange.delete(unitId);
+  for (const id of ids) {
+    await deliverNotifications({ ...context, receipt: null }, id)
+      .catch((error) => { process.stderr.write(`ONEM1ND: a held message for ${unitId} was not delivered: ${error?.code ?? 'error'}\n`); });
+  }
+}
+
+// The messages a write wait gave back are delivered again, in the order they came.
+async function redeliverWaiting(context, entry) {
+  for (const id of entry.messageIds) {
+    await deliverNotifications({ ...context, receipt: null }, id)
+      .catch((error) => { process.stderr.write(`ONEM1ND: a message waiting for a writer, for ${entry.unitId}, was not delivered: ${error?.code ?? 'error'}
+`); });
+  }
+}
+
+// The turn of an agent ended, or its session stopped: its copy is joined (a chat without a delivery, A:Q18), the folder it wrote in is
+// free, and the agents that waited for it go on. Nothing here may break the end of a turn.
+async function endWriterTurn(context, unitId) {
+  try {
+    await import('./work-copies.mjs').then(module => module.joinForUnit({ ...context, receipt: null }, unitId));
+    const released = await import('./write-queue.mjs').then(module => module.endWrite(context, unitId));
+    for (const entry of released) await redeliverWaiting(context, entry);
+  } catch (error) { process.stderr.write(`ONEM1ND: the end of the turn of ${unitId} did not free its folder: ${error?.code ?? 'error'}
+`); }
+  // A protocol check of the unit that stops at a fail and has one recorded settles as findings with the turn (checks.mjs, settleTurnEnd).
+  await import('./checks.mjs').then(module => module.settleTurnEnd({ ...context, receipt: null }, unitId)).catch(() => {});
+}
+
+// Git was installed: every agent that waited is decided again, and may now work in a copy of its own.
+export async function resumeWaiting(context) {
+  for (const entry of await import('./write-queue.mjs').then(module => module.drainWaits(context))) await redeliverWaiting(context, entry);
+}
+
+// "Stop waiting" (8-1): the held messages go on although the other agent still writes.
+export async function stopWriterWait(context, unitId) {
+  const ids = await import('./write-queue.mjs').then(module => module.stopWaiting(context, unitId));
+  await redeliverWaiting(context, { unitId, messageIds: ids });
+  return { stopped: ids.length };
+}
+
+// "Stop" in the field while the agent waits (board 4-03h): the wait is called off and its held messages stay as they are, sent and not delivered. Their notices
+// say so (`wait_called_off`), so no later delivery pass, not even the one at the next start of the service, hands them to the agent.
+export async function callOffWriterWait(context, unitId) {
+  const ids = await import('./write-queue.mjs').then(module => module.callOffWait(context, unitId));
+  await withLocalChanges(context.store, async () => {
+    for (const id of ids) {
+      const bytes = await readBytes(context.store, absolute(context, `user/relay/fanout/${id}.json`)).catch(() => null);
+      const notices = bytes ? JSON.parse(bytes.toString('utf8')).notices ?? [] : [];
+      for (const notice of notices.filter(item => item.unitId === unitId && item.state !== 'submitted')) await rememberNotice(context, { ...notice, state: 'pending', error: 'wait_called_off' });
+    }
+  });
+  return { calledOff: ids.length };
+}
+
+// The person's Stop on the session of an agent that waits for another agent's folder (4-03h, decided by the Executor): the session ends and the
+// wait is called off too, so the agent does not start when the folder frees; the held messages stay stored. Called before the session stops.
+export async function callOffWaitOfSession(context, sessionId) {
+  const { readSessions } = await import('./projection.mjs');
+  const unitId = (await readSessions(context)).find(session => session.id === sessionId)?.unitId ?? null;
+  return unitId ? callOffWriterWait(context, unitId) : { calledOff: 0 };
+}
+
+async function startOnMessage(context, unitId, { chatId = null, messageId = null } = {}) {
   const unit = parseUnitId(unitId);
   const state = (await readUnitState(context, unit))?.bytes;
   if (!state) return;
@@ -447,18 +756,32 @@ async function startOnMessage(context, unitId) {
   if (now - (startingUnits.get(unitId) ?? -Infinity) < START_WINDOW_MS) return;
   const { readCollection } = await import('./projection.mjs');
   const sessions = (await readCollection(context, 'sessions', { unitId }))?.items ?? [];
-  // A command-line session is a child of this service, so one registered before the service started ended with the
-  // previous service and does not count as open.
-  const live = (session) => session.unitId === unitId && session.state !== 'stopped'
-    && !(session.launchKind === 'cli' && Date.parse(session.registeredAt ?? '') < performance.timeOrigin);
-  if (sessions.some(live)) return;
+  if (sessions.some((session) => liveSession(session, unitId))) return;
+  // The change a swap recorded: the new session says what it replaced and which message opened it.
+  const change = swapNotes.get(unitId) ?? null;
+  swapNotes.delete(unitId);
   startingUnits.set(unitId, now);
-  const { consumeStart, enqueueStart, projectSessionRequest } = await import('./adapters.mjs');
-  const queued = await enqueueStart({ ...context, receipt: null }, { unitId, stateRevision: hashBytes(state), runMode: 'chat', queueOnly: true });
-  // A queued request on this machine is launched here, as the start route does; another machine launches its own.
-  if (queued.request.targetMachine !== context.paths.machine) return;
-  const outcome = await consumeStart(context, queued.request.id);
-  context.bus?.emit({ name: 'session.request.changed', unitId, data: projectSessionRequest(outcome) });
+  let elsewhere = false;
+  try {
+    const { consumeStart, enqueueStart, projectSessionRequest } = await import('./adapters.mjs');
+    const queued = await enqueueStart({ ...context, receipt: null }, { unitId, stateRevision: hashBytes(state), runMode: 'chat', queueOnly: true,
+      // What the session is given of the part leaves out the message that opens it: that one reaches the agent as its inbox message.
+      ...(chatId ? { chatId } : {}), ...(messageId ? { before: messageId } : {}), ...(change ? { ...change, partContext: 'transcript' } : {}) });
+    // A queued request on this machine is launched here, as the start route does; another machine launches its own.
+    elsewhere = queued.request.targetMachine !== context.paths.machine;
+    if (elsewhere) return;
+    // A start that fails says so in the conversation: its result is announced like one that started.
+    const outcome = await consumeStart(context, queued.request.id).catch(async (error) => {
+      const { readStartRequest } = await import('./adapters.mjs');
+      context.bus?.emit({ name: 'session.request.changed', unitId, data: projectSessionRequest(await readStartRequest(context, queued.request.id, { readOnly: true })) });
+      throw error;
+    });
+    context.bus?.emit({ name: 'session.request.changed', unitId, data: projectSessionRequest(outcome) });
+  } finally {
+    // The mark covers a start in progress. Once it has failed, the next message tries again; once it has succeeded, the
+    // registered session is what stops a second one. A start left to another machine keeps its mark for the window.
+    if (!elsewhere) startingUnits.delete(unitId);
+  }
 }
 
 async function rememberNotice(context, notice) {
@@ -487,19 +810,13 @@ function noticePath(notice) {
 
 export async function recoverMailboxReads(context) {
   const directory = path.join(context.paths.mind, 'user', 'relay', 'mailbox-reads');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   const done = [];
   for (const name of names) {
     const bytes = await readBytes(context.store, path.join(directory, name));
     if (!bytes) continue;
     const journal = JSON.parse(bytes.toString('utf8'));
-    await removeSources(context, journal.sources ?? []);
+    await removeSources(context, journal);
     done.push(journal.id);
   }
   return done;
@@ -508,10 +825,15 @@ export async function recoverMailboxReads(context) {
 async function buildMessage(context, input, target) {
   const body = textField(input, 'body');
   const subject = headerField(input, 'subject', 240);
+  if (context.principal?.audience === 'agent') await import('./served-ports.mjs').then(module => module.noteLoopbackMention(context, author(context), body));
   if (input?.replyTo != null && (typeof input.replyTo !== 'string' || /[\u0000-\u001f]/.test(input.replyTo))) {
     throw new CoreError(422, 'invalid_reply', 'The reply target is not a message id.');
   }
-  const attachments = attachmentList(input?.attachments);
+  // What the turn of this agent earned for this chat goes with its first message there.
+  const earned = target.destination === 'chat' && context.principal?.audience === 'agent' ? peekParts(context, author(context), target.threadId) : [];
+  let attachments = attachmentList([...(Array.isArray(input?.attachments) ? input.attachments : []), ...earned]);
+  // A board an agent answers with comes with the picture of its screen before its card (decision 21, board 4-07c).
+  if (target.destination === 'chat' && context.principal?.audience === 'agent') attachments = attachmentList(await withBoardPictures(context, attachments));
   if (!body && !subject && attachments.length === 0) throw new CoreError(422, 'invalid_body', 'A message needs a body, subject, or attachment.');
   await requireAssets(context, attachments);
   const priority = enumField(input, 'priority', ['normal', 'urgent'], 'normal');
@@ -534,6 +856,7 @@ async function buildMessage(context, input, target) {
     `attachments: ${canonicalJson(attachments)}`,
     'kind: message',
     `recipient-ids: ${canonicalJson(target.recipients ?? [target.toId])}`,
+    ...(target.partId ? [`part-id: ${target.partId}`] : []),
     ...(context.receipt ? [`operation-id: ${context.receipt.key}`] : []),
   ];
   const bytes = Buffer.from(`${lines.join('\n')}\n\n${body}`);
@@ -542,7 +865,15 @@ async function buildMessage(context, input, target) {
   const { projectMessageBytes } = await import('./projection.mjs');
   const projected = projectMessageBytes(bytes, relative, { units: target.units ?? [] });
   if (!projected) throw new CoreError(500, 'corrupt_resource', 'The message could not be projected.');
-  return { id, bytes, relative, projected };
+  return { id, bytes, relative, projected, earned: earned.length > 0 };
+}
+
+// The part a new message of the chat belongs to, written into it once the chat has parts. A chat that never had a Start over
+// has one implicit part and its messages carry nothing.
+async function currentPartOf(context, chatId) {
+  const bytes = await readBytes(context.store, chatPath(context, chatId));
+  const parts = bytes ? partsOfBytes(bytes, chatId) : null;
+  return parts?.stored ? parts.current : null;
 }
 
 function textField(input, name) {
@@ -576,12 +907,25 @@ function attachmentList(value) {
   return value.map((item) => messagePart(item, (reason) => { throw new CoreError(422, 'invalid_body', reason); }));
 }
 
-// A picture is sent after its upload, so every image part names an asset that is already stored.
+// A picture is sent after its upload, so every image part names an asset that is already stored; a widget part, a widget file
+// part and a widget answer name a widget file that is already stored.
 async function requireAssets(context, attachments) {
   for (const part of attachments) {
-    if (part.kind !== 'image') continue;
-    if (!(await readBytes(context.store, absolute(context, `${MESSAGE_ASSETS}/${part.path}`)))) {
-      throw new CoreError(422, 'unknown_asset', 'An image of the message was not uploaded.');
+    if (part.kind !== 'image' && part.kind !== 'widget' && part.kind !== 'widget-file' && part.kind !== 'widget-answer') continue;
+    const bytes = await readBytes(context.store, absolute(context, `${MESSAGE_ASSETS}/${part.path}`));
+    if (!bytes) {
+      throw new CoreError(422, 'unknown_asset', part.kind === 'image' ? 'An image of the message was not uploaded.' : 'A widget of the message is not stored.');
+    }
+    // The hash and the permissions of a package part are what its stored file and manifest say, never what the part claims.
+    if ((part.kind === 'widget' || part.kind === 'widget-file') && part.package === true) {
+      const info = await packageInfo(context, part.path);
+      if (info.hash !== part.hash || canonicalJson(info.manifest.permissions) !== canonicalJson(part.permissions)) {
+        throw new CoreError(422, 'invalid_body', 'A widget package part must carry the hash and permissions of the stored package.');
+      }
+    }
+    // The size of a widget file part is the length of the file the export route answers for it.
+    if (part.kind === 'widget-file' && widgetFileBytes(part.path, bytes, part.label, part.widget).length !== part.size) {
+      throw new CoreError(422, 'invalid_body', 'A widget-file part must carry the size of the file it gives.');
     }
   }
 }
@@ -626,6 +970,311 @@ export async function readChatAsset(context, chatId, assetId) {
   return { bytes, type: image.type, revision: hashBytes(bytes) };
 }
 
+const FRAME_TOKEN_MS = 60_000;
+const PACKAGE_TOKEN_MS = 8 * 60 * 60_000;
+const FRAME_TOKEN_MAX = 200;
+const INFLATED_MAX = 64_000_000;
+const PACKAGE_INFO_MAX = 32;
+// Every live frame address, of every kind, the one used longest ago first: a used address moves to the end of the map.
+const frameTokens = new Map();
+export const WIDGET_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+
+function clockOf(context) {
+  return typeof context.now === 'function' ? context.now() : Date.now();
+}
+
+function touchToken(token, frame) {
+  frameTokens.delete(token);
+  frameTokens.set(token, frame);
+}
+
+// What a frame may reach is its list of granted sites. An address answers only while that list is the one the stored record gives
+// now (`currentGranted`, read on every request), so no document already served goes on answering its files under an old policy,
+// whatever order two writes finish in, and an address whose list is the stored one again answers again. `endWidgetFrames` is told
+// of every stored or removed grant: `accessEpoch` lets a mint that was reading the grants at the time notice that they changed
+// under it. It returns how many live addresses of the package no longer match `network`, the sites of the new record.
+let accessEpoch = 0;
+
+const sameGranted = (left, right) => left.length === right.length && left.every((site) => right.includes(site));
+
+async function currentGranted(context, frame) {
+  const declared = frame.package.manifest.permissions.network;
+  return (await grantAnswer(context, frame.package.hash)).granted.filter((site) => declared.includes(site));
+}
+
+export function endWidgetFrames(hash, network = []) {
+  accessEpoch += 1;
+  let ended = 0;
+  for (const frame of frameTokens.values()) {
+    if (frame.package?.hash !== hash) continue;
+    const declared = frame.package.manifest.permissions.network;
+    if (!sameGranted(frame.granted, network.filter((site) => declared.includes(site)))) ended += 1;
+  }
+  return ended;
+}
+
+// Makes room for one more address: expired ones go, then the one used longest ago while 200 are live.
+function makeRoom(now) {
+  for (const [token, frame] of frameTokens) if (frame.expires <= now) frameTokens.delete(token);
+  while (frameTokens.size >= FRAME_TOKEN_MAX) frameTokens.delete(frameTokens.keys().next().value);
+}
+
+// A package is read whole once, to hash and check it; after that its index is kept (the file never changes under its name).
+const packageInfos = new Map();
+
+export async function packageInfo(context, assetId) {
+  const cached = packageInfos.get(assetId);
+  if (cached) {
+    packageInfos.delete(assetId);
+    packageInfos.set(assetId, cached);
+    return cached;
+  }
+  const bytes = await readBytes(context.store, absolute(context, `${MESSAGE_ASSETS}/${assetId}`));
+  if (!bytes) throw new CoreError(404, 'not_found', 'The widget does not exist.');
+  let checked;
+  try {
+    // A stored package was proven entry by entry when it was accepted; here it is checked again against its hash and manifest.
+    checked = await checkPackage(bytes, { stored: true });
+  } catch (error) {
+    if (error instanceof WidgetPackageError) throw new CoreError(422, 'invalid_asset', error.message);
+    throw error;
+  }
+  const info = { hash: checked.hash, manifest: checked.manifest, files: new Map(checked.index.map((entry) => [entry.name, entry])) };
+  packageInfos.set(assetId, info);
+  while (packageInfos.size > PACKAGE_INFO_MAX) packageInfos.delete(packageInfos.keys().next().value);
+  return info;
+}
+
+// Deflated entries are inflated whole and kept, the least recently used dropped first, so that the service holds at most
+// INFLATED_MAX bytes of them. A stored entry is never kept: it is read from the file by offset and length. An entry being
+// inflated has one read in flight, which every request for it waits for.
+const inflated = new Map();
+const inflating = new Map();
+let inflatedBytes = 0;
+
+function holdInflated(key, bytes) {
+  const previous = inflated.get(key);
+  if (previous) {
+    inflated.delete(key);
+    inflatedBytes -= previous.length;
+  }
+  inflated.set(key, bytes);
+  inflatedBytes += bytes.length;
+  while (inflatedBytes > INFLATED_MAX && inflated.size > 0) {
+    const [oldest, value] = inflated.entries().next().value;
+    inflated.delete(oldest);
+    inflatedBytes -= value.length;
+  }
+}
+
+// What the service holds in memory for widget frames: live addresses and inflated bytes (for tests and diagnostics).
+export function widgetFrameMemory() {
+  return { tokens: frameTokens.size, inflatedBytes, inflatedEntries: inflated.size, packages: packageInfos.size };
+}
+
+async function withAsset(context, assetId, work) {
+  const bytes = await readDurableFile(absolute(context, MESSAGE_ASSETS + '/' + assetId), { read: work });
+  if (bytes === null) throw new CoreError(404, 'not_found', 'The widget does not exist.');
+  return bytes;
+}
+
+// The bytes of one file of a package, or of the span `range` ({ start, end }) of it.
+async function packageBytes(context, frame, entry, range, { keep = true } = {}) {
+  try {
+    if (entry.method === 0) {
+      const start = range?.start ?? 0;
+      const length = range ? range.end - range.start + 1 : entry.size;
+      const bytes = await withAsset(context, frame.assetId, (handle) => readZipSpan(handle, entry, start, length));
+      if (!range && zipCrc(bytes) !== entry.crc) throw new ZipError('zip_crc', 'An entry does not match its checksum.');
+      return bytes;
+    }
+    if (entry.size > INFLATED_MAX) throw new CoreError(413, 'asset_too_large', 'The file is too large to be served from a package.');
+    const key = `${frame.assetId}\u0000${entry.name}`;
+    let whole = inflated.get(key);
+    if (whole) {
+      inflated.delete(key);
+      inflated.set(key, whole);
+    } else {
+      let pending = inflating.get(key);
+      if (!pending) {
+        pending = withAsset(context, frame.assetId, (handle) => readZipEntry(handle, entry));
+        inflating.set(key, pending);
+        const done = () => { if (inflating.get(key) === pending) inflating.delete(key); };
+        pending.then(done, done);
+      }
+      whole = await pending;
+      if (keep && !inflated.has(key)) holdInflated(key, whole);
+    }
+    return range ? whole.subarray(range.start, range.end + 1) : whole;
+  } catch (error) {
+    if (error instanceof ZipError) throw new CoreError(422, 'invalid_asset', 'The widget package is damaged.');
+    throw error;
+  }
+}
+
+// One byte range of `size` bytes: null for the whole file (no usable header, or several ranges), { start, end } for a range,
+// { unsatisfiable: true } when it cannot be met.
+function byteRange(value, size) {
+  if (typeof value !== 'string') return null;
+  const unit = /^\s*bytes\s*=(.*)$/i.exec(value);
+  if (!unit || unit[1].includes(',')) return null;
+  const spec = /^\s*([0-9]*)\s*-\s*([0-9]*)\s*$/.exec(unit[1]);
+  if (!spec || (spec[1] === '' && spec[2] === '')) return null;
+  if (spec[1] === '') {
+    const last = Number(spec[2]);
+    if (last === 0 || size === 0) return { unsatisfiable: true };
+    return { start: Math.max(0, size - last), end: size - 1 };
+  }
+  const start = Number(spec[1]);
+  if (spec[2] !== '' && Number(spec[2]) < start) return null;
+  if (start >= size) return { unsatisfiable: true };
+  return { start, end: spec[2] === '' ? size - 1 : Math.min(Number(spec[2]), size - 1) };
+}
+
+// A widget runs in a frame whose address is good once, for a minute, and is kept only in memory. The widget must be a widget
+// part of a message shown in the chat, so a chat reader gets the frames of that chat's widgets and no others. The address
+// of a package is good for 8 hours after its last use, because its files are fetched while the widget runs.
+export async function mintWidgetFrame(context, chatId, assetId) {
+  if (typeof assetId !== 'string' || !WIDGET_NAME.test(assetId)) throw new CoreError(404, 'not_found', 'The widget does not exist.');
+  await loadChat(context, chatId);
+  const { readProjection } = await import('./projection.mjs');
+  const shown = (await readProjection(context)).messages.some((message) => (message.chatIds?.includes(chatId) || message.path?.includes(`/chats/${chatId}/`))
+    && (message.attachments ?? []).some((part) => part?.kind === 'widget' && part.path === assetId));
+  if (!shown) throw new CoreError(404, 'not_found', 'The widget is not in this chat.');
+  if (assetId.endsWith(WIDGET_PACKAGE_EXT)) {
+    const info = await packageInfo(context, assetId);
+    const { network: declared, ...rest } = info.manifest.permissions;
+    let answer;
+    for (;;) {
+      const epoch = accessEpoch;
+      answer = await grantAnswer(context, info.hash);
+      if (epoch === accessEpoch) break;
+    }
+    const granted = answer.granted.filter((site) => declared.includes(site));
+    const now = clockOf(context);
+    makeRoom(now);
+    const token = randomBytes(32).toString('hex');
+    frameTokens.set(token, { assetId, chatId, package: info, granted, documentServed: false, expires: now + PACKAGE_TOKEN_MS });
+    return { url: `/widget-frame/${token}/index.html`, package: true, hash: info.hash, permissions: { network: declared, ...rest }, granted, decided: answer.decided };
+  }
+  if (!(await readBytes(context.store, absolute(context, `${MESSAGE_ASSETS}/${assetId}`)))) throw new CoreError(404, 'not_found', 'The widget does not exist.');
+  const now = clockOf(context);
+  makeRoom(now);
+  const token = randomBytes(32).toString('hex');
+  frameTokens.set(token, { assetId, chatId, expires: now + FRAME_TOKEN_MS });
+  return { url: `/widget-frame/${token}` };
+}
+
+// The widget document: a doctype, the kit, then the widget's own text untouched.
+async function inlineKit(context, widget) {
+  const kit = path.join(context.kitPath ?? fileURLToPath(new URL('../../', import.meta.url)), 'features', 'widgets');
+  const read = (name) => readFile(path.join(kit, name), 'utf8').catch(() => { throw new CoreError(503, 'service_unavailable', 'The widget kit is not installed.'); });
+  const css = (await read('widget.css')).replace(/<\/style/gi, '<\\/style');
+  const script = (await read('widget.js')).replace(/<\/script/gi, '<\\/script');
+  const inlined = `<style>${css}</style><script>${script}</script>`;
+  // The document is always a doctype, the kit, then the authored text as it is (a leading byte order mark removed). Nothing in the
+  // authored text is searched for, so the kit is before every byte the author wrote and runs before any script of the widget. The
+  // parser ignores a second doctype and merges the attributes of an authored <html> into the one it made.
+  return `<!doctype html><meta charset="utf-8">${inlined}${widget.replace(/^\uFEFF/, '')}`;
+}
+
+function decodeDocument(bytes) {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw new CoreError(422, 'invalid_asset', 'The widget is not valid UTF-8 text.'); }
+}
+
+// A file of a running package, or its document. `name` is the file's name inside the package, `range` the Range header,
+// `origin` the origin the service trusts for the request. With `keep` (a HEAD request) nothing is spent and no body is read.
+async function servePackage(context, token, frame, { keep, name, range, origin }) {
+  const now = clockOf(context);
+  if (frame.expires <= now) {
+    frameTokens.delete(token);
+    throw new CoreError(404, 'not_found', 'The widget frame does not exist.');
+  }
+  const entry = typeof name === 'string' ? frame.package.files.get(name) : null;
+  if (!entry) throw new CoreError(404, 'not_found', 'The file is not in the package.');
+  if (!sameGranted(frame.granted, await currentGranted(context, frame)) || !frameTokens.has(token)) {
+    throw new CoreError(404, 'not_found', 'The widget frame does not exist.');
+  }
+  frame.expires = now + PACKAGE_TOKEN_MS;
+  touchToken(token, frame);
+  const common = {
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy': cspFor({ prefix: `${origin}/widget-frame/${token}/`, network: frame.granted }),
+  };
+  if (name === 'index.html') {
+    if (frame.documentServed) throw new CoreError(404, 'not_found', 'The widget document was served already.');
+    if (!keep) frame.documentServed = true;
+    try {
+      const html = await inlineKit(context, decodeDocument(await packageBytes(context, frame, entry, null, { keep: false })));
+      return { status: 200, bytes: Buffer.from(html, 'utf8'), headers: { 'content-type': 'text/html; charset=utf-8', ...common } };
+    } catch (error) {
+      frame.documentServed = false;
+      throw error;
+    }
+  }
+  const selected = byteRange(range, entry.size);
+  const headers = { 'content-type': contentTypeOf(name), 'accept-ranges': 'bytes', 'access-control-allow-origin': '*', ...common };
+  if (selected?.unsatisfiable) return { status: 416, bytes: Buffer.alloc(0), headers: { ...headers, 'content-range': `bytes */${entry.size}`, 'content-length': '0' } };
+  const length = selected ? selected.end - selected.start + 1 : entry.size;
+  headers['content-length'] = String(length);
+  if (selected) headers['content-range'] = `bytes ${selected.start}-${selected.end}/${entry.size}`;
+  return { status: selected ? 206 : 200, bytes: keep ? null : await packageBytes(context, frame, entry, selected), headers };
+}
+
+// The widget document for a frame address, which it spends: the kit first in the head, the widget's own markup untouched.
+// With `keep` (a HEAD request) the same answer is given and the address stays good for the GET that follows. For a package
+// the address answers every file of the package, by `name`, until it ends.
+export async function serveWidgetFrame(context, token, { keep = false, name = null, range = null, origin = '' } = {}) {
+  const frame = typeof token === 'string' && /^[0-9a-f]{64}$/.test(token) ? frameTokens.get(token) : null;
+  if (!frame) throw new CoreError(404, 'not_found', 'The widget frame does not exist.');
+  if (frame.package) return servePackage(context, token, frame, { keep, name, range, origin });
+  if (name !== null) throw new CoreError(404, 'not_found', 'The widget frame does not exist.');
+  if (!keep) frameTokens.delete(token);
+  if (frame.expires <= clockOf(context)) {
+    frameTokens.delete(token);
+    throw new CoreError(404, 'not_found', 'The widget frame does not exist.');
+  }
+  const bytes = await readBytes(context.store, absolute(context, `${MESSAGE_ASSETS}/${frame.assetId}`));
+  if (!bytes) throw new CoreError(404, 'not_found', 'The widget does not exist.');
+  const html = await inlineKit(context, decodeDocument(bytes));
+  return {
+    status: 200,
+    bytes: Buffer.from(html, 'utf8'),
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'content-security-policy': WIDGET_CSP,
+    },
+  };
+}
+
+// The package of a widget shown in a chat, for the person to keep: a package asset gives its own bytes, a simple widget is
+// packed on the spot with a manifest made from its label and options and no permissions.
+export async function exportWidgetPackage(context, chatId, assetId) {
+  if (typeof assetId !== 'string' || !WIDGET_NAME.test(assetId)) throw new CoreError(404, 'not_found', 'The widget does not exist.');
+  await loadChat(context, chatId);
+  const { readProjection } = await import('./projection.mjs');
+  let shown = null;
+  for (const message of (await readProjection(context)).messages) {
+    if (!(message.chatIds?.includes(chatId) || message.path?.includes(`/chats/${chatId}/`))) continue;
+    shown = (message.attachments ?? []).find((part) => (part?.kind === 'widget' || part?.kind === 'widget-file') && part.path === assetId) ?? shown;
+  }
+  if (!shown) throw new CoreError(404, 'not_found', 'The widget is not in this chat.');
+  const bytes = await readBytes(context.store, absolute(context, `${MESSAGE_ASSETS}/${assetId}`));
+  if (!bytes) throw new CoreError(404, 'not_found', 'The widget does not exist.');
+  const name = `${String(shown.label ?? '').replace(/[^A-Za-z0-9 _-]/g, '').trim() || 'widget'}${WIDGET_PACKAGE_EXT}`;
+  try {
+    return { bytes: widgetFileBytes(assetId, bytes, shown.label, shown.widget), name };
+  } catch (error) {
+    if (error instanceof ZipError) throw new CoreError(422, 'invalid_asset', error.message);
+    throw error;
+  }
+}
+
 function fanoutFor(message, members, fromId) {
   return members.filter((id) => id !== fromId).map((unitId) => ({
     key: `${message.id}:${unitId}`,
@@ -644,11 +1293,12 @@ async function commitOne(context, relative, before, bytes, events) {
   await commitMany(context, [{ relative, before, bytes }], events);
 }
 
-async function commitMany(context, entries, events) {
-  return withLocalChanges(context.store, () => commitManyLocked(context, entries, events));
+async function commitMany(context, entries, events, options = {}) {
+  return withLocalChanges(context.store, () => commitManyLocked(context, entries, events, options));
 }
 
-async function commitManyLocked(context, entries, events) {
+// A message goes out as soon as it is committed (`prompt`); everything else keeps the pulse's own batching.
+async function commitManyLocked(context, entries, events, { prompt = false } = {}) {
   const receipt = context.receipt && context.receiptBody !== undefined ? context.receipt : null;
   const id = randomUUID();
   await commitTransaction(context.store, {
@@ -672,7 +1322,8 @@ async function commitManyLocked(context, entries, events) {
   })), { transactionId: id });
   noteSync(context, changes.length ? 'pending' : 'local');
   if (context.pulse) {
-    const result = await context.pulse.changed(changes.map((change) => change.id));
+    const ids = changes.map((change) => change.id);
+    const result = await (prompt ? context.pulse.changed(ids, { prompt: true }) : context.pulse.changed(ids));
     if (result?.published === true) noteSync(context, 'published');
   }
   const ready = typeof events === 'function' ? await events() : events;
@@ -684,7 +1335,7 @@ async function storedChat(context, id) {
   return projectChat(context, id);
 }
 
-async function loadChat(context, chatId) {
+export async function loadChat(context, chatId) {
   const bytes = await readBytes(context.store, chatPath(context, chatId));
   if (!bytes) throw new CoreError(404, 'chat_not_found', 'The chat does not exist.');
   return parseChat(bytes, chatId);
@@ -692,16 +1343,20 @@ async function loadChat(context, chatId) {
 
 function parseChat(bytes, id) {
   const headers = headerMap(bytes);
+  const parts = partsOfBytes(bytes, id);
   return {
     id: headers.get('id') || id,
     title: headers.get('title') || '',
     kind: headers.get('kind') === 'group' ? 'group' : 'direct',
     members: JSON.parse(headers.get('members') || '[]'),
+    ...(headers.get('refusal') ? { refusal: headers.get('refusal') } : {}), // the client the Overseer could not use, until the person's next message (6-09b)
     pinned: headers.get('pinned') === 'true',
     listed: headers.get('listed') !== 'false',
     archived: headers.get('archived') === 'true',
     createdAt: headers.get('created') || null,
     revision: hashBytes(bytes),
+    partId: parts.current,
+    partCount: parts.list.length,
   };
 }
 
@@ -720,9 +1375,7 @@ async function chatRecords(context, chatId) {
   const records = [];
   for (const suffix of ['', '/notices']) {
     const relativeDir = `user/relay/chats/${chatId}${suffix}`;
-    let names;
-    try { names = await readdir(absolute(context, relativeDir)); }
-    catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
+    const names = await listDurableDirectory(absolute(context, relativeDir));
     for (const name of names) {
       if (!name.endsWith('.md') || name === 'chat.md' || name.includes('.conflict-')) continue;
       const relative = `${relativeDir}/${name}`;
@@ -736,18 +1389,12 @@ async function chatRecords(context, chatId) {
 }
 
 async function collectReceipts(directory, read) {
-  let entries = [];
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   for (const entry of entries) {
     const full = path.join(directory, entry.name);
     if (entry.isDirectory()) await collectReceipts(full, read);
     else if (entry.name.endsWith('.json')) {
-      const parsed = JSON.parse(await readFile(full, 'utf8'));
+      const parsed = JSON.parse(await readRequiredDurableFile(full, 'utf8'));
       for (const id of parsed.messageIds ?? []) read.add(id);
     }
   }
@@ -756,31 +1403,25 @@ async function collectReceipts(directory, read) {
 async function inboxCount(context, parsed) {
   const relativeDir = inboxDirectory(parsed);
   const directory = path.join(context.paths.mind, ...relativeDir.split('/'));
-  try {
-    const names = await readdir(directory);
-    return names.filter((name) => name.endsWith('.md')).length;
-  } catch (error) {
-    if (error?.code === 'ENOENT') return 0;
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
+  return names.filter((name) => name.endsWith('.md')).length;
 }
 
-// The first message of the inbox with each id, as a map. Each directory is listed once and reading stops when every id is found.
+// Headers identify messages. Service filenames also carry the UUID, so unrelated messages can be scanned last.
 async function findInbox(context, parsed, ids) {
   const wanted = new Set(ids);
   const found = new Map();
-  const dirs = [inboxDirectory(parsed), `user/inbox/${parsed.unit}`];
+  const dirs = new Set([inboxDirectory(parsed), `user/inbox/${parsed.unit}`]);
   for (const relativeDir of dirs) {
     const directory = path.join(context.paths.mind, ...relativeDir.split('/'));
-    let names = [];
-    try {
-      names = await readdir(directory);
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      throw error;
-    }
-    for (const name of names) {
+    const candidates = [], remaining = [];
+    for (const name of await listDurableDirectory(directory)) {
       if (!name.endsWith('.md')) continue;
+      const fileId = name.match(/-([a-f0-9-]{36})\.md$/i)?.[1];
+      if (!fileId || wanted.has(fileId)) candidates.push(name);
+      else remaining.push(name);
+    }
+    for (const name of candidates.concat(remaining)) {
       const relative = `${relativeDir}/${name}`;
       const bytes = await readBytes(context.store, absolute(context, relative));
       if (!bytes) continue;
@@ -793,12 +1434,28 @@ async function findInbox(context, parsed, ids) {
   return found;
 }
 
-async function removeSources(context, relatives) {
-  for (const relative of relatives) {
-    await unlink(absolute(context, relative)).catch((error) => {
-      if (error?.code !== 'ENOENT') throw error;
-    });
-  }
+function removeSources(context, journal) {
+  return withLocalChanges(context.store, async () => {
+    const unit = parseUnitId(journal.unitId);
+    const inboxes = [inboxDirectory(unit), `user/inbox/${unit.unit}`];
+    for (const [index, relative] of journal.sources.entries()) {
+      const archive = archivePath(context, unit.id, path.posix.basename(relative));
+      if (!inboxes.includes(path.posix.dirname(relative)) || relative.includes('\\') || journal.archives?.[index] !== archive) {
+        throw new CoreError(409, 'archive_collision', 'The journal does not identify the archived inbox message.');
+      }
+      const archived = await readBytes(context.store, absolute(context, archive));
+      const revision = revisionOf(archived);
+      const source = absolute(context, relative);
+      // Older journals pair the source with its archive but do not record the original hash.
+      if (!archived || (journal.revisions !== undefined && journal.revisions[index] !== revision)) {
+        if (await readBytes(context.store, source) === null) continue;
+        throw new CoreError(409, 'archive_collision', 'The archived message has changed or is missing.');
+      }
+      if (!await removeSyncRevision(context, source, revision)) {
+        throw new CoreError(409, 'archive_collision', 'The archived message does not match the inbox revision.');
+      }
+    }
+  });
 }
 
 async function unitExists(context, id) {
@@ -858,7 +1515,7 @@ export function editChatMetadata(bytes, changes) {
 }
 
 export function projectChatBytes(bytes, id, previous = {}) {
-  return { lastMessage: previous.lastMessage ?? null, unread: previous.unread ?? 0, ...parseChat(bytes, id), plans: previous.plans ?? [], runs: previous.runs ?? [] };
+  return { lastMessage: previous.lastMessage ?? null, unread: previous.unread ?? 0, ...parseChat(bytes, id), started: previous.started ?? false, plans: previous.plans ?? [], runs: previous.runs ?? [] };
 }
 
 function headerMap(bytes) {
@@ -929,8 +1586,7 @@ export async function contextBootstrap(context, unitId, { client = null } = {}) 
 
 export async function contextHistory(context, unitId) {
   const root = absolute(context, 'user/relay/chats');
-  let names;
-  try { names = await readdir(root); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const names = await listDurableDirectory(root);
   const history = []; let size = 0;
   for (const id of names) {
     const bytes = await readBytes(context.store, chatPath(context, id));
@@ -952,4 +1608,77 @@ export async function authoredPlanEntry(context, plan, { id, authorId, recipient
   const bytes = Buffer.from(`id: ${id}\nfrom: ${authorId}\nfrom-id: ${authorId}\nto-id: chat:${plan.chatId}\nmachine: ${plan.machine}\ntimestamp: ${stamp(context)}\nsubject: ${plan.title}\nthread-id: ${plan.chatId}\nkind: message\nplan-id: ${plan.id}\nrecipient-ids: ${canonicalJson(recipients)}\n\n${body}`);
   if (bytes.length > RECORD_MAX) throw new CoreError(413, 'message_too_large', 'The authored plan message exceeds its bound.');
   return { resource: relative, recordPath, beforeRevision: null, afterBytes: bytes };
+}
+
+// A picture the service itself made for a message (a screenshot of the agents' browser, the picture of a board): kept among the message
+// assets and named as a part names it. The picture is checked as any image of a message is.
+export async function storeMessageAsset(context, bytes) {
+  const { verifiedImage } = await import('./editors.mjs');
+  const image = verifiedImage(bytes);
+  if (!image || !ASSET_TYPES.includes(image.type)) throw new CoreError(422, 'invalid_asset', 'The image is not a verified image.');
+  if (bytes.length > ASSET_MAX_BYTES) throw new CoreError(413, 'asset_too_large', 'The image is too large.');
+  const id = `${randomUUID()}.${image.ext}`;
+  await commitOne({ ...context, receipt: null }, `${MESSAGE_ASSETS}/${id}`, null, bytes, []);
+  return id;
+}
+
+// ---- the picture of a board in an agent's answer (decision 21, board 4-07c)
+const BOARD_PART_KINDS = ['board', 'sketch-board'];
+const BOARD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// The id of a stored picture of the first screen of a board the agent may read, or null: a board that is gone, that the agent is not attached to,
+// with no screen, or no Edge to draw it with, has no picture and the card stands alone.
+async function pictureOfBoardPart(context, boardId, cancelled = () => false) {
+  try {
+    const { readEditor, readAsset } = await import('./editors.mjs');
+    const { pictureOfBoard } = await import('./board-picture.mjs');
+    const editor = await readEditor(context, boardId);
+    if (!editor?.document) return null;
+    const sessionId = context.credential?.sessionId ?? context.principal?.sessionId;
+    const browser = (sessionId && context.store?.agentBrowsers?.get(sessionId)?.browser) || null;
+    const bytes = await pictureOfBoard(editor.document, { readAsset: async name => (await readAsset(context, boardId, name)).bytes, browser, directory: path.join(context.paths.localDirectory, 'browser') });
+    // An answer that stopped waiting for the picture does not keep it: nothing is stored for a message that went without.
+    return bytes && !cancelled() ? await storeMessageAsset(context, bytes) : null;
+  } catch { return null; }
+}
+
+// The picture of a board part within `ms`: past that, null (the answer goes without it) and the drawing is let go.
+async function pictureWithin(context, boardId, ms) {
+  let stopped = false, timer;
+  const late = new Promise(resolve => { timer = setTimeout(() => { stopped = true; resolve(null); }, ms); timer.unref?.(); });
+  try { return await Promise.race([pictureOfBoardPart(context, boardId, () => stopped), late]); } finally { clearTimeout(timer); }
+}
+
+// The parts of an agent's message with an image of the board's screen put before each board card (at most three a message; a card that already
+// follows an image of the agent's own gets none).
+export const BOARD_PICTURE_MS = 4500;
+const MESSAGE_PARTS_MAX = 64;
+
+// The pictures are optional: they take at most BOARD_PICTURE_MS for the whole message, and none is added where it would take the message past
+// the 64 parts a message may carry, so an answer that was valid without them is valid and prompt with them.
+export async function withBoardPictures(context, parts, { ms = BOARD_PICTURE_MS, max = MESSAGE_PARTS_MAX } = {}) {
+  const list = Array.isArray(parts) ? parts : [];
+  if (!list.some(part => BOARD_PART_KINDS.includes(part?.kind))) return list;
+  const out = [], until = Date.now() + ms;
+  let drawn = 0;
+  for (const [index, part] of list.entries()) {
+    const room = out.length + (list.length - index) + 1 <= max, left = until - Date.now();
+    if (BOARD_PART_KINDS.includes(part?.kind) && BOARD_ID.test(part.path) && drawn < 3 && room && left > 0 && out.at(-1)?.kind !== 'image') {
+      const picture = await pictureWithin(context, part.path, left);
+      if (picture) { out.push({ kind: 'image', path: picture, ...(part.label ? { label: part.label } : {}) }); drawn += 1; }
+    }
+    out.push(part);
+  }
+  return drawn ? out : list;
+}
+
+// The same for the message an agent's own tool wrote as a file in a chat: its header says what it carries.
+export async function withBoardPicturesInFile(context, bytes, options = {}) {
+  const text = bytes.toString('utf8'), end = text.search(/\r?\n\r?\n/), head = end < 0 ? text : text.slice(0, end);
+  const from = /^from-id:[ \t]*(\S+)/m.exec(head)?.[1];
+  if (!from || from === 'root:master') return bytes;
+  let held = [];
+  try { held = JSON.parse(/^attachments:[ \t]*(.*)$/m.exec(head)?.[1] || '[]'); } catch { return bytes; }
+  const merged = await withBoardPictures({ ...context, principal: { audience: 'agent', unitId: from, ...(context.credential?.sessionId ? { sessionId: context.credential.sessionId } : {}) } }, held, options);
+  return merged === held ? bytes : replaceLine(bytes, 'attachments', canonicalJson(merged.map(part => typeof part === 'string' ? part : messagePart(part, reason => { throw new CoreError(422, 'invalid_body', reason); }))));
 }

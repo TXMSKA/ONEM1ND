@@ -272,7 +272,6 @@ export function resetCredentials(api, store, session) {
   if (!session?.token || !session.viewerId || session.origin !== api.location.origin) throw new ApiError(0, 'invalid_response', 'The recovered viewer is not local.');
   close(api.live);
   api.token = session.token;
-  api.homeKey = null;
   store.signedOut = null;
   store.cursor = null;
   store.liveCursor = null;

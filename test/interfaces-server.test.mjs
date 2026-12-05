@@ -324,7 +324,8 @@ test("the real engine reports conflict reasons localized to the session language
     assert.equal(response.status, 200, JSON.stringify(await response.json()));
   };
 
-  await answer({});
+  // Since B12 the wizard server always runs the one-screen install (gui/server.mjs:176; task 070 plan-amendment-1.md item 1):
+  // the folder step is the first screen, so the mind path is answered there with no welcome step before it.
   await answer({ mindPath });
 
   const preview = await (await fetch(`${server.origin}/api/v1/preview`, { headers })).json();
@@ -356,11 +357,13 @@ test("browser API completes the real setup engine inside an isolated home", asyn
     assert.equal(response.status, 200, JSON.stringify(await response.json()));
   };
 
-  await answer({});
+  // Since B12 the wizard server always runs the one-screen install (gui/server.mjs:176; task 070 plan-amendment-1.md item 1):
+  // the folder step is the first screen, so the mind path is answered there with no welcome step before it.
   await answer({ mindPath });
 
   const stepSeven = await (await fetch(`${server.origin}/api/v1/step`, { headers })).json();
-  assert.equal(stepSeven.data.number, 3);
+  // One-screen install: the progress screen is step 2 of 2 (engine/setup.mjs:333).
+  assert.equal(stepSeven.data.number, 2);
   assert.equal(stepSeven.data.ui.back, "Back");
   assert.equal(stepSeven.data.ui.actionUnchanged, "unchanged");
   const preview = await (await fetch(`${server.origin}/api/v1/preview`, { headers })).json();
@@ -375,7 +378,7 @@ test("browser API completes the real setup engine inside an isolated home", asyn
   });
   assert.equal(languageChanged.status, 200, JSON.stringify(await languageChanged.json()));
   const afterLanguage = await (await fetch(`${server.origin}/api/v1/step`, { headers })).json();
-  assert.equal(afterLanguage.data.number, 3);
+  assert.equal(afterLanguage.data.number, 2);
   assert.equal(afterLanguage.data.language, "es");
   assert.equal(afterLanguage.data.ui.back, "Volver");
   assert.equal(afterLanguage.data.ui.actionUnchanged, "sin cambios");
@@ -388,7 +391,7 @@ test("browser API completes the real setup engine inside an isolated home", asyn
   });
   assert.equal(installed.status, 200, JSON.stringify(await installed.json()));
   const done = await (await fetch(`${server.origin}/api/v1/step`, { headers })).json();
-  assert.equal(done.data.number, 4);
+  assert.equal(done.data.number, 2);
   assert.equal(done.data.done, true);
   const kitVersion = JSON.parse(await readFile(path.join(kitPath, "package.json"), "utf8")).version;
   assert.equal(await readFile(path.join(mindPath, "user", "VERSION"), "utf8"), `onem1nd ${kitVersion}\n`);
@@ -419,7 +422,8 @@ test("setup detects accurate repository and folder counts without editing projec
   const post = (values) => fetch(`${server.origin}/api/v1/answer`, {
     method: "POST", headers, body: JSON.stringify({ values }),
   });
-  assert.equal((await post({})).status, 200);
+  // Since B12 the wizard server always runs the one-screen install (gui/server.mjs:176; task 070 plan-amendment-1.md item 1):
+  // the folder step is the first screen, so the mind path is answered there with no welcome step before it.
   assert.equal((await post({ mindPath })).status, 200);
   assert.equal((await post({ removeProject: 0 })).status, 400);
   assert.equal((await fetch(`${server.origin}/api/v1/install`, {
@@ -438,7 +442,7 @@ test("Folder Browse uses the native bridge, then the local server, with an edita
 });
 
 test("setup reaches service with no detected agents and rejects removed controls",async context=>{
- const root=await mkdtemp(path.join(os.tmpdir(),'onem1nd-no-agents-'));context.after(()=>rm(root,{recursive:true,force:true}));const homeDir=path.join(root,'home'),mindPath=path.join(root,'mind');await mkdir(homeDir);const server=await createWizardServer({sessionOptions:{kitPath:path.dirname(path.dirname(fileURLToPath(import.meta.url))),mindPath,homeDir,hostname:'INTERFACE-TEST',language:'en',env:{},aclRunner:stubAclRunner()}});context.after(()=>server.close());const headers={Authorization:'Bearer '+server.token,Origin:server.origin,'Content-Type':'application/json'};const post=values=>fetch(server.origin+'/api/v1/answer',{method:'POST',headers,body:JSON.stringify({values})});for(const key of ['installMode','sync','originKind'])assert.equal((await post({[key]:'custom'})).status,400);await post({});assert.equal((await post({changeFolder:'yes'})).status,400);const service=await post({mindPath});assert.equal(service.status,200);assert.equal((await service.json()).data.id,'service');assert.equal((await post({scan:true})).status,400);assert.equal((await fetch(server.origin+'/api/v1/back',{method:'POST',headers,body:'{}'})).status,409);
+ const root=await mkdtemp(path.join(os.tmpdir(),'onem1nd-no-agents-'));context.after(()=>rm(root,{recursive:true,force:true}));const homeDir=path.join(root,'home'),mindPath=path.join(root,'mind');await mkdir(homeDir);const server=await createWizardServer({sessionOptions:{kitPath:path.dirname(path.dirname(fileURLToPath(import.meta.url))),mindPath,homeDir,hostname:'INTERFACE-TEST',language:'en',env:{},aclRunner:stubAclRunner()}});context.after(()=>server.close());const headers={Authorization:'Bearer '+server.token,Origin:server.origin,'Content-Type':'application/json'};const post=values=>fetch(server.origin+'/api/v1/answer',{method:'POST',headers,body:JSON.stringify({values})});for(const key of ['installMode','sync','originKind'])assert.equal((await post({[key]:'custom'})).status,400);/* Since B12 the folder step is the first screen (gui/server.mjs:176; plan-amendment-1.md item 1), so no welcome answer comes first. */assert.equal((await post({changeFolder:'yes'})).status,400);const service=await post({mindPath});assert.equal(service.status,200);assert.equal((await service.json()).data.id,'service');assert.equal((await post({scan:true})).status,400);assert.equal((await fetch(server.origin+'/api/v1/back',{method:'POST',headers,body:'{}'})).status,409);
 });
 
 test("Browse asks the local server for a native folder and treats a cancel as no folder", async (context) => {
@@ -499,14 +503,15 @@ test("the location step offers the desktop shortcut only where setup makes short
     context.after(() => server.close());
     const headers = { Authorization: "Bearer " + server.token, Origin: server.origin, "Content-Type": "application/json" };
     const post = (values) => fetch(server.origin + "/api/v1/answer", { method: "POST", headers, body: JSON.stringify({ values }) });
-    await post({});
+    // Since B12 the folder step is the first screen (gui/server.mjs:176; plan-amendment-1.md item 1): no welcome answer.
     return { post, step: async () => (await (await fetch(server.origin + "/api/v1/step", { headers })).json()).data };
   };
 
   const windows = await open({ shortcuts: true, folderIconPlatform: "win32" });
   const offered = await windows.step();
   assert.equal(offered.id, "location");
-  assert.deepEqual(offered.shortcut, { title: "Agregar un acceso directo en el escritorio" });
+  // An option is named in one or two words (the owner's rule of 2026-11-26; the pair is listed in test/r11-words.test.mjs).
+  assert.deepEqual(offered.shortcut, { title: "Acceso directo" });
   assert.equal(offered.values.desktopShortcut, true);
   assert.ok(offered.fields.some((item) => item.id === "desktopShortcut" && item.type === "boolean"));
   assert.equal((await windows.post({ mindPath, desktopShortcut: "no" })).status, 400);

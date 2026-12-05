@@ -78,33 +78,10 @@ h1 { margin: 0; font-size: 24px; font-weight: 700; line-height: 1.2; }
 .offer-copy { display: grid; gap: 3px; flex: 1 1 auto; min-width: 0; }
 .offer-heading { display: flex; align-items: center; gap: 8px; font-size: 14px; }
 .offer-body { color: var(--body); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
-.offer-badge { padding: 2px 8px; border-radius: var(--radius-pill); background: var(--card2); color: var(--body); font-size: 11px; font-weight: 700; }
-/* Relay+ is not available yet: the whole offer is dimmed, its checkbox is dashed and empty, and its mark stays readable. */
-.relay-plus { background: transparent; border: 1px dashed var(--line2); cursor: not-allowed; }
-.relay-plus .offer-heading > strong, .relay-plus .offer-body { opacity: .5; }
-.relay-plus input[type=checkbox]:disabled { border-style: dashed; border-color: var(--line2); background: transparent; opacity: .45; cursor: not-allowed; }
-.relay-plus .offer-badge { margin-left: auto; border: 1px solid var(--line2); background: transparent; color: var(--body); }
+.relay-plus-notice { margin: 0; color: var(--body); font-size: 13.5px; line-height: 1.5; }
 input[type=checkbox], input[type=radio] { appearance: none; width: 18px; height: 18px; flex: 0 0 18px; margin: 1px 0 0; display: grid; place-content: center; border: 2px solid var(--line2); border-radius: 4px; background: transparent; }
 input[type=checkbox]:checked { border-color: var(--accent); background: var(--accent); }
 input[type=checkbox]:checked::before { width: 8px; height: 4px; border: solid var(--accent-ink); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); content: ''; }
-.service-progress { display: grid; gap: 11px; margin: 0; padding: 14px 16px; list-style: none; border-radius: var(--radius-panel); background: var(--card); }
-.progress-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13.5px; }
-.progress-copy { flex: 1 1 auto; }
-.progress-time { color: var(--muted); font-size: 12px; }
-.progress-row.todo .progress-copy { color: var(--muted); }
-.sync-bar { flex: 1 0 100%; width: 100%; height: 8px; appearance: none; border: 0; border-radius: var(--radius-pill); overflow: hidden; background: var(--card2); accent-color: var(--accent); }
-.sync-bar::-webkit-progress-bar { background: var(--card2); }
-.sync-bar::-webkit-progress-value { background: var(--accent); border-radius: var(--radius-pill); transition: width .4s ease; }
-.sync-bar::-moz-progress-bar { background: var(--accent); border-radius: var(--radius-pill); }
-.sync-detail { flex: 1 0 100%; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.4; }
-.progress-status { flex: 0 0 18px; height: 18px; display: grid; place-items: center; border: 2px solid var(--line2); border-radius: 50%; }
-.progress-status svg { width: 12px; height: 12px; }
-.done .progress-status { border: 0; background: var(--accent); color: var(--accent-ink); }
-.fail .progress-status { border: 0; background: var(--error); color: var(--error-ink); }
-.fail .progress-time { color: var(--error); }
-.busy .progress-status { border: 0; color: var(--accent); }
-.busy .progress-status svg { width: 18px; height: 18px; animation: spin 1s linear infinite; }
-.busy .progress-status svg circle, .button-spinner circle { color: var(--line2); }
 .setup-failure { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--error); border-radius: var(--radius-panel); background: var(--error-soft); }
 .setup-failure strong { font-size: 13.5px; font-weight: 700; }
 .setup-failure p { margin: 0; color: var(--body); font-size: 13px; line-height: 1.5; }
@@ -161,3 +138,134 @@ input[type=radio]:checked { background: var(--accent); border-color: var(--accen
 .o-shortcut { display: flex; align-items: center; gap: 10px; color: var(--body); font-size: 13.5px; line-height: 18px; cursor: pointer; }
 .o-shortcut input:checked { background: var(--primary-fill); }
 .o-shortcut input:checked::before { border-color: var(--primary-ink); }
+
+/* The installer screens as the board draws them (rows 1-1 to 1-4). Sizes are the board's measured ones; every colour,
+   radius and font is a token of the app (gui/app/styles.css). */
+:root { --mute: #a7aea7; --mono: ui-monospace, Consolas, monospace; --radius-circle: 50%; --space: 16px; }
+.brand-lockup { top: 28px; gap: 8px; }
+.brand-mark { width: 24px; height: 20px; }
+.brand-name { font-size: 16px; font-weight: 800; letter-spacing: .04em; }
+.step-card { gap: 16px; }
+#step-form, .fields { gap: 16px; }
+.step-heading { gap: 16px; }
+h1 { font-size: 22px; line-height: normal; }
+.progress { gap: 8px; }
+.step-count { color: var(--mute); font-size: 13px; }
+.setup-progress { gap: 16px; }
+.folder-field { display: grid; gap: 8px; min-width: 0; }
+.folder-field > label { color: var(--text); font-size: 13px; font-weight: 700; line-height: 18px; }
+.path-control { display: flex; align-items: stretch; gap: 8px; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.nx-input { flex: 1; min-width: 0; height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border: 1px solid var(--line2); border-radius: var(--radius-control); background: var(--card); color: var(--text); font-size: 14px; }
+.nx-input.bad { border-color: var(--error); }
+.nx-input:focus-within { border-color: var(--accent); }
+.nx-input .o-ic { color: var(--body); }
+.nx-input input { flex: 1; width: 0; min-width: 0; min-height: 0; padding: 0; border: 0; outline: 0; background: transparent; color: var(--text); font-family: var(--mono); font-size: 13px; }
+.o-ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.step-card .button { height: 36px; min-height: 36px; padding: 0 16px; gap: 8px; border-radius: 10px; font-size: 13.5px; font-weight: 700; }
+.step-card .button.plain { height: 40px; min-height: 40px; padding: 0 16px; gap: 8px; font-size: 13.5px; font-weight: 700; color: var(--text); }
+.step-card .button svg { width: 16px; height: 16px; fill: none; }
+.step-card .button.primary[data-permanent-disabled="true"]:disabled { opacity: .5; cursor: not-allowed; }
+/* A message card: the icon, one bold line and, only where the cause needs it, one line under it. */
+.nx-card, .o-state-note, .status-message, .setup-failure, .conflict-card { display: grid; gap: 8px; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--card); color: var(--text); font-size: 16px; min-width: 0; }
+.o-state-note, .status-message, .setup-failure { grid-template-columns: 34px 1fr; align-items: center; gap: 8px; }
+.o-state-note > div, .setup-failure > div { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.status-message > b { min-width: 0; overflow-wrap: anywhere; }
+.o-av { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border-radius: var(--radius-circle); background: var(--card2); color: var(--text); }
+.o-sn1, .status-message > b, .setup-failure strong { margin: 0; color: var(--text); font-size: 16px; font-weight: 700; line-height: normal; }
+.o-sn2, .setup-failure p { margin: 0; color: var(--body); font-size: 13px; font-weight: 400; line-height: normal; }
+.o-state-note[data-kind="older"], .o-state-note[data-kind="invalid"], .status-message, .setup-failure, .conflict-card { border-color: var(--error); }
+.o-state-note[data-kind="older"] .o-av, .o-state-note[data-kind="invalid"] .o-av, .status-message .o-av, .setup-failure .o-av { color: var(--error); }
+.relay-plus-notice { color: var(--mute); font-size: 13px; line-height: normal; }
+/* Boxes of rows: Additionals and the installing list. */
+.nx-box { display: grid; gap: 4px; padding: 4px; border: 1px solid var(--line2); border-radius: var(--radius-control); background: var(--card); }
+.nx-row { position: relative; display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 8px; border-radius: 8px; font-size: 13.5px; line-height: 18px; min-width: 0; color: var(--text); }
+.nx-box > .nx-row + .nx-row { border-top: 1px solid var(--line); border-radius: 0; }
+.nx-row .nx-name { display: grid; gap: 0; min-width: 0; text-align: start; }
+.nx-row .nx-name b { font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-row .nx-name small { color: var(--mute); font-size: 12px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-row .nx-end { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--mute); font-size: 12.5px; white-space: nowrap; }
+.nx-row .o-ic { color: var(--body); }
+.nx-head .nx-name b { font-weight: 700; }
+.nx-group { all: unset; box-sizing: border-box; flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 30px; cursor: pointer; color: var(--text); font-size: 13.5px; line-height: 18px; }
+.nx-group:focus-visible { outline: var(--focus); outline-offset: 3px; }
+.nx-kids { display: grid; gap: 4px; }
+.nx-kids > .nx-row { border-top: 1px solid var(--line); border-radius: 0; padding-left: 40px; }
+.nx-row.is-locked { opacity: .6; }
+.nx-row.is-locked, .nx-row.is-locked * { cursor: not-allowed; }
+/* The checkbox is a real input; the square beside it is what shows. */
+.nx-check { position: absolute; width: 20px; height: 20px; margin: 0; opacity: 0; cursor: pointer; appearance: none; }
+.o-box { width: 20px; height: 20px; flex: none; display: grid; place-items: center; border: 2px solid var(--line2); border-radius: 4px; color: var(--primary-ink); }
+.o-box .o-ic { width: 16px; height: 16px; stroke-width: 2.4; display: none; }
+.nx-check:checked + .o-box, .nx-check:indeterminate + .o-box { border-color: var(--accent); background: var(--primary-fill); }
+.nx-check:checked + .o-box .ic-check, .nx-check:indeterminate + .o-box .ic-minus { display: block; }
+.nx-check:checked:indeterminate + .o-box .ic-check { display: none; }
+.nx-check:focus-visible + .o-box { outline: var(--focus); outline-offset: 3px; }
+.nx-hit { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; cursor: pointer; }
+.nx-info { display: inline-flex; color: var(--mute); }
+.nx-info .o-ic { color: var(--body); }
+.nx-info:focus-visible { outline: var(--focus); outline-offset: 3px; }
+.w-tip { position: absolute; right: 8px; bottom: calc(100% - 4px); z-index: 2; display: none; padding: 4px 8px; border: 1px solid var(--line2); border-radius: 8px; background: var(--card2); color: var(--text); font-size: 12.5px; line-height: 16px; white-space: nowrap; pointer-events: none; }
+.nx-info:hover .w-tip, .nx-info:focus-visible .w-tip, .nx-info.show .w-tip { display: block; }
+.nx-field { display: grid; gap: 8px; }
+.nx-label { color: var(--text); font-size: 13px; font-weight: 700; line-height: 18px; }
+/* Installing: four steps, each done, running, failed or waiting. A step is one grid row: the mark, the name, the seconds; the running
+   step adds its bar and sentence under them. The mark is 20px and its column 18px; the gap makes up the two. */
+.service-progress { margin: 0; list-style: none; }
+.progress-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; column-gap: 10px; align-items: center; min-height: 40px; padding: 4px 8px; border-radius: 8px; font-size: 13.5px; line-height: 18px; min-width: 0; color: var(--text); }
+.service-progress > .progress-row:not(:first-child) { border-top: 1px solid var(--line); border-radius: 0; }
+.progress-row:has(.progress-sync) { grid-template-rows: 40px auto; padding-block: 0; }
+.progress-status { width: 20px; height: 20px; display: grid; place-items: center; border: 2px solid var(--line2); border-radius: var(--radius-circle); background: transparent; }
+.progress-status svg { width: 16px; height: 16px; stroke-width: 2.4; color: var(--body); }
+.progress-row.done .progress-status { border-color: var(--accent); background: var(--primary-fill); }
+.progress-row.fail .progress-status { border-color: var(--error); background: var(--error-soft); color: var(--error); }
+.progress-row.busy .progress-status { border-color: transparent; }
+.progress-copy { font-weight: 400; overflow-wrap: anywhere; }
+.progress-row.todo .progress-copy { color: var(--mute); }
+.progress-time { margin-left: auto; color: var(--mute); font-size: 12.5px; white-space: nowrap; }
+.progress-sync { grid-column: 1 / -1; display: grid; gap: 8px; padding: 0 0 8px; }
+.sync-bar { display: block; width: 100%; height: 8px; border: 0; border-radius: var(--radius-pill); overflow: hidden; background: var(--card2); appearance: none; }
+.sync-bar::-webkit-progress-bar { background: var(--card2); }
+.sync-bar::-webkit-progress-value { background: var(--accent); border-radius: 0; }
+.sync-bar:not([value]) { background: linear-gradient(var(--accent), var(--accent)) left / 20% 100% no-repeat var(--card2); }
+.sync-bar:not([value])::-webkit-progress-bar { background: transparent; }
+.sync-detail { margin: 0; color: var(--mute); font-size: 12.5px; line-height: 17px; }
+/* A file that already exists: the choice is made here, before Continue. */
+.conflict-card legend { float: left; width: 100%; padding: 0; font-family: var(--mono); font-size: 13px; }
+.conflict-card legend + * { clear: both; }
+.conflict-card p { margin: 0; font-size: 16px; font-weight: 700; }
+.o-opts { display: grid; gap: 8px; }
+.conflict-choice { display: flex; align-items: center; gap: 16px; min-height: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); font-size: 16px; cursor: pointer; position: relative; }
+.conflict-choice:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.conflict-choice:focus-within { outline: var(--focus); outline-offset: 3px; }
+input[type=radio] { color: var(--text); width: 20px; height: 20px; flex: 0 0 20px; margin: 0; display: grid; place-content: center; border: 2px solid var(--line2); border-radius: var(--radius-circle); background: transparent; }
+input[type=radio]:checked { border-color: var(--accent); background: transparent; }
+input[type=radio]:checked::before { content: ""; width: 8px; height: 8px; border-radius: var(--radius-circle); background: var(--accent); }
+/* Foot: Back is a text with its arrow, not a button. */
+#back-button.button { height: auto; min-height: 0; padding: 0; gap: 8px; border: 0; background: transparent; color: var(--body); font-size: 13px; font-weight: 400; justify-self: start; }
+#back-button.button:hover:not(:disabled) { background: transparent; color: var(--text); }
+/* Opening: files from OneDrive arriving. */
+.opening { display: grid; justify-items: center; gap: 16px; padding: 24px 0; text-align: center; }
+.opening h2 { margin: 0; font-size: 22px; line-height: normal; }
+.opening p { margin: 0; color: var(--body); }
+.opening .opening-path { color: var(--mute); font-size: 13px; }
+.opening .sync-bar { width: 320px; }
+.opening-spin { width: 32px; height: 32px; box-sizing: border-box; border: 3px solid var(--line2); border-top-color: var(--working); border-radius: var(--radius-circle); animation: spin 1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .opening-spin, .nx-spin { animation: none; } }
+.nx-chevron { display: inline-flex; }
+.description { color: var(--body); font-size: 16px; line-height: normal; }
+.actions { margin-top: 12px; }
+.step-card[data-screen="additionals"] .actions, .step-card[data-screen="opening"] .actions { margin-top: 16px; }
+.step-card[data-screen="installing"] .setup-progress, .step-card[data-screen="opening"] .setup-progress, .step-card[data-screen="opening"] .step-heading { display: none; }
+.step-card[data-screen="installing"] .actions:has(#continue-button[hidden]) { display: none; }
+.folder-field > label, .nx-label { display: block; }
+.nx-input { font-family: var(--mono); }
+.step-card .button:disabled { opacity: 1; }
+.step-card .button.primary[data-permanent-disabled="true"]:disabled { background: transparent; border-color: var(--line2); color: var(--mute); opacity: .5; }
+.spin-box { display: grid; place-items: center; width: 16px; height: 16px; flex: none; }
+.nx-spin { width: 12px; height: 12px; flex: none; box-sizing: border-box; border: 2px solid var(--line2); border-top-color: var(--working); border-radius: var(--radius-circle); animation: spin 1s linear infinite; }
+.step-card .button.plain:disabled { color: var(--mute); }
+/* A program that could not be installed: Continue and Retry sit together on the right (board 1-4h). */
+.step-card[data-programs="failed"] .actions { justify-content: flex-end; gap: 8px; }
+.step-card[data-programs="failed"] #continue-button { margin-left: 0; }
+.step-card[data-programs="failed"] #back-button.button { height: 36px; padding: 0 16px; border: 1px solid var(--line2); color: var(--text); font-size: 13.5px; font-weight: 700; justify-self: auto; }
+.step-card[data-programs="failed"] #back-button.button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }

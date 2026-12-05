@@ -49,3 +49,16 @@ test('a cluster agent sends its role name and description only for a custom role
   await ops.createClusterAgent(api,id,{...base,role:'custom',roleName:'Changed',roleDescription:'Changed'},retained);
   assert.equal(calls[1].key,calls[2].key);assert.deepEqual(calls[1].body,calls[2].body);
 });
+test('account offers are read and answered through the exact settings routes, and a retry keeps the first answer',async()=>{
+  const{api,calls}=fixture([200,200,200,503,200]);
+  await ops.getAccountOffers(api);
+  await ops.answerAccountOffer(api,'confirm',{client:'codex',home:'C:/Users/me/.codex-work',label:'work',extra:true});
+  await ops.answerAccountOffer(api,'skip',{client:'claude',home:'C:/Users/me/.claude-old',label:'ignored'});
+  assert.deepEqual(calls[0],{path:'/api/v1/settings/accounts',query:{},method:'GET',body:null,key:calls[0].key});
+  assert.equal(calls[1].path,'/api/v1/settings/accounts/confirm');assert.deepEqual(calls[1].body,{client:'codex',home:'C:/Users/me/.codex-work',label:'work'});
+  assert.equal(calls[2].path,'/api/v1/settings/accounts/skip');assert.deepEqual(calls[2].body,{client:'claude',home:'C:/Users/me/.claude-old'});
+  let retained;try{await ops.answerAccountOffer(api,'confirm',{client:'codex',home:'C:/Users/me/.codex-work',label:'work'});}catch(error){retained=error.operation;}
+  assert.ok(retained);await ops.answerAccountOffer(api,'confirm',{client:'codex',home:'changed',label:'changed'},retained);
+  assert.equal(calls[2].key!==calls[3].key,true);assert.equal(calls[3].key,calls[4].key);assert.deepEqual(calls[3].body,calls[4].body);
+  assert.throws(()=>ops.answerAccountOffer(api,'remove',{}),/Unknown account answer/);
+});

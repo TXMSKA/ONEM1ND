@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile, rmdir, stat, unlink } from 'node:fs/promises';
+import { readRequiredDurableFile, readDurableFile, lstatDurableFile, listDurableDirectory } from './relan/durable-files.mjs';
+import { lstat, readdir, readFile, readlink, rmdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { discoverContent, loadAdapters, resolveAdapterPaths } from './discovery.mjs';
 import {
@@ -8,7 +9,9 @@ import {
   machineReportPath,
   parseFrontmatter,
   readMachineRecord,
+  readTextIfPresent,
   readPeerManagedFiles,
+  removeFileIfHash,
   removeSymbolicLink,
   restoreSymbolicLink,
   serializeFrontmatter,
@@ -125,14 +128,14 @@ export async function installAgentAssets({
   if (previewOnly || unresolved.length > 0) return result;
 
   const applied = await applyInstallPlan(plan, conflictChoices);
-  record.managedFiles = { ...record.managedFiles, ...applied.managedFiles };
-  for (const filePath of plan.retired) delete record.managedFiles[filePath];
+  const managedFiles = { ...record.managedFiles, ...applied.managedFiles };
+  for (const filePath of plan.retired) delete managedFiles[filePath];
   for (const conflict of plan.conflicts) {
-    if (conflictChoices[conflict.path] === 'keep') delete record.managedFiles[conflict.path];
+    if (conflictChoices[conflict.path] === 'keep') delete managedFiles[conflict.path];
   }
-  for (const item of applied.omitted) delete record.managedFiles[item.path];
-  delete record.managedFiles[machinePath];
-  await writeMachineRecord(mindPath, hostname, record);
+  for (const item of applied.omitted) delete managedFiles[item.path];
+  delete managedFiles[machinePath];
+  await writeMachineRecord(mindPath, hostname, { ...record, managedFiles }, { previous: record });
   const report = {
     action: 'evolve',
     written: applied.files.length,
@@ -216,8 +219,7 @@ export async function planAgentAssets({
   const warnings = [...sourceAssets.warnings];
   const linkComponents = [];
   const agentFiles = new Map();
-  const contentSettings = await readFile(path.join(mindPath, 'user', 'gui', 'content.json'), 'utf8')
-    .catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  const contentSettings = await readTextIfPresent(path.join(mindPath, 'user', 'gui', 'content.json'));
 
   for (const selected of agents ?? []) {
     const agentName = typeof selected === 'string' ? selected : selected.name;
@@ -492,8 +494,7 @@ export async function planManagedFileRemovals(plan, { managedFiles, mindPath, sk
     const cleanupRoot = skillsRoots.find((skillsRoot) => relativeChild(skillsRoot, filePath));
     removals.push({ path: filePath, root, recordedHashes, cleanupRoot });
   }
-  const sharedContent = await readFile(path.join(mindPath, 'user', 'gui', 'content.json'), 'utf8')
-    .catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  const sharedContent = await readTextIfPresent(path.join(mindPath, 'user', 'gui', 'content.json'));
   return { ...plan, retired, removals, kept,
     ...(sharedContent !== null && removals.some(item => skillsRoots.some(root => relativeChild(root, item.path))) ? { requiresReview: true } : {}) };
 }
@@ -519,7 +520,7 @@ export async function prepareSetupAgentAssets(options) {
 async function sharedContentExclusions(mindPath, excluded, kitPath) {
   if (!mindPath) return excluded;
   const file = path.join(mindPath, 'user', 'gui', 'content.json');
-  const source = await readFile(file, 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  const source = await readTextIfPresent(file);
   if (source === null) return excluded;
   const settings = JSON.parse(source);
   if (settings.format !== 'hivem1nd-content-settings-v1' || !Array.isArray(settings.includedFeatures) || !Array.isArray(settings.includedKnowledge)) throw new Error('The shared Content selection is not valid.'); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -587,39 +588,35 @@ export async function applyInstallPlan(plan, conflictChoices = {}) {
     .filter((item) => item.linkComponent && omittedComponents.has(item.linkComponent))
     .map((item) => ({ path: item.path, component: item.linkComponent }));
   const removedLinks = [];
-  // The links go first: every file behind one is planned as a creation at a path that only
-  // becomes writable once the link is gone.
-  for (const conflict of linkConflicts) {
-    if (omittedComponents.has(conflict.path)) continue;
-    const removed = await removeSymbolicLink(conflict.root ?? path.dirname(conflict.path), conflict.path);
-    if (removed) removedLinks.push(removed);
-  }
-
   const currentByPath = new Map();
-  for (const item of plan.items) {
-    if (item.linkComponent && omittedComponents.has(item.linkComponent)) continue;
-    if (!currentByPath.has(item.path)) {
-      currentByPath.set(item.path, await currentSnapshot(item.path, true));
-    }
-    const snapshot = currentByPath.get(item.path);
-    if (snapshot.hash !== item.currentHash || snapshot.kind !== item.currentKind) {
-      throw new Error(`File changed after preview: ${item.path}`);
-    }
-  }
-
   const files = [];
   const managedFiles = {};
   const written = [];
   const deleted = [];
   const kept = [...(plan.kept ?? [])];
   try {
+    // The paths behind reviewed links become writable only after the links are gone.
+    for (const conflict of linkConflicts) {
+      if (omittedComponents.has(conflict.path)) continue;
+      const removed = await removeSymbolicLink(conflict.root ?? path.dirname(conflict.path), conflict.path, conflict.target);
+      if (removed) removedLinks.push(removed);
+    }
+    for (const item of plan.items) {
+      if (item.linkComponent && omittedComponents.has(item.linkComponent)) continue;
+      const snapshot = await currentSnapshot(item.path, true);
+      if (snapshot.hash !== item.currentHash || snapshot.kind !== item.currentKind) {
+        throw new Error(`File changed after preview: ${item.path}`);
+      }
+      currentByPath.set(item.path, snapshot);
+    }
     for (const item of plan.items) {
       if (item.linkComponent && omittedComponents.has(item.linkComponent)) continue;
       const conflict = (plan.conflicts ?? []).find((candidate) => candidate.path === item.path && candidate.link !== true);
       const choice = conflict ? selected.get(item.path) ?? conflict.selection : null;
       if (choice === 'keep') continue;
       if (item.action !== 'unchanged') {
-        await atomicWriteFile(item.path, item.content, { root: item.root });
+        await atomicWriteFile(item.path, item.content, { root: item.root, overwrite: item.currentKind !== 'missing',
+          expectedHash: item.currentHash ?? undefined });
         written.push({ item, snapshot: currentByPath.get(item.path) });
         files.push(item.path);
       }
@@ -635,11 +632,10 @@ export async function applyInstallPlan(plan, conflictChoices = {}) {
       }
       const snapshot = await currentSnapshot(item.path, true);
       if (snapshot.kind === 'missing') continue;
-      if (!matchesRecord(snapshot, item.recordedHashes)) {
+      if (!matchesRecord(snapshot, item.recordedHashes) || !await removeFileIfHash(item.path, snapshot.hash)) {
         kept.push({ path: item.path, reason: 'The ONEM1ND-managed file was modified after installation.' });
         continue;
       }
-      await unlink(item.path);
       deleted.push({ item, snapshot });
     }
     for (const { item } of deleted) {
@@ -737,6 +733,7 @@ export function registerLinkConflicts(plan, language = 'en') {
       selection: 'replace',
       link: true,
       root: component.root,
+      target: component.target,
     }));
   return { ...plan, conflicts: [...plan.conflicts, ...conflicts] };
 }
@@ -762,11 +759,11 @@ export async function listInstallableAssets(roots, excludedNames = new Set(), re
     // Imported packages retain separate ownership even after removal leaves
     // foreign edits behind; those bytes must never become global client assets.
     const directory = path.join(root.path, 'additions');
-    for (const name of await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+    for (const name of await listDurableDirectory(directory)) {
       if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
-      const file = path.join(directory, name), info = await lstat(file);
-      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new Error('Imported Content ownership is unavailable.');
-      const imported = JSON.parse(await readFile(file));
+      const file = path.join(directory, name), info = await lstatDurableFile(file);
+      if (!info?.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new Error('Imported Content ownership is unavailable.');
+      const imported = JSON.parse(await readRequiredDurableFile(file));
       if (imported.format !== 'hivem1nd-addition-v1') throw new Error('Imported Content ownership is invalid.'); // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
       if (imported.kind === 'skill') scoped.add(`feature:${imported.name}`);
       if (imported.kind === 'docs') scoped.add(`knowledge:${imported.name}`);
@@ -897,7 +894,7 @@ async function planRuleFile(adapter, destination, root, line, managedFiles, agen
       : `${line}\n${withoutRule}`;
     const item = plannedItem(destination, merged, root, 'rule', MISSING_SNAPSHOT, 'create', false, agentName, owner);
     item.linkComponent = symlinkAncestor;
-    linkComponents.push({ path: symlinkAncestor, root: path.resolve(root) });
+    linkComponents.push({ path: symlinkAncestor, root: path.resolve(root), target: await readlink(symlinkAncestor) });
     return { item, conflict: null };
   }
   if (unsafeReason) {
@@ -1008,7 +1005,7 @@ async function addPlannedFile({
     const item = plannedItem(destination, content, root, kind, MISSING_SNAPSHOT, 'create', owned, agentName, owner);
     item.linkComponent = symlinkAncestor;
     items.push(item);
-    linkComponents.push({ path: symlinkAncestor, root: path.resolve(root) });
+    linkComponents.push({ path: symlinkAncestor, root: path.resolve(root), target: await readlink(symlinkAncestor) });
     return;
   }
   const snapshot = await currentSnapshot(destination);
@@ -1091,21 +1088,18 @@ function deduplicateConflicts(conflicts) {
 }
 
 async function currentSnapshot(filePath, includeContent = false) {
-  try {
-    const state = await lstat(filePath);
-    if (state.isSymbolicLink()) return { kind: 'symlink', hash: null, content: null };
-    if (!state.isFile()) return { kind: 'other', hash: null, content: null };
-    const content = await readFile(filePath);
-    return {
-      kind: 'file',
-      hash: hashContent(content),
-      forms: hashLineEndingForms(content),
-      content: includeContent ? content : null,
-    };
-  } catch (error) {
-    if (error?.code === 'ENOENT') return { kind: 'missing', hash: null, content: null };
-    throw error;
-  }
+  const state = await lstatDurableFile(filePath);
+  if (!state) return { ...MISSING_SNAPSHOT };
+  if (state.isSymbolicLink()) return { kind: 'symlink', hash: null, content: null };
+  if (!state.isFile()) return { kind: 'other', hash: null, content: null };
+  const content = await readDurableFile(filePath);
+  if (content === null) return { ...MISSING_SNAPSHOT };
+  return {
+    kind: 'file',
+    hash: hashContent(content),
+    forms: hashLineEndingForms(content),
+    content: includeContent ? content : null,
+  };
 }
 
 function sameContent(snapshot, content) {
@@ -1121,8 +1115,9 @@ function matchesRecord(snapshot, recordedHashes) {
     && (snapshot.hash === recorded || snapshot.forms?.lf === recorded || snapshot.forms?.crlf === recorded));
 }
 
-// Modules the service imports from the kit; they import files outside their folder, so a skill copy cannot load them.
-const KIT_ONLY_FEATURE_FILES = { void: new Set(['comments.mjs', 'text.mjs']) };
+// Files only the service uses from the kit, never a skill copy: Void's modules import files outside their folder, so a
+// skill copy cannot load them, and the widget kit is read by the service when it serves a widget frame.
+const KIT_ONLY_FEATURE_FILES = { void: new Set(['comments.mjs', 'text.mjs']), widgets: new Set(['widget.css', 'widget.js']) };
 
 async function readFeatureDirectory(directory, fallbackName) {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -1238,12 +1233,12 @@ async function removeEmptyDirectory(directory) {
 async function restoreWrittenFiles(written, errors) {
   for (const { item, snapshot } of [...written].reverse()) {
     try {
-      const current = await currentSnapshot(item.path);
-      if (current.kind !== 'file' || current.hash !== hashContent(item.content)) {
-        throw new Error(`Cannot safely restore a file that changed during rollback: ${item.path}`);
-      }
-      if (snapshot.kind === 'missing') await unlink(item.path);
-      else await atomicWriteFile(item.path, snapshot.content, { root: item.root });
+      const expectedHash = hashContent(item.content);
+      if (snapshot.kind === 'missing') {
+        if (!await removeFileIfHash(item.path, expectedHash)) {
+          throw new Error(`Cannot safely restore a file that changed during rollback: ${item.path}`);
+        }
+      } else await atomicWriteFile(item.path, snapshot.content, { root: item.root, expectedHash });
     } catch (error) {
       errors.push(error);
     }

@@ -1,10 +1,11 @@
 import path from 'node:path';
+import { durableFileFailure } from '../relan/durable-files.mjs';
 import { CoreError, canonicalJson, hashBytes } from '../service/identity.mjs';
 import { readBytes } from '../service/store.mjs';
 import { chargeMetadata, claimLimitNotice, limitsFor, reservePublication, retryAtFor, SYNC_BYTES_MAX, MESSAGE_MAX } from './limits.mjs';
 import { countLogicalMessages, decodePack, encodePack, MAX_AGGREGATE_BYTES, MAX_INDEX_ITEMS, packFileName, resolveDependencies, validateHead } from './pack.mjs';
 import { listMachineNames, prepareServiceBeat, publishBeat, publishPack, readHead, readOriginPack, writeDurable } from './origin.mjs';
-import { ackPublished, clearSyncFailure, listStaged, readStagedObject, recordSyncFailure } from './store.mjs';
+import { ackPublished, clearSyncFailure, listStaged, publicationIssuesPath, readStagedObject, recordSyncFailure } from './store.mjs';
 
 // A pack of a large first publication takes the event loop for a while: after this many milliseconds of work the pulse
 // lets the service answer the requests that are waiting before it goes on.
@@ -31,14 +32,19 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
   const packIndex = new Map();
   let timer = null;
   let flushing = null;
+  // The changes the running flush took. A change queued after they were taken is not in that flush (F3b).
+  let flushingBatch = null;
   let holdUntil = null;
   // Staged changes the last pack left over although nothing but its own size kept them out: they follow at once.
   let backlog = false;
+  // A committed message asks to go out at once: the next flush is due now unless the window has slowed or paused publication.
+  let prompt = false;
   let closed = false;
   let scheduleToken = 0;
   let finishedJournal = null;
   let activeIds = [];
   const skipped = new Set();
+  const conflictTransactions = new Set();
 
   function clearTimer() {
     if (timer !== null) clearTimeout(timer);
@@ -52,7 +58,7 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
     if (await origin.publicationBlocked?.()) return;
     const limits = await currentLimits();
     if (token !== scheduleToken || closed) return;
-    const due = backlog && limits.state === 'normal' ? now() : nextDue(now(), first, last, limits);
+    const due = (backlog || prompt) && limits.state === 'normal' ? now() : nextDue(now(), first, last, limits);
     if (due === null || !Number.isFinite(due)) return;
     timer = setTimeout(backgroundFlush, Math.max(0, due - now()));
   }
@@ -81,9 +87,10 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
     return Promise.resolve().then(() => flush()).catch(retryTimer);
   }
 
-  function changed(ids = []) {
+  function changed(ids = [], { prompt: urgent = false } = {}) {
     const fresh = [...ids].filter((id) => typeof id === 'string' && !skipped.has(id) && !pending.includes(id));
-    if (fresh.length === 0) return Promise.resolve({ scheduled: false });
+    if (urgent && pending.length + fresh.length > 0) prompt = true;
+    if (fresh.length === 0) return urgent && prompt && !flushing && !closed ? arm().then(() => ({ scheduled: true })) : Promise.resolve({ scheduled: false });
     const time = now();
     if (first === null) first = time;
     last = time;
@@ -93,27 +100,38 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
   }
 
   function flush(recoveryOnly = false) {
-    if (flushing) return flushing;
+    if (flushing) {
+      // A caller's flush means everything staged before the call is published: a change queued after the running flush took its
+      // changes waits for it and goes out in one more flush.
+      const after = flushingBatch !== null && pending.some((id) => !flushingBatch.has(id));
+      if (!after || recoveryOnly) return flushing;
+      const again = () => flush();
+      return flushing.then(again, again);
+    }
     if (closed && sync.domain) return Promise.resolve({ published: false, pending: pending.length, closed: true });
     const queuedIds = [...pending];
     activeIds = [];
+    flushingBatch = recoveryOnly ? new Set() : null;
     const attempt = (recoveryOnly ? finishJournal() : run()).catch(async (error) => {
-      if (!sync.domain) throw error;
+      if (!sync.domain && !durableFileFailure(error)) throw error;
       // Keep the known durable work even if quarantine, listing, or failure-record I/O also fails.
       pending = [...new Set([...pending, ...queuedIds, ...activeIds])].filter((id) => !skipped.has(id));
       if (pending.length > 0 && first === null) first = last = now();
       holdUntil = now() + retryDelayMs;
+      if (durableFileFailure(error)) throw error;
       if (nonRetryable(error) && activeIds.length > 0) await quarantine(error, activeIds);
       pending = (await listStaged(sync)).map((change) => change.id).filter((id) => !skipped.has(id));
       await failOnce(error);
       return { published: false, packs: 0, error: error.code, ids: [] };
     }).finally(() => {
       flushing = null;
+      flushingBatch = null;
       if (!closed && pending.length > 0) return arm();
       return null;
     });
     flushing = sync.domain ? attempt.catch((error) => {
       retryTimer(error);
+      if (durableFileFailure(error)) throw error;
       return { published: false, packs: 0, error: error?.code, ids: [] };
     }) : attempt;
     return flushing;
@@ -125,16 +143,19 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
     clearTimer();
     holdUntil = null;
     backlog = false;
+    prompt = false;
     if (!ready()) return { published: false, packs: 0, ids: [], issues: [], waitingForKey: true };
     if (await origin.publicationBlocked?.()) return { published: false, packs: 0, ids: [], pending: true, quarantined: true };
     await loadSkipped();
     const recovered = await finishJournal();
     const batch = new Set(pending);
+    flushingBatch = batch;
     pending = [];
-    const staged = (await listStaged(sync)).filter((change) => batch.has(change.id) && !skipped.has(change.id));
+    const staged = (await listStaged(sync)).filter((change) => batch.has(change.id) && !isSkipped(change));
     staged.sort((left, right) => left.at.localeCompare(right.at) || left.id.localeCompare(right.id));
     if (staged.length === 0) {
       if (pending.length === 0) { first = null; last = null; }
+      if (recovered.conflict && !recovered.ids.length) throw recovered.conflict;
       return { published: recovered.published, packs: recovered.published ? 1 : 0, ids: recovered.ids, issues: [] };
     }
     // The objects of a group are read when the group is looked at, not all at once: a first publication of a large M1ND
@@ -237,6 +258,7 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
       });
       await sendPack(packed.body);
     } catch (error) {
+      if (durableFileFailure(error)) throw error;
       if (sync.domain && nonRetryable(error)) await quarantine(error, activeIds);
       pending = [...chosen.flat().map((change) => change.id), ...deferred.flat().map((change) => change.id), ...pending].filter((id) => !skipped.has(id));
       // A full window names the moment it frees room: retrying every 2 seconds until then packed the same objects again.
@@ -246,8 +268,9 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
       return { published: false, packs: 0, error: error.code, ids: [], issues: issues.flat().map((change) => change.id) };
     }
     activeIds = [];
-    const ids = chosen.flat().map((change) => change.id);
-    await ackPublished(sync, ids);
+    const publishedChanges = chosen.flat();
+    const ids = publishedChanges.map((change) => change.id);
+    const acknowledgment = await acknowledge(publishedChanges, ids);
     finishedJournal = packed.hash;
     await clearSyncFailure(sync);
     if (deferred.length > 0) pending = [...deferred.flat().map((change) => change.id), ...pending];
@@ -264,12 +287,13 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
       first = now();
       last = now();
     }
+    if (acknowledgment.conflict && !acknowledgment.ids.length && !pending.length) throw acknowledgment.conflict;
     return { published: true, packs: 1, ids, issues: issues.flat().map((change) => change.id) };
   }
 
   async function resume() {
-    if (origin.recoverOnResume) await flush(true);
     await loadSkipped();
+    if (origin.recoverOnResume) await flush(true);
     const staged = await listStaged(sync);
     const result = await changed(staged.map((change) => change.id));
     await arm();
@@ -336,6 +360,7 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
         published = validateHead(current, { machine });
         await origin.clearQuarantineInput?.({ machine, sequence: null, digest: 'head' });
       } catch (error) {
+        if (durableFileFailure(error)) throw error;
         if (sync.domain ? nonRetryable(error) : error instanceof CoreError || error?.retryable === false) {
           await origin.quarantineInput?.(error, { machine, sequence: null, digest: 'head' });
           continue;
@@ -370,6 +395,7 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
           for (const hash of hashes) committed.set(hash, { hash, machine, sequence: entry.sequence, packHash: entry.hash });
           if (committed.size === objects.size) return committed;
         } catch (error) {
+          if (durableFileFailure(error)) throw error;
           if (sync.domain ? !nonRetryable(error) : !(error instanceof CoreError) && error?.retryable !== false) throw error;
           await origin.quarantineInput?.(error, { machine, sequence: entry.sequence, digest: entry.hash });
         }
@@ -417,10 +443,37 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
     if (journal.ackScope) sync.ackScope = journal.ackScope;
     const live = new Set((await listStaged(sync)).map((change) => change.id));
     const ids = decoded.changes.map((change) => change.id).filter((id) => live.has(id));
-    if (ids.length > 0) await ackPublished(sync, ids);
+    const acknowledgment = await acknowledge(decoded.changes, ids);
     pending = pending.filter((id) => !ids.includes(id));
     if (journal.phase === 'committed' || published) finishedJournal = journal.packHash;
-    return { ids, published };
+    return { ...acknowledgment, published };
+  }
+
+  function isSkipped(change) {
+    return skipped.has(change.id) || conflictTransactions.has(change.transactionId);
+  }
+
+  async function acknowledge(changes, ids) {
+    let remaining = ids.filter(id => !skipped.has(id));
+    let conflict;
+    while (remaining.length) {
+      try {
+        await ackPublished(sync, remaining, changes);
+        break;
+      } catch (error) {
+        const id = error.details?.id;
+        if (error.code !== 'revision_conflict' || !remaining.includes(id)) throw error;
+        conflict = error;
+        // A restore can attach the colliding ID to a different staged transaction.
+        const staged = await listStaged(sync);
+        const transactions = new Set([changes.find(row => row.id === id)?.transactionId,
+          staged.find(row => row.id === id)?.transactionId].filter(Boolean));
+        const affected = [...new Set([...changes, ...staged].filter(row => row.id === id || transactions.has(row.transactionId)).map(row => row.id))];
+        await rememberIssues(affected, { id, transactions });
+        remaining = remaining.filter(other => !skipped.has(other));
+      }
+    }
+    return { ids: remaining, conflict };
   }
 
   // When the next group may go out. The ledger names the moment its window frees enough room. It names none when the group
@@ -458,23 +511,26 @@ export function createPulse({ sync, origin, ledger, now, setTimeout, clearTimeou
   }
 
   async function loadSkipped() {
-    const bytes = await readBytes(sync.store, issuesPath());
+    const bytes = await readBytes(sync.store, publicationIssuesPath(sync));
     if (!bytes) return;
     const parsed = JSON.parse(bytes.toString('utf8'));
     for (const id of parsed.ids ?? []) skipped.add(id);
+    for (const transaction of parsed.conflictTransactions ?? []) conflictTransactions.add(transaction);
   }
 
-  async function rememberIssues(ids) {
-    const existing = await readBytes(sync.store, issuesPath());
-    const prior = existing ? JSON.parse(existing.toString('utf8')).ids ?? [] : [];
-    const record = { format: 'hivem1nd-sync-issues-v1', ids: [...new Set([...prior, ...ids])] }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
-    await writeDurable(sync.store, issuesPath(), Buffer.from(`${canonicalJson(record)}\n`, 'utf8'), [sync.paths.localDirectory, sync.store.confineRoot]);
+  async function rememberIssues(ids, conflict) {
+    const file = publicationIssuesPath(sync);
+    const existing = await readBytes(sync.store, file);
+    const record = existing ? JSON.parse(existing.toString('utf8')) : { format: 'hivem1nd-sync-issues-v1' };
+    record.ids = [...new Set([...(record.ids ?? []), ...ids])];
+    if (conflict) {
+      record.revisionConflicts = [...new Set([...(record.revisionConflicts ?? []), conflict.id])];
+      record.conflictTransactions = [...new Set([...(record.conflictTransactions ?? []), ...conflict.transactions])];
+    }
+    await writeDurable(sync.store, file, Buffer.from(`${canonicalJson(record)}\n`, 'utf8'), [sync.paths.localDirectory, sync.store.confineRoot]);
+    for (const transaction of conflict?.transactions ?? []) conflictTransactions.add(transaction);
     for (const id of ids) skipped.add(id);
     pending = pending.filter((id) => !skipped.has(id));
-  }
-
-  function issuesPath() {
-    return path.join(sync.paths.localDirectory, 'outgoing', 'issues.json');
   }
 
   async function failOnce(error) {

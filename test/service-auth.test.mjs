@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { exchange, openHome } from '../engine/service/home.mjs';
+import { openHome } from '../engine/service/home.mjs';
 import { composeCore, startService, stopService, writeBeat } from '../engine/service/service.mjs';
 import { CoreError, canonicalJson, hashText } from '../engine/service/identity.mjs';
 import { revisionOf } from '../engine/service/store.mjs';
@@ -18,7 +18,9 @@ import { legacyTreeInventory } from '../engine/legacy-copy.mjs';
 import { authorize, checkHost, checkLimits, checkOrigin, checkPeer, createAclRunner, createCredentialStore, createSecuritySink, protectBootstrapFiles, protectLocalFile, safeError, SECURITY_ALERT_THRESHOLD, SECURITY_FAILURE_LIMIT, SECURITY_FAILURE_WINDOW_MS, stubAclRunner } from '../engine/service/security.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 
-const PHONE_FORBIDDEN = ['unit.create', 'chat.manage', 'layout.write', 'settings.write', 'home.manage', 'grant.revoke', 'session.start', 'session.stop', 'task.undo', 'editor.write', 'comment.write', 'asset.write', 'proposal.answer', 'watch', 'viewer.write'];
+// A paired phone stops and resumes a session since B21e (approved board row 15, frames 15.26 and 15.27; engine/service/security.mjs:12),
+// so session.start and session.stop left this list; a first prompt or a task stays refused on the phone (test/service-devices.test.mjs:221, :302).
+const PHONE_FORBIDDEN = ['unit.create', 'chat.manage', 'layout.write', 'settings.write', 'home.manage', 'grant.revoke', 'task.undo', 'editor.write', 'comment.write', 'asset.write', 'proposal.answer', 'watch', 'viewer.write'];
 const LOOPBACK = { kind: 'loopback', address: '127.0.0.1', port: 8765 };
 
 test('phone standing and push answers fail before receipt creation or replay, with no grant or notice changes', async t => {
@@ -126,6 +128,7 @@ test('audiences, peers and limits fail closed without leaking secrets', async (t
   for (const operation of PHONE_FORBIDDEN) {
     await assert.rejects(async () => authorize(phone, operation), (error) => error.code === 'phone_read_only');
   }
+  for (const operation of ['session.stop', 'session.start']) assert.equal(authorize(phone, operation).allowed, true);
   assert.equal(authorize(phone, 'task.accept', { reviewable: true }).allowed, true);
   await assert.rejects(async () => authorize(phone, 'task.accept', { reviewable: false }), (error) => error.status === 403);
   await assert.rejects(async () => authorize(agent, 'approval.answer'), (error) => error.status === 403);
@@ -232,7 +235,7 @@ test('a phone token is rejected for a desktop write on the real listener', async
   const fixture = await makeCoreFixture();
   let core;
   t.after(async () => { await core?.http.close(); await dispose(fixture); });
-  core = await composeCore({ store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now });
+  core = await composeCore({ store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now, env: fixture.env });
   const phone = core.credentials.issue({ audience: 'phone', expiresAt: new Date(fixture.clock.now + 60_000).toISOString() });
   const status = await new Promise((resolve, reject) => {
     const payload = Buffer.from('{"language":"es"}');
@@ -265,7 +268,8 @@ test('a phone token is rejected for a desktop write on the real listener', async
     bus: { emit() {} },
   };
   const grant = await openHome(home, {});
-  await assert.rejects(() => exchange(home, { key: `${grant.key}no` }, '10.0.0.8'), (error) => error.code === 'invalid_home_key');
+  // Home access holds no key to guess; a phone is let in only through the approved pairing (B21e).
+  for (const field of ['key', 'shortCode', 'links']) assert.equal(Object.hasOwn(grant, field), false, field);
   await closeQuiet(home);
 });
 
@@ -282,6 +286,7 @@ test('local login requires the protected bootstrap secret and binds only the vie
   });
   started = await startService({
     store: fixture.store,
+    env: fixture.env,
     paths: fixture.paths,
     now: () => fixture.clock.now,
     userKey: 'auth-user',
@@ -409,6 +414,7 @@ test('security events keep a bounded trail without secrets', async (t) => {
   const core = await composeCore({
     store: fixture.store,
     paths: fixture.paths,
+    env: fixture.env,
     now: () => fixture.clock.now,
     projects: [],
   });
@@ -477,6 +483,7 @@ test('forged bearers share the peer limit and idle buckets expire', async (t) =>
   const core = await composeCore({
     store: fixture.store,
     paths: fixture.paths,
+    env: fixture.env,
     now: () => fixture.clock.now,
     projects: [],
   });
@@ -556,7 +563,7 @@ async function closeQuiet(home) {
 
 test('ending a watch, logging out and opening the event stream refuse unknown fields', async (t) => {
   const fixture = await makeCoreFixture();
-  const core = await composeCore({ store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now, projects: [] });
+  const core = await composeCore({ store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now, projects: [], env: fixture.env });
   t.after(async () => { await core.http.close(); await dispose(fixture); });
   clearInterval(core.runtime.beatTimer); core.runtime.beatTimer = null;
   const port = core.http.port;

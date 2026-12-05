@@ -5,6 +5,8 @@ import { formatWhen } from "./i18n.mjs";
 import { displayName, hierarchyIcon, readableIdentity, unitDisplayName, upperFirst } from './hierarchy.mjs';
 import { roleLabel, startText } from './start-copy.mjs';
 import { addText } from './add-view.mjs';
+import { askFrame, askText, reviewBody } from './ask-card.mjs';
+import { sessionText } from './session-copy.mjs';
 
 // "Starts fresh every session" is only true of an Overseer that holds nothing: a unit with sessions, unread messages or a
 // recorded state keeps what it has, so it does not say so.
@@ -83,7 +85,7 @@ export function renderClusterDetails(document, model, actions = {}) {
     if (git.remote) parts.push(element(document, 'code', { class: 'cluster-remote', text: git.remote }));
     parts.push(element(document, 'p', { class: 'cluster-dirty', text: t(git.dirtyCount === 1 ? 'changedOne' : 'changedMany', { count: git.dirtyCount }) }));
     if (git.lastCommit) parts.push(element(document, 'p', { class: 'start-hint', text: [git.lastCommit.subject, formatWhen(model.language, git.lastCommit.at)].join(' · ') }));
-    parts.push(element(document, 'div', { class: 'action-row' }, action('changes', 'cluster-changes', actions.onChanges), action('openEditor', 'cluster-open-editor', actions.onEditor)));
+    parts.push(element(document, 'div', { class: 'action-row' }, action('changes', 'cluster-changes', actions.onChanges), action('editorAction', 'cluster-open-editor', actions.onEditor)));
   } else if (kind === 'none') parts.push(element(document, 'p', { class: 'start-hint', text: t('noLinkBody') }), action('linkFolder', 'link-folder', actions.onLink));
   if (model.error) parts.push(element(document, 'p', { role: 'alert', text: model.error }));
   card('cluster', ...parts);
@@ -238,27 +240,54 @@ export function renderGrants(document, grants, t, onRevoke, busyId = null) {
   return block;
 }
 
-export function renderApproval(document, approval, t, onAnswer, busy = false, allowAlways = true) {
-  const block = element(document, "section", { class: "card", "data-approval": approval.id, "data-approval-state": approval.state });
-  block.append(element(document, "p", { text: approval.action === 'session.open' ? `${t('sessionOpenAsk')}: ${approval.pattern.client} CLI · ${approval.pattern.machine}` : approval.display ?? approval.action ?? approval.id }));
+// What each ask is called on its card. An action the card does not know reads as a plain permission request.
+const PERMISSION_TITLES = Object.freeze({ "process.run": "permissionRunCommand", "file.write": "permissionWrite", "network.request": "permissionNetwork", "session.open": "permissionSession",
+  "git.commit": "permissionCommit", "git.push": "permissionPush", "plan.message.extend": "permissionExtend" });
+const APPROVAL_STATUS = Object.freeze({ approved: "approved", denied: "denied", cancelled: "approvalCancelled", expired: "approvalExpired", answering: "answerQueued" });
+
+// The line under the title of a Git ask (board 5-1d, 5-1e): what the service can tell, never a count it does not hold. A purpose the ask carries is used as it is;
+// a commit says where it is made and a push where it goes (the first argument after push that is not a flag).
+export function permissionPurpose(language, approval) {
+  if (typeof approval.purpose === 'string' && approval.purpose.trim()) return approval.purpose.trim();
+  const pattern = approval.pattern ?? {};
+  if (approval.action === 'git.commit' && pattern.repository) return startText(language, 'permissionPurposeCommit', { repository: pattern.repository });
+  if (approval.action === 'git.push') {
+    const args = Array.isArray(pattern.args) ? pattern.args : [], remote = args.slice(args.indexOf('push') + 1).find(arg => arg && !arg.startsWith('-')) ?? pattern.remote;
+    if (remote) return startText(language, 'permissionPurposePush', { remote });
+  }
+  return '';
+}
+
+// A permission request in the conversation: what is asked, then Deny, Always and Approve (board 5-1a); Always only when the grant can be
+// made, and it answers approve-always at once. `always` is no longer used: there is no tick to keep across redraws.
+// It is the one ask card (B21a) in its approve shape: `meta` names who asks and on which machine, the time and the place in the
+// conversation's queue ({ who, machine, time, position, count }). A session request and a Git request say what they open or push.
+export function renderApproval(document, approval, t, onAnswer, busy = false, allowAlways = true, always = null, meta = {}) {
+  const block = askFrame(document, { language: meta.language ?? 'en', shape: 'approve', who: meta.who ?? '', machine: meta.machine ?? '', time: meta.time ?? '',
+    position: meta.position, count: meta.count, className: 'card o-perm', attributes: { "data-approval": approval.id, "data-approval-state": approval.state } });
+  block.append(element(document, "p", { class: "o-perm-t", text: t(PERMISSION_TITLES[approval.action] ?? "permissionAsk") }));
+  const pattern = approval.pattern ?? {};
+  const purpose = permissionPurpose(meta.language ?? 'en', approval);
+  if (purpose) block.append(element(document, "p", { class: "ask-purpose", "data-approval-purpose": "true", text: purpose }));
+  const shown = approval.action === 'session.open' ? [`${pattern.client} CLI · ${pattern.machine}`, pattern.runMode, pattern.taskId].filter(Boolean).join(' · ')
+    : ['git.commit', 'git.push'].includes(approval.action) && !approval.display ? [pattern.repository, pattern.branch, pattern.remote].filter(Boolean).join(' · ')
+      : approval.display ?? approval.action ?? approval.id;
+  block.append(element(document, "div", { class: "o-code", "data-approval-display": "true", text: shown }));
   if (!allowAlways) {
     block.append(element(document, "p", { class: "field-hint", "data-computer-required": "true", text: t("phoneComputerRequired") }));
     if (approval.desktopOnly) return block;
   }
   if (busy) block.append(progressMark(document, t("answering"), { "data-approval-progress": approval.id }));
   if (approval.state === "pending") {
-    const button = (action, label) => element(document, "button", {
-      type: "button",
-      class: "btn",
-      "data-action": action,
-      "aria-busy": busy ? "true" : "false",
-      disabled: busy ? "" : null,
-      text: label,
-      onclick: () => onAnswer?.(approval, action),
-    });
-    block.append(button("approve", t("approve")));
-    if (allowAlways && approval.alwaysAllowed !== false) block.append(button("approve-always", t("approveAlways")));
-    block.append(button("deny", t("deny")));
+    const mayAlways = allowAlways && approval.alwaysAllowed !== false;
+    const guard = { "aria-busy": busy ? "true" : "false", disabled: busy ? "" : null };
+    const button = (action, label, kind, onclick) => element(document, "button", { type: "button", class: `o-btn${kind}`, "data-action": action, ...guard, text: label, onclick });
+    block.append(element(document, "div", { class: "o-acts" },
+      button("deny", t("deny"), "", () => onAnswer?.(approval, "deny")),
+      ...(mayAlways ? [button("approve-always", sessionText(meta.language ?? 'en', 'always'), "", () => onAnswer?.(approval, "approve-always"))] : []),
+      button("approve", t("approve"), " primary", () => onAnswer?.(approval, "approve"))));
+  } else if (APPROVAL_STATUS[approval.state]) {
+    block.append(element(document, "p", { class: "o-perm-s", role: "status", "data-approval-status": approval.state, text: t(APPROVAL_STATUS[approval.state]) }));
   }
   return block;
 }
@@ -266,9 +295,16 @@ export function renderApproval(document, approval, t, onAnswer, busy = false, al
 // `brief` is the compact card of a review opened in Waiting: what was asked in place of the task's number and title, and a way to open the task.
 // There the note is asked for only once Send back is pressed (`noteShown` says it already was, `onReveal` keeps that across redraws): the
 // first press shows and focuses the required note, the second sends it.
-export function renderTask(document, task, t, onStatus, onUndo, draft = "", onDraft, allowSendBack = canSendBack(task), busy = false, brief = null) {
-  const block = element(document, "section", { class: brief ? "card waiting-review" : "card", "data-task": task.id, "data-reviewable": String(Boolean(task.reviewable)), "data-task-status": task.status });
-  if (!brief) block.append(element(document, "p", { text: `${task.number} ${task.title}` }));
+// A task in review is the one ask card (B21a) in its review shape: who delivered it, Send back with its note, Accept.
+export function renderTask(document, task, t, onStatus, onUndo, draft = "", onDraft, allowSendBack = canSendBack(task), busy = false, brief = null, meta = null) {
+  const asking = task.status === "review" && !brief;
+  const attributes = { "data-task": task.id, "data-reviewable": String(Boolean(task.reviewable)), "data-task-status": task.status };
+  const block = asking ? askFrame(document, { language: meta?.language ?? 'en', shape: 'review', who: meta?.who ?? '', machine: meta?.machine ?? '', time: meta?.time ?? '',
+    position: meta?.position, count: meta?.count, className: 'card', attributes })
+    : element(document, "section", { class: brief ? "card waiting-review" : "card", ...attributes });
+  if (asking) block.append(element(document, "p", { class: "ask-title", text: `${task.number} ${task.title}` }),
+    element(document, "p", { class: "ask-purpose", text: askText(meta?.language ?? 'en', 'reviewPurpose') }));
+  else if (!brief) block.append(element(document, "p", { text: `${task.number} ${task.title}` }));
   else if (brief.request) block.append(element(document, "p", { class: "waiting-request", text: brief.request }));
   if (busy) block.append(progressMark(document, t("working"), { "data-task-progress": task.id }));
   const accept = element(document, "button", {
@@ -279,17 +315,13 @@ export function renderTask(document, task, t, onStatus, onUndo, draft = "", onDr
     text: t("accept"),
     onclick: () => onStatus?.(task, "done"),
   });
-  let acceptHint = null, backHint = null;
   if (!canAccept(task) || busy) accept.disabled = true;
-  if (!canAccept(task) && !busy) {
-    const hint = element(document, "p", { id: `reason-accept-${task.id}`, class: "field-hint", "data-disabled-reason": "accept", text: t("acceptNeedsReview") });
-    accept.setAttribute("aria-describedby", hint.id ?? `reason-accept-${task.id}`);
-    acceptHint = hint;
-  }
-  const note = element(document, "input", { "data-note": task.id, "data-keep": `note|${encodeURIComponent(task.id)}` });
+  // In the review card the note is a plain field with its prompt inside, as the board shows it; elsewhere it keeps its label and hint.
+  const note = element(document, asking ? "textarea" : "input", { "data-note": task.id, "data-keep": `note|${encodeURIComponent(task.id)}`,
+    ...(asking ? { class: "ask-note", rows: "2", placeholder: askText(meta?.language ?? 'en', 'reviewNote'), "aria-label": t("sendBack") } : {}) });
   note.value = draft;
   note.required = true;
-  const field = labeledField(document, t("sendBack"), t("sendBackHint"), note);
+  const field = asking ? note : labeledField(document, t("sendBack"), t("sendBackHint"), note);
   let asked = !brief || brief.noteShown === true || Boolean(draft);
   if (!asked) field.setAttribute("hidden", "");
   const back = element(document, "button", {
@@ -312,17 +344,15 @@ export function renderTask(document, task, t, onStatus, onUndo, draft = "", onDr
   note.addEventListener("input", () => { updateNote(); onDraft?.(note.value, note.selectionStart, note.selectionEnd); });
   updateNote();
   if (busy) back.setAttribute("aria-busy", "true");
-  if (!allowSendBack && !busy) {
-    const hint = element(document, "p", { id: `reason-back-${task.id}`, class: "field-hint", "data-disabled-reason": "send-back", text: t("sendBackNeedsReview") });
-    back.setAttribute("aria-describedby", `reason-back-${task.id}`);
-    backHint = hint;
-  }
   if (brief) {
     const open = element(document, "button", { type: "button", class: "btn ghost", "data-action": "open-task", text: t("waitingOpenTask"), onclick: brief.onOpen });
-    block.append(field, element(document, "div", { class: "waiting-actions" }, accept, back, open), ...[acceptHint, backHint].filter(Boolean));
+    block.append(field, element(document, "div", { class: "waiting-actions" }, accept, back, open));
+  } else if (asking) {
+    // The approved review card: the note, then Send back and Accept on one row, each reason under the row.
+    accept.className = "o-btn primary"; back.className = "o-btn";
+    block.append(...reviewBody(document, meta?.language ?? 'en', task.report), field, element(document, "div", { class: "o-acts" }, back, accept));
   } else {
-    // Each control is followed by the reason it cannot be used.
-    block.append(...[accept, acceptHint, field, back, backHint].filter(Boolean));
+    block.append(accept, field, back);
   }
   if (task.undoAvailable && onUndo) {
     block.append(element(document, "button", {
@@ -377,14 +407,15 @@ export function renderWaiting(document, items, t, onOpen, emptyAction = null) {
   return block;
 }
 
+// What a task carries, as it is read in Work. A value the task does not carry is left out, never shown as unknown.
 export function openTaskDetail(document, task, t) {
   const requirements = (task.requirements ?? []).join(", ");
   return element(document, "article", { "data-task-detail": task.id },
     element(document, "h3", { text: task.title ?? "" }),
     element(document, "p", { text: task.request ?? "" }),
     element(document, "p", { text: task.report ?? "" }),
-    element(document, "p", { "data-requirements": requirements, text: `${t("requirements")}: ${requirements || t("unknown")}` }),
-    element(document, "p", { "data-approved-by": task.approvedBy ?? "", text: `${t("approvedBy")}: ${task.approvedBy ?? t("unknown")}` }),
+    requirements ? element(document, "p", { "data-requirements": requirements, text: `${t("requirements")}: ${requirements}` }) : null,
+    task.approvedBy ? element(document, "p", { "data-approved-by": task.approvedBy, text: `${t("approvedBy")}: ${task.approvedBy}` }) : null,
   );
 }
 

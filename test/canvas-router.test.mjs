@@ -6,9 +6,9 @@ import { pick, routeAll } from '../gui/app/router.mjs';
 import { buildCanvasModel, createCanvasActivity, liveCanvasActivity, recordCanvasActivity } from '../gui/app/canvas-model.mjs';
 import { canvasRoutePoint } from '../gui/app/map-geometry.mjs';
 
-test('the lab router remains the frozen byte-for-byte source', async () => {
+test('the router is the lab router plus the one B10 fix for an obstructed corridor, byte for byte', async () => {
   const bytes = await readFile(new URL('../gui/app/router.mjs', import.meta.url));
-  assert.equal(createHash('sha256').update(bytes).digest('hex'), 'c01a1dc75e5600109d115f848180ffd99746f1502d29c1ef5b0fdb62f1ecbbb5');
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), 'e5f29fd0c0b04439ebca4fc80eeb6e21f1b21d97bee218c69e39932b1c6cef4d');
 });
 
 const inside = (point, box) => point[0] > box.x && point[0] < box.x + box.w && point[1] > box.y && point[1] < box.y + box.h;
@@ -51,17 +51,46 @@ test('all obstacle boxes reach the router, side anchors spread and moved endpoin
   assert.deepEqual(list, saved);
 });
 
-test('the frozen scored router exposes an obstructed horizontal corridor instead of moving cards to hide it', () => {
+const crossings = (route, obstacles) => obstacles.flatMap(obstacle => Array.from({ length: 99 }, (_, step) => step + 1)
+  .filter(step => inside(canvasRoutePoint(route, step / 100), obstacle.box)).map(() => obstacle.key));
+
+test('a connection between two horizontally aligned cards goes around the card between them', () => {
   const a = { x: 0, y: 0, w: 196, h: 88 }, b = { x: 400, y: 0, w: 196, h: 88 }, obstacle = { x: 260, y: 16, w: 70, h: 56 };
   const boxes = [{ key: 'a', box: a }, { key: 'b', box: b }, { key: 'obstacle', box: obstacle }];
   const before = structuredClone(boxes);
   const [route] = routeAll([{ a, b, ka: 'a', kb: 'b' }], boxes);
-  assert.equal(inside(canvasRoutePoint(route, 0.5), obstacle), true, 'known routing limitation: the 350-point obstacle cost still selects R/L here');
-  assert.deepEqual(boxes, before);
+  assert.deepEqual(crossings(route, boxes.slice(2)), [], 'the route enters the card between the two');
+  assert.match(route.arrow, /^M.+L.+L.+Z$/);
+  assert.deepEqual(boxes, before, 'the cards are never moved to hide the corridor');
+});
+
+test('a card as wide as the gap between two aligned cards, and a column of them, are still avoided', () => {
+  const a = { x: 0, y: 0, w: 196, h: 88 }, b = { x: 600, y: 0, w: 196, h: 88 };
+  for (const obstacle of [{ x: 300, y: 0, w: 196, h: 88 }, { x: 300, y: -60, w: 196, h: 208 }]) {
+    const boxes = [{ key: 'a', box: a }, { key: 'b', box: b }, { key: 'wide', box: obstacle }];
+    const [route] = routeAll([{ a, b, ka: 'a', kb: 'b' }], boxes);
+    assert.deepEqual(crossings(route, boxes.slice(2)), [], JSON.stringify(obstacle));
+  }
+  const top = { x: 0, y: 0, w: 196, h: 88 }, bottom = { x: 0, y: 400, w: 196, h: 88 }, middle = { x: 0, y: 200, w: 196, h: 88 };
+  const boxes = [{ key: 'top', box: top }, { key: 'bottom', box: bottom }, { key: 'middle', box: middle }];
+  const [vertical] = routeAll([{ a: top, b: bottom, ka: 'top', kb: 'bottom' }], boxes);
+  assert.deepEqual(crossings(vertical, boxes.slice(2)), []);
+});
+
+test('with no card in the way the aligned route stays the straight one, and every obstacle box is considered', () => {
+  const a = { x: 0, y: 0, w: 196, h: 88 }, b = { x: 400, y: 0, w: 196, h: 88 };
+  assert.deepEqual(pick(a, b, []), ['R', 'L']);
+  const [clear] = routeAll([{ a, b, ka: 'a', kb: 'b' }], [{ key: 'a', box: a }, { key: 'b', box: b }]);
+  assert.deepEqual([clear.s1, clear.s2], ['R', 'L']);
+  const two = [{ key: 'one', box: { x: 230, y: 10, w: 60, h: 60 } }, { key: 'two', box: { x: 310, y: 10, w: 60, h: 60 } }];
+  const boxes = [{ key: 'a', box: a }, { key: 'b', box: b }, ...two];
+  const [route] = routeAll([{ a, b, ka: 'a', kb: 'b' }], boxes);
+  assert.deepEqual(crossings(route, two), []);
 });
 
 function connected() {
   return { units: [{ id: 'root:a', unit: 'a', role: 'executor' }, { id: 'root:b', unit: 'b', role: 'executor' }],
+    groups: [{ id: 'team', title: 'Team', members: ['root:a', 'root:b'], link: { kind: 'none' } }],
     layout: { nodes: { 'root:a': { x: 0, y: 0 }, 'root:b': { x: 400, y: 0 } } },
     canvas: { connections: [{ id: 'edge', kind: 'handoff', from: 'agent:root:a', to: 'agent:root:b' }] } };
 }
@@ -101,6 +130,7 @@ test('only live service sends start activity, delivery updates never replay it a
 test('a send to several recipients starts each connected route once and ignores unrelated relationships', () => {
   const snapshot = connected();
   snapshot.units.push({ id: 'root:c', unit: 'c', role: 'executor' });
+  snapshot.groups[0].members.push('root:c');
   snapshot.canvas.connections.push({ id: 'lead', kind: 'lead', from: 'agent:root:a', to: 'agent:root:c', derived: true });
   const model = buildCanvasModel(snapshot), activity = createCanvasActivity();
   const event = { name: 'notification.changed', envelope: { data: { state: 'updated', message: {

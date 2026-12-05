@@ -17,7 +17,8 @@ import { loadRelanKey } from '../engine/relan/keys.mjs';
 import { decodePack, encodePack, packFileName } from '../engine/sync/pack.mjs';
 import { openFolderTransport } from '../engine/sync/replicate.mjs';
 import { hashBytes } from '../engine/service/identity.mjs';
-import { assertPortReleased, QUANTUM_COMMIT, startLocalQuantum } from './support/local-quantum.mjs';
+import { assertPortReleased, QUANTUM_COMMIT, QUANTUM_SOURCE, startLocalQuantum } from './support/local-quantum.mjs';
+import { authorizeStageSignIn, putPasswordEnvelope } from './support/integration-stage.mjs';
 
 const enabled = process.env.ONEM1ND_SIGNIN_E2E === '1';
 const reportFile = path.resolve('.tmp/signin-e2e-result.json');
@@ -36,7 +37,7 @@ test('disposable pinned Quantum sign-in, approval, consent and encrypted sync', 
   skip: enabled ? false : 'Set ONEM1ND_SIGNIN_E2E=1 for the one disposable local Quantum stage.',
   timeout: 900_000,
 }, async t => {
-  const results = { revision: QUANTUM_COMMIT, mode: 'API-only headless driver; account-site HTML not verified', scenarios: [], cleanup: 'pending' };
+  const results = { revision: QUANTUM_COMMIT, source: QUANTUM_SOURCE, mode: 'API-only headless driver; account-site HTML not verified', scenarios: [], cleanup: 'pending' };
   let quantum, core, caller, servicePort;
   const devices = [];
   const callbacks = [];
@@ -89,20 +90,7 @@ test('disposable pinned Quantum sign-in, approval, consent and encrypted sync', 
     const signIn = async (device, browser) => {
       const pending = await control(device, { action: 'sign-in' });
       assert.equal(pending.state, 'sign-in-pending');
-      const navigation = new URL(pending.url);
-      assert.equal(navigation.origin, quantum.base);
-      assert.equal(navigation.pathname, '/authorize/');
-      const authorize = {};
-      for (const name of ['appId', 'computerId', 'deviceName', 'redirectUri', 'codeChallenge']) authorize[name] = navigation.searchParams.get(name);
-      authorize.codeChallengeMethod = 'S256';
-      const authorized = await browser.request('/v1/oauth/authorize', authorize);
-      assert.equal(authorized.status, 200, 'Real site authorization must permit the normal PKCE journey');
-      const callback = new URL(authorize.redirectUri);
-      callbacks.push(Number(callback.port));
-      quantum.trackCallback(callback.href);
-      callback.searchParams.set('state', navigation.searchParams.get('state'));
-      callback.searchParams.set('code', (await authorized.json()).code);
-      assert.equal((await fetch(callback, { signal: AbortSignal.timeout(10_000) })).status, 200);
+      await authorizeStageSignIn(quantum, browser, pending.url, port => callbacks.push(port));
       await until(() => control(device, { action: 'status' }), status => status.signInPending === false, 'PKCE callback did not settle');
       assert.ok(await device.account.credentials(), 'Normal credentials must be saved by the callback');
     };
@@ -147,9 +135,9 @@ test('disposable pinned Quantum sign-in, approval, consent and encrypted sync', 
     const tracked = [];
     const tab = randomUUID();
     await scenario('password PKCE, duplicate envelope, wrong password and Windows DPAPI', async () => {
-      const create = await primary.browser.request('/v1/keys/password', passwordEnvelope, { method: 'PUT', headers: { 'If-None-Match': '*' } });
+      const create = await putPasswordEnvelope(primary.browser, passwordEnvelope);
       assert.equal(create.status, 200);
-      const duplicate = await primary.browser.request('/v1/keys/password', passwordEnvelope, { method: 'PUT', headers: { 'If-None-Match': '*' } });
+      const duplicate = await putPasswordEnvelope(primary.browser, passwordEnvelope);
       assert.equal(duplicate.status, 412);
       assert.equal((await duplicate.json()).error.code, 'key_exists');
       first = await makeDevice('E2E-FIRST');
@@ -396,7 +384,7 @@ test('disposable pinned Quantum sign-in, approval, consent and encrypted sync', 
       const device = await makeDevice('E2E-CANCEL-SIGNIN');
       const pending = await control(device, { action: 'sign-in' });
       const callback = new URL(new URL(pending.url).searchParams.get('redirectUri'));
-      assert.equal((await control(device, { action: 'cancel-sign-in' })).state, 'sign-in-cancelled');
+      assert.equal((await control(device, { action: 'cancel-sign-in', attemptId: pending.attemptId })).state, 'sign-in-cancelled');
       await assertPortReleased(Number(callback.port));
       return { http: [200, 404], expiry: 'natural five-minute deadline' };
     });

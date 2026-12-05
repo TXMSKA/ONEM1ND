@@ -8,8 +8,8 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const QUANTUM_COMMIT = 'f999f553ca3f5f205231e317872f8add7108f75c';
-const source = 'C:/Users/ttasc/Web/Quantum/.claude/worktrees/login-join';
+export const QUANTUM_COMMIT = process.env.ONEM1ND_QUANTUM_COMMIT || 'b37065cae7183ced1e4ed4f7749a50ee52209c54';
+export const QUANTUM_SOURCE = path.resolve(process.env.ONEM1ND_QUANTUM_SOURCE || 'C:/Users/ttasc/Web/Quantum');
 const workspace = fileURLToPath(new URL('../../', import.meta.url));
 const temporary = path.join(workspace, '.tmp');
 const vectorBlob = '48e19a657da657322ffeb88ace52fc222545cdbc';
@@ -82,7 +82,7 @@ async function verifyVectors(app) {
 async function prepare(root) {
   const app = owned(root, path.join(root, 'app'));
   await mkdir(app, { recursive: true });
-  const git = ['-c', `safe.directory=${source}`, '-C', source];
+  const git = ['-c', `safe.directory=${QUANTUM_SOURCE}`, '-C', QUANTUM_SOURCE];
   assert.equal(await run('git', [...git, 'rev-parse', QUANTUM_COMMIT]), QUANTUM_COMMIT);
   await run('git', [...git, 'archive', '--format=tar', `--output=${path.join(root, 'quantum.tar')}`, QUANTUM_COMMIT]);
   await run('tar', ['-xf', path.join(root, 'quantum.tar'), '-C', app]);
@@ -92,7 +92,7 @@ async function prepare(root) {
   // Dependency preparation uses the person's existing npm and Node trust settings. Only the server is allow-listed.
   await run(process.execPath, [npm, 'install', '--no-audit', '--no-fund'], { cwd: app, env: process.env, timeout: 300_000 });
   await run(process.execPath, [npm, 'run', 'build'], { cwd: app, env: process.env });
-  await writeFile(path.join(root, 'prepared.json'), JSON.stringify({ revision: QUANTUM_COMMIT,
+  await writeFile(path.join(root, 'prepared.json'), JSON.stringify({ revision: QUANTUM_COMMIT, source: QUANTUM_SOURCE,
     archive: createHash('sha256').update(await readFile(path.join(root, 'quantum.tar'))).digest('hex') }));
   return app;
 }
@@ -105,7 +105,7 @@ export async function startLocalQuantum({ preparedRoot, resumePreparation = fals
   owned(temporary, root);
   if (!path.basename(root).startsWith('signin-e2e-')) throw new Error('Expected an owned sign-in test directory');
   let api, database, connection, pool, mysqlPort, port, closed = false;
-  const evidence = { revision: QUANTUM_COMMIT, stage: 'preparation', mysql: null, api: null, migrations: null, callbacks: [] };
+  const evidence = { revision: QUANTUM_COMMIT, source: QUANTUM_SOURCE, stage: 'preparation', mysql: null, api: null, migrations: null, callbacks: [] };
   const sessionRoots = [];
   const close = async ({ preservePrepared = false } = {}) => {
     if (closed) return;
@@ -143,12 +143,14 @@ export async function startLocalQuantum({ preparedRoot, resumePreparation = fals
     if (preparedRoot) {
       const prepared = JSON.parse(await readFile(path.join(root, 'prepared.json'), 'utf8'));
       assert.equal(prepared.revision, QUANTUM_COMMIT);
+      assert.equal(prepared.source, QUANTUM_SOURCE);
       assert.equal(prepared.archive, createHash('sha256').update(await readFile(path.join(root, 'quantum.tar'))).digest('hex'));
       await access(path.join(app, 'dist/node.mjs'));
     }
     await verifyVectors(app);
     evidence.stage = 'mysql-initialization';
-    for (const migration of ['0034_key_approver.sql', '0035_key_approval_receipt.sql', '0036_oauth_key_handoff.sql']) await access(path.join(app, 'drizzle/mysql', migration));
+    const requiredMigrations = ['0034_key_approver', '0035_key_approval_receipt', '0036_oauth_key_handoff', '0037_oauth_return'];
+    for (const migration of requiredMigrations) await access(path.join(app, 'drizzle/mysql', `${migration}.sql`));
     const require = createRequire(path.join(app, 'package.json'));
     const mysql = require('mysql2/promise');
     const { drizzle } = require('drizzle-orm/mysql2');
@@ -184,7 +186,7 @@ export async function startLocalQuantum({ preparedRoot, resumePreparation = fals
     evidence.stage = 'mysql-migrations';
     await migrate(drizzle(pool), { migrationsFolder: path.join(app, 'drizzle/mysql') });
     const [migrationRows] = await pool.query('SELECT COUNT(*) AS total FROM __drizzle_migrations');
-    evidence.migrations = { applied: Number(migrationRows[0].total), lastRequired: '0036_oauth_key_handoff' };
+    evidence.migrations = { applied: Number(migrationRows[0].total), lastRequired: requiredMigrations.at(-1) };
     const [{ createMySqlStore }, { runPlanCommand }, { csrfHeadersFromCookie }, { hashSecret }] = await Promise.all([
       imported('src/store/mysql.ts'), imported('src/plans/commands.ts'), imported('src/identity/csrf.ts'), imported('src/identity/crypto.ts'),
     ]);

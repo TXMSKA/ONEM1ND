@@ -9,12 +9,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { addScreen, newSketch } from '../features/blueprint/review/sketch-format.mjs';
 import { createNativeAdapter, probeClients } from '../engine/service/adapters.mjs';
-import { exchange, openHome } from '../engine/service/home.mjs';
+import { openHome } from '../engine/service/home.mjs';
+import { pairPhone } from './phone-pairing.mjs';
 import { hashBytes, uuidV8 } from '../engine/service/identity.mjs';
 import { createCredentialStore } from '../engine/service/security.mjs';
 import { servicePaths } from '../engine/service/paths.mjs';
 import { routeTable } from '../engine/service/http.mjs';
-import { createStore, recoverTransactions } from '../engine/service/store.mjs';
+import { createProjectionCache, createStore, recoverTransactions } from '../engine/service/store.mjs';
 import { composeCore, startService, stopService, writeBeat } from '../engine/service/service.mjs';
 import { serveRelayMcp } from '../engine/relay/mcp.mjs';
 import { applyPack } from '../engine/sync/apply.mjs';
@@ -77,6 +78,7 @@ async function boot(t) {
   const core = await composeCore({
     store: fixture.store,
     paths: fixture.paths,
+    env: fixture.env,
     now: () => fixture.clock.now,
     projects: [{ name: 'shop', localPath }],
   });
@@ -473,7 +475,9 @@ test('an open stream receives imported chat, unit, and editor events once', asyn
   assert.equal(board.data.data.operation, 'import');
   assert.equal(board.data.data.nodeId, null);
   assert.equal(frames.filter((frame) => frame.name === 'view.changed').length, 1);
-  assert.deepEqual(frames.find((frame) => frame.name === 'view.changed').data.data.collections, ['chats', 'editors', 'leads', 'squads', 'units', 'waiting']);
+  // A unit change refreshes the canvas too: its cards are drawn from the units and carry their state mark since B21b
+  // (brief-b21b-sessions.md item 4; engine/service/projection.mjs:603), as the local unit write does (engine/service/units.mjs:58).
+  assert.deepEqual(frames.find((frame) => frame.name === 'view.changed').data.data.collections, ['canvas', 'chats', 'editors', 'leads', 'squads', 'units', 'waiting']);
   assert.equal(outsider.length, 0);
   const sameMessage = '88888888-8888-4888-8888-888888888888';
   await publishPack(laptop, encodePack({
@@ -574,9 +578,9 @@ test('home access expires, native login stays unverified, and stdio rejects an u
     bus: { emit() {} },
   };
   t.after(() => Promise.all(listeners.map((server) => new Promise((resolve) => server.close(() => resolve())))));
-  const opened = await openHome(context);
+  await openHome(context);
   clock.now += 43200000;
-  await assert.rejects(() => exchange(context, { key: opened.key }, '10.8.0.9'), { code: 'home_expired' });
+  await assert.rejects(() => pairPhone(context, { peer: '10.8.0.9' }), { code: 'home_closed' });
   const reports = await probeClients({ env: { PATH: '' }, platform: 'win32' });
   assert.equal(reports.claude.nativeSupport, false);
   assert.equal(reports.codex.nativeSupport, false);
@@ -604,6 +608,7 @@ test('home access expires, native login stays unverified, and stdio rejects an u
   await new Promise((resolve) => guard.close(() => resolve()));
   const handle = await startService({
     store: fixtureService.store,
+    env: fixtureService.env,
     paths: { ...fixtureService.paths, origin: serviceOrigin },
     now: () => fixtureService.clock.now,
     userKey: 'integration-user',
@@ -798,7 +803,7 @@ test('T064 inventory preserves both boards, all 108 references, 14 replacements 
   assert.equal(new Set(captures.map(item => item.path)).size, 193);
   assert.ok(captures.every(item => /^docs\/3\.0\/verification\/(?:start-)?\d+\.\d+-(?:en|es)-(?:modern|high-contrast|nebula|txmska|coffee-cat|ntk)\.png$/.test(item.path)));
 
-  const flow = await readFile(new URL('../docs/flows/boards/hivem1nd-3-flow.mjs', import.meta.url), 'utf8'); // Historical: immutable 3.0 board references retain their file names.
+  const flow = await readFile(new URL('../docs/flows/archive/boards/tree-2026-11-28/hivem1nd-3-flow.mjs', import.meta.url), 'utf8'); // Historical: immutable 3.0 board references retain their file names.
   const desk = flow.slice(flow.indexOf('const DESK ='), flow.indexOf('const PHONE ='));
   const flowIds = [];
   let row;
@@ -810,7 +815,7 @@ test('T064 inventory preserves both boards, all 108 references, 14 replacements 
   const phone = flow.slice(flow.indexOf('const PHONE ='), flow.indexOf('// Each screen'));
   flowIds.push(...[...phone.matchAll(/^  \["([^"]+)"/gm)].map(match => `phone-${match[1]}`));
   assert.deepEqual(cases.filter(item => item.board === 'flow').map(item => item.screenId), flowIds);
-  const start = await readFile(new URL('../docs/flows/boards/hivem1nd-3-start.mjs', import.meta.url), 'utf8'); // Historical: immutable 3.0 board references retain their file names.
+  const start = await readFile(new URL('../docs/flows/archive/boards/tree-2026-11-28/hivem1nd-3-start.mjs', import.meta.url), 'utf8'); // Historical: immutable 3.0 board references retain their file names.
   const startRows = start.slice(start.indexOf('const ROWS ='), start.indexOf('const STEP_X'));
   const startIds = [];
   for (const line of startRows.split('\n')) {
@@ -828,7 +833,7 @@ async function finalCall(fx, method, target, body, options = {}, expected = 200)
 }
 
 function createFinalCoreFixture(options = {}) {
-  return openFinalCoreFixture(options, { makeCoreFixture, dispose, composeCore, createStore, createNativeAdapter });
+  return openFinalCoreFixture(options, { makeCoreFixture, dispose, composeCore, createStore, createProjectionCache, createNativeAdapter });
 }
 
 async function finalCluster(fx, title = 'ideas') {

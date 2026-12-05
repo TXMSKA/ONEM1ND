@@ -1,5 +1,5 @@
+import { durableFileFailure, readDurableFile } from '../relan/durable-files.mjs';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { CoreError, canonicalJson, parseUnitId, uuidV8 } from './identity.mjs';
 import { parseCanvasRef, projectCanvasRecord, readCanvas, readCanvasRecords, validateCanvasBundle } from './canvas.mjs';
@@ -52,13 +52,13 @@ export async function derivedCanvasConnections(context, source, issues = []) {
     try {
       await assertNoLinks(absolute(context, relative), { root: context.paths.mind });
       const raw = context.store ? await readBytes(context.store, absolute(context, relative))
-        : await readFile(absolute(context, relative)).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+        : await readDurableFile(absolute(context, relative));
       const binding = raw ? JSON.parse(raw) : null;
       if (binding && (binding.format !== 'hivem1nd-editor-binding-v1' || binding.resourceId !== card.resourceId || binding.kind !== undefined && binding.kind !== 'blueprint'
         || !Array.isArray(binding.attached) || binding.attached.length > 256)) fail(422, 'invalid_canvas', 'The board binding is not valid.');
       const attached = binding?.attached ?? source.catalog.find(resource => resource.id === card.resourceId)?.attached ?? [];
       for (const unit of agents.filter(unit => attached.includes(unit.id))) add('context', unit, card.ref, revisionOf(raw));
-    } catch { issues.push({ path: relative, code: 'corrupt_resource', message: 'The board context connections could not be projected.' }); }
+    } catch (error) { if (durableFileFailure(error)) throw error; issues.push({ path: relative, code: 'corrupt_resource', message: 'The board context connections could not be projected.' }); }
   }
   return connections;
 }

@@ -1,5 +1,6 @@
+import { lstatDurableFile, listDurableDirectory, durableFileFailure, readDurableFile } from '../relan/durable-files.mjs';
 import { randomUUID } from 'node:crypto';
-import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { crc32, inflateSync } from 'node:zlib';
 import { validateBoard as validateFormatBoard } from './blueprint-format.mjs';
@@ -31,7 +32,7 @@ function fail(status, code, message) {
 
 function projectOf(context, name) {
   const found = (context.projects ?? []).find((item) => item.name === name && item.eligible !== false);
-  if (!found?.localPath) fail(409, 'project_unavailable', 'The project is not available on this machine.');
+  if (!found?.localPath) fail(409, 'project_unavailable', 'The project is not available on this device.');
   return found;
 }
 
@@ -57,30 +58,18 @@ async function loadBytes(file, store = null) {
     const bytes = await readBytes(store, file);
     return { bytes, revision: revisionOf(bytes) };
   }
-  try {
-    const stats = await lstat(file);
-    if (stats.isSymbolicLink()) fail(422, 'unsafe_path', 'Refusing to follow a link.');
+  const bytes = await readDurableFile(file, { validate(stats) {
     if (!stats.isFile()) fail(404, 'not_found', 'The resource does not exist.');
-    const bytes = await readFile(file);
-    return { bytes, revision: hashBytes(bytes) };
-  } catch (error) {
-    if (error instanceof CoreError) throw error;
-    if (error?.code === 'ENOENT') return { bytes: null, revision: null };
-    throw error;
-  }
+  } });
+  return { bytes, revision: revisionOf(bytes) };
 }
 
 async function contained(root, file) {
   await assertNoLinks(root);
   await assertNoLinks(file);
   const base = await realpath(root).catch(() => path.resolve(root));
-  let stats;
-  try {
-    stats = await lstat(file);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
+  const stats = await lstatDurableFile(file);
+  if (!stats) return null;
   if (stats.isSymbolicLink()) fail(422, 'unsafe_path', 'Refusing to follow a link.');
   if (!stats.isFile()) fail(404, 'not_found', 'The resource does not exist.');
   const final = await realpath(file);
@@ -209,7 +198,7 @@ async function projectEditor(context, entry, document, revision) {
   const threads = comments.bytes ? (projectComments(comments.value, entry.id).threads ?? []) : [];
   const library = await loadLibrary(context, entry.project);
   const item = library.value.items[entry.id];
-  const times = await Promise.all([inside(library.project.localPath, entry.path), comments.file].map((file) => lstat(file).then((stat) => stat.mtimeMs).catch((error) => { if (error.code === 'ENOENT') return 0; throw error; })));
+  const times = await Promise.all([inside(library.project.localPath, entry.path), comments.file].map((file) => lstatDurableFile(file).then(stat => stat?.mtimeMs ?? 0)));
   return {
     id: entry.id,
     kind: entry.kind,
@@ -356,18 +345,13 @@ export async function discoverResources(context, projectName) {
   const root = path.join(project.localPath, 'docs');
   const found = [];
   const walk = async (dir, relative) => {
-    let names = [];
-    try {
-      names = await readdir(dir);
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-      return;
-    }
+    const names = await listDurableDirectory(dir);
     for (const name of names) {
       if (voidSidecar(name) || name === 'index.json' || name === 'library.json' || relative === 'flows' && name === 'history') continue;
       const next = relative ? `${relative}/${name}` : name;
       const full = path.join(dir, name);
-      const stat = await lstat(full);
+      const stat = await lstatDurableFile(full);
+      if (!stat) continue;
       if (stat.isDirectory()) {
         await walk(full, next);
         continue;
@@ -408,8 +392,7 @@ export async function registerFound(context, names) {
     const project = (context.projects ?? []).find((item) => item.name === name && item.eligible !== false && item.localPath);
     if (!project) { done.delete(name); continue; }
     for (const [place, skip] of BOARD_PLACES) {
-      let files = [];
-      try { files = await readdir(inside(project.localPath, place)); } catch { continue; }
+      const files = await listDurableDirectory(inside(project.localPath, place));
       for (const file of files.sort()) {
         if (file === skip || !/\.(json|mjs)$/.test(file) || known.has(`${name}\u0000${place}/${file}`)) continue;
         const relative = `${place}/${file}`;
@@ -484,7 +467,7 @@ function folderTitles(library, folderId) {
 export async function list(context, query = {}) {
   if (query.q != null && String(query.q).length > 200) fail(422, 'invalid_query', 'The search is longer than 200 characters.');
   const names = query.project ? [query.project] : (context.projects ?? []).map((item) => item.name);
-  if (!query.kind || query.kind === 'blueprint') await registerFound(context, names).catch(() => 0);
+  if (!query.kind || query.kind === 'blueprint') await registerFound(context, names).catch(error => { if (durableFileFailure(error)) throw error; return 0; });
   const catalog = await readCatalog(context);
   const needle = query.q == null || query.q === '' ? '' : String(query.q).toLowerCase();
   const editors = [];
@@ -1737,7 +1720,7 @@ export async function listProposals(context, id, query = {}) {
       items.push({ ...message.proposal, resourceId: id, threadId: thread.id, commentsRevision: comments.revision });
     }
   }
-  return { items };
+  return paginate(items, { limit: query.limit, cursor: query.cursor, filters: { resourceId: id, state }, snapshot: hashText(canonicalJson(items)) });
 }
 
 export async function answerProposal(context, id, proposalId, input) {
@@ -1873,7 +1856,7 @@ export async function listComments(context, id, query = {}) {
   for (const thread of threads) {
     items.push(await presentThread(context, thread, found.entry.id, loaded.revision, found.entry.kind === 'void' ? place(pages, thread) : blueprintPlace(board, thread)));
   }
-  return { items, commentsRevision: loaded.revision };
+  return { ...paginate(items, { limit: query.limit, cursor: query.cursor, filters: { resourceId: found.entry.id, status }, snapshot: hashText(canonicalJson(items)) }), commentsRevision: loaded.revision };
 }
 
 async function currentPages(context, found) {
@@ -1883,26 +1866,51 @@ async function currentPages(context, found) {
   return parseJson(loaded.bytes).pages ?? [];
 }
 
+function nodePath(node, target, ancestors) {
+  const path = [...ancestors, node.id];
+  if (node.id === target) return path;
+  for (const child of node.kids ?? []) {
+    const found = nodePath(child, target, path);
+    if (found) return found;
+  }
+  return null;
+}
+
+function anchorMarker(marker, id) {
+  if (![marker.x, marker.y].every((value) => Number.isFinite(value) && Math.abs(value) <= 100000)) {
+    fail(422, 'invalid_anchor', `The anchor marker on "${id}" is outside the board coordinates.`);
+  }
+  return { x: marker.x, y: marker.y };
+}
+
 function validateAnchor(found, document, anchor) {
-  if (!anchor || typeof anchor !== 'object') fail(422, 'invalid_body', 'The anchor is not valid.');
+  if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) fail(422, 'invalid_body', 'The anchor is not valid.');
   if (found.entry.kind === 'void') {
     const page = document.pages.find((item) => item.k === anchor.k);
     const source = page?.[anchor.lang];
-    if (typeof source !== 'string') fail(409, 'anchor_changed', 'The anchor no longer matches the text.');
+    if (typeof source !== 'string') fail(409, 'anchor_changed', `The anchor does not match page "${anchor.k}" in "${anchor.lang}".`);
     const rendered = plain(source);
     if (!Number.isInteger(anchor.start) || !Number.isInteger(anchor.end) || anchor.end <= anchor.start
       || !validUtf16Boundary(rendered, anchor.start) || !validUtf16Boundary(rendered, anchor.end)) fail(422, 'invalid_range', 'The anchor splits a character or lies outside the text.');
-    if (rendered.slice(anchor.start, anchor.end) !== anchor.quote) fail(409, 'anchor_changed', 'The anchor no longer matches the text.');
+    if (rendered.slice(anchor.start, anchor.end) !== anchor.quote) fail(409, 'anchor_changed', `The anchor text changed on page "${anchor.k}".`);
     return createAnchor(rendered, anchor.start, anchor.end, anchor.lang, anchor.k);
   }
   // A module board is code the service never runs, so its anchors are kept as the viewer drew them.
-  if (anchor.screen && document) {
-    const screen = (document.screens ?? []).find((item) => item.id === anchor.screen);
-    if (!screen) fail(409, 'anchor_changed', 'The anchor no longer matches the board.');
-    if (anchor.element && !findNode(document, anchor.element)) fail(409, 'anchor_changed', 'The anchor no longer matches the board.');
+  if (!document) {
+    if (typeof anchor.label === 'string' && anchor.label.length > 160) fail(422, 'invalid_body', 'The anchor label is too long.');
+    return anchor;
   }
-  if (typeof anchor.label === 'string' && anchor.label.length > 160) fail(422, 'invalid_body', 'The anchor label is too long.');
-  return anchor;
+  if (anchor.screen != null) {
+    const screen = document.screens.find((item) => item.id === anchor.screen);
+    if (!screen) fail(409, 'anchor_changed', `The anchor screen "${anchor.screen}" does not exist.`);
+    const path = nodePath(screen.root, anchor.element ?? screen.root.id, [screen.id]);
+    if (!path) fail(409, 'anchor_changed', `The anchor element "${anchor.element}" is outside screen "${screen.id}" or no longer exists.`);
+    return { screen: screen.id, path, ...(anchor.marker != null ? { marker: anchorMarker(anchor.marker, screen.id) } : {}) };
+  }
+  if (anchor.element != null) fail(409, 'anchor_changed', `The anchor element "${anchor.element}" needs a screen.`);
+  const page = anchor.page ?? document.pages[0].id;
+  if (!document.pages.some((item) => item.id === page)) fail(409, 'anchor_changed', `The anchor page "${page}" does not exist.`);
+  return { page, path: [], marker: anchorMarker(anchor.marker ?? anchor.point ?? { x: 0, y: 0 }, page) };
 }
 
 export async function createComment(context, id, input) {
@@ -1916,19 +1924,8 @@ export async function createComment(context, id, input) {
     const document = validateBoard(comments.value);
     const { author, authorId } = actor(context);
     const reply = { id: randomUUID(), author, text, createdAt: clock(context) };
-    const anchor = input.anchor ?? {};
-    const screen = document.screens.find((item) => item.id === anchor.screen);
-    const pathTo = (node, target, trail = []) => {
-      const path = [...trail, node.id];
-      if (node.id === target) return path;
-      for (const child of node.kids ?? []) { const found = pathTo(child, target, path); if (found) return found; }
-      return null;
-    };
-    if (anchor.screen && (!screen || anchor.element && !pathTo(screen.root, anchor.element))) fail(409, 'anchor_changed', 'The anchor no longer matches the board.');
-    const thread = { id: randomUUID(),
-      ...(anchor.screen ? { screen: anchor.screen } : { page: anchor.page ?? document.pages[0].id }),
-      path: anchor.path ?? (screen ? [screen.id, ...(pathTo(screen.root, anchor.element ?? screen.root.id))] : []),
-      ...(!anchor.screen && !(anchor.path?.length) ? { marker: anchor.marker ?? anchor.point ?? { x: 0, y: 0 } } : anchor.marker ? { marker: anchor.marker } : {}), resolved: false, replies: [reply] };
+    const anchor = validateAnchor(found, document, input.anchor ?? {});
+    const thread = { id: randomUUID(), ...anchor, resolved: false, replies: [reply] };
     document.threads.push(thread);
     const bytes = jsonBytes(validateBoard(document)), revision = hashBytes(bytes);
     const notices = await noticePlan(context, reply.id, id, commentRecipients(context, input, (await readAttachments(context, id)).attached, authorId));
@@ -2143,7 +2140,7 @@ async function loadLibrary(context, name) {
   const project = projectOf(context, name);
   await assertNoLinks(project.localPath);
   const stats = await lstat(project.localPath).catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
-  if (!stats?.isDirectory()) fail(409, 'project_unavailable', 'The project repository is not available on this machine.');
+  if (!stats?.isDirectory()) fail(409, 'project_unavailable', 'The project repository is not available on this device.');
   const file = inside(project.localPath, 'docs/flows/library.json');
   const loaded = await loadBytes(file, context.store);
   const value = loaded.bytes ? parseJson(loaded.bytes) : { format: 'hivem1nd-library-v1', folders: [], items: {} }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -2231,7 +2228,7 @@ async function historyRecords(context, found) {
   const directory = inside(found.project.localPath, `docs/flows/history/${found.entry.id}`);
   await assertNoLinks(directory);
   const items = [];
-  for (const name of await readdir(directory).catch((error) => { if (error.code === 'ENOENT') return []; throw error; })) {
+  for (const name of await listDurableDirectory(directory)) {
     if (!/^[0-9a-f-]{36}\.json$/.test(name)) continue;
     const loaded = await loadBytes(path.join(directory, name), context.store);
     if (!loaded.bytes) continue;
@@ -2419,7 +2416,7 @@ function createdEditor(context, entry, document, bytes, comments, library) {
 export async function listFolders(context, query = {}) {
   if (!['blueprint', 'void'].includes(query.kind)) fail(422, 'invalid_query', 'The editor kind is required.');
   const items = [], issues = [];
-  if (query.kind === 'blueprint') await registerFound(context, query.project ? [query.project] : (context.projects ?? []).map((item) => item.name)).catch(() => 0);
+  if (query.kind === 'blueprint') await registerFound(context, query.project ? [query.project] : (context.projects ?? []).map((item) => item.name)).catch(error => { if (durableFileFailure(error)) throw error; return 0; });
   for (const name of query.project ? [query.project] : (context.projects ?? []).map((item) => item.name)) {
     try {
       const library = await loadLibrary(context, name);
@@ -2506,7 +2503,7 @@ async function managementBundle(context, id, input = null) {
   files.set(registry, await loadBytes(registry));
   const directory = inside(found.project.localPath, `docs/flows/history/${id}`);
   await assertNoLinks(directory);
-  for (const name of await readdir(directory).catch((error) => { if (error.code === 'ENOENT') return []; throw error; })) {
+  for (const name of await listDurableDirectory(directory)) {
     if (!/^[0-9a-f-]{36}\.(json|document\.json|comments\.json)$/.test(name)) fail(409, 'corrupt_resource', 'An editor history entry is not valid.');
     files.set(path.join(directory, name), await loadBytes(path.join(directory, name)));
   }
@@ -2517,14 +2514,18 @@ function byteEntry(file, beforeBytes, afterBytes) {
   return { ...record(file, revisionOf(beforeBytes), afterBytes), beforeBytes, ...(afterBytes === null ? { operation: 'delete' } : {}) };
 }
 
-function assetNames(bytes) {
+function assetNames(bytes, file = '') {
   const names = new Set();
   const visit = (value) => {
-    if (typeof value === 'string' && /^(?:(?:docs\/flows\/)?assets\/)?[0-9a-f-]{36}\.(png|jpg|webp)$/.test(value)) names.add(value.split('/').at(-1));
-    else if (Array.isArray(value)) value.forEach(visit);
+    if (typeof value === 'string') {
+      if (/^(?:(?:docs\/flows\/)?assets\/)?[0-9a-f-]{36}\.(png|jpg|webp)$/.test(value)) names.add(value.split('/').at(-1));
+      else if (file) for (const match of value.matchAll(/assets\/([0-9a-f-]{36}\.(?:png|jpg|webp))\b/g)) names.add(match[1]);
+    } else if (Array.isArray(value)) value.forEach(visit);
     else if (value && typeof value === 'object') Object.values(value).forEach(visit);
   };
-  if (bytes) { try { visit(JSON.parse(bytes)); } catch { /* Legacy module content is not JSON. */ } }
+  if (file.endsWith('.jsonl')) {
+    for (const line of bytes.toString('utf8').split('\n')) if (line.trim()) visit(parseJson(line));
+  } else visit(parseJson(bytes));
   return names;
 }
 
@@ -2532,17 +2533,29 @@ async function ownedAssets(context, bundles, entries) {
   const removed = new Set(bundles.map((bundle) => bundle.entry.id));
   const owned = new Set();
   const first = bundles[0];
-  for (const bundle of bundles) {
-    for (const name of assetNames(bundle.loaded.bytes)) owned.add(name);
-    for (const name of assetNames(bundle.files.get(assetRegistryFile(context, bundle.entry.id))?.bytes)) owned.add(name);
-  }
+  const scan = (bundle, names, guard) => {
+    const historyRoot = inside(bundle.project.localPath, `docs/flows/history/${bundle.entry.id}`);
+    for (const [file, loaded] of bundle.files) {
+      if (!loaded.bytes || bundle.entry.readOnly && file === bundle.file || file === bindingFile(context, bundle.entry.id)) continue;
+      const history = rooted(historyRoot, file);
+      if (history && !file.endsWith('.document.json') && !file.endsWith('.comments.json')) continue;
+      for (const name of assetNames(loaded.bytes, file)) names.add(name);
+      // History snapshots are immutable. Mutable references take part in the revision check at commit.
+      if (guard && !history) entries.push(byteEntry(file, loaded.bytes, loaded.bytes));
+    }
+  };
+  for (const bundle of bundles) scan(bundle, owned, false);
+  if (!owned.size) return [];
   const shared = new Set();
-  for (const resource of first.catalog.value.resources.filter((entry) => entry.project === first.project.name && !removed.has(entry.id))) {
-    for (const file of [inside(first.project.localPath, resource.path), assetRegistryFile(context, resource.id)]) {
-      const loaded = await loadBytes(file);
-      if (!loaded.bytes) continue;
-      for (const name of assetNames(loaded.bytes)) shared.add(name);
-      entries.push(byteEntry(file, loaded.bytes, loaded.bytes));
+  const resources = first.catalog.value.resources.filter((entry) => entry.project === first.project.name);
+  const known = new Set(resources.map((entry) => entry.path));
+  const discovered = await discoverResources(context, first.project.name);
+  // An unregistered document or an executable board can have references outside the managed JSON bundle.
+  const incomplete = discovered.some((entry) => !known.has(entry.path))
+    || resources.some((entry) => !removed.has(entry.id) && entry.readOnly);
+  if (!incomplete) {
+    for (const resource of resources) {
+      if (!removed.has(resource.id)) scan(await managementBundle(context, resource.id), shared, true);
     }
   }
   const assets = [];
@@ -2550,7 +2563,7 @@ async function ownedAssets(context, bundles, entries) {
     const file = inside(first.project.localPath, `docs/flows/assets/${name}`);
     const loaded = await loadBytes(file);
     if (!loaded.bytes) fail(409, 'corrupt_resource', 'A referenced editor asset is not available.');
-    assets.push({ name, file, ...loaded, shared: shared.has(name) });
+    assets.push({ name, file, ...loaded, shared: incomplete || shared.has(name) });
   }
   return assets;
 }

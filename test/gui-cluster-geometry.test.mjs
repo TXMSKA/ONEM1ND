@@ -12,16 +12,19 @@ test('cluster flight and reduced-motion final position use one deterministic tar
   assert.deepEqual(interpolateCamera(from,to,2),to);assert.deepEqual(clusterCamera([],{width:736,height:818}),from);
 });
 
-test('the existing camera fits free typed cards and visual frames without generating repository boxes', () => {
-  const snapshot = { units: [{ id: 'root:one', unit: 'one', role: 'executor', clusterId: 'repo' }],
-    layout: { nodes: { 'root:one': { x: -2000, y: 80 } }, cards: { 'note:memo': { x: 2000, y: 400 } }, frames: { empty: { x: 300, y: -300 } } },
+test('the existing camera fits the agents and the projects that hold them, and draws no box for a repository or a frame', () => {
+  const group = (id, members) => ({ id, title: id, members, link: { kind: 'none' } });
+  const snapshot = { units: [{ id: 'root:one', unit: 'one', role: 'executor', clusterId: 'repo' }], groups: [group('repo', ['root:one']), group('empty', [])],
+    layout: { nodes: { 'root:one': { x: -2000, y: 80 } }, cards: { 'note:memo': { x: 2000, y: 400 } }, frames: { empty: { x: 300, y: -300 } }, groups: { 'cluster:empty': { x: 300, y: -300 } } },
     canvas: { cards: [{ id: 'memo', kind: 'note', title: 'Memo', text: 'Scope.' }], groups: [{ id: 'empty', members: [] }] } };
   for (const far of [0, 1]) {
     const model = buildCanvasModel(snapshot, { far });
     const bounds = [...model.cards.map(card => ({ x: card.box.x, y: card.box.y, width: card.box.w, height: card.box.h })),
-      ...model.frames.map(frame => ({ x: frame.bounds.x, y: frame.bounds.y, width: frame.bounds.w, height: frame.bounds.h }))];
+      ...model.projects.map(project => ({ x: project.bounds.x, y: project.bounds.y, width: project.bounds.w, height: project.bounds.h }))];
     const viewport = { width: 730, height: 816 }, view = clusterCamera(bounds, viewport, 48, 1.15);
-    assert.equal(model.frames.length, 1);
+    assert.equal(model.projects.length, 2);
+    assert.equal(model.frames.length, 0);
+    assert.equal(model.cards.length, 2, 'one agent and the note');
     for (const box of bounds) {
       assert.ok(box.x * view.zoom + view.x >= 47.99);
       assert.ok(box.y * view.zoom + view.y >= 47.99);

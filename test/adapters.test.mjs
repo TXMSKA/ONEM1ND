@@ -6,6 +6,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { discoverAgents, discoverContent, loadAdapters, resolveAdapterPaths } from '../engine/discovery.mjs';
 import { autoRuleLine, planAgentAssets } from '../engine/install.mjs';
+import { createNativeLaunch } from '../engine/service/bridge.mjs';
+import { codexThreadParams, launchArgs } from '../engine/service/native-launch.mjs';
 
 const KIT_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -88,4 +90,27 @@ test('content discovery ignores README placeholders and exposes future knowledge
   assert.deepEqual(await discoverContent(root), [
     { id: 'knowledge:security', name: 'security', type: 'knowledge', commands: [] },
   ]);
+});
+
+// N1: under Electron the tool server entry carries ELECTRON_RUN_AS_NODE, and each program's launch forwards it to that
+// entry only.
+test('the tool server entry runs as Node under Electron and every launch forwards that to it', async () => {
+  const bridgeOf = electron => ({ electron, launches: new Map(), credentials: { revoke() {} }, endpoint: 'pipe', paths: { machine: 'DESKTOP', mind: 'C:/mind' } });
+  const mcpOf = (electron, client) => createNativeLaunch(bridgeOf(electron), { client, unitId: 'root:overseer' }).mcp;
+  assert.deepEqual(mcpOf(true, 'claude').env, [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }]);
+  assert.deepEqual(mcpOf(false, 'claude').env, []);
+  assert.equal(createNativeLaunch(bridgeOf(true), { client: 'claude', unitId: 'root:overseer' }).env.ELECTRON_RUN_AS_NODE, undefined);
+
+  const claude = electron => {
+    const args = launchArgs('claude', { nativeMcp: mcpOf(electron, 'claude') });
+    return JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers['onem1nd-relay'];
+  };
+  assert.deepEqual(claude(true).env, { ELECTRON_RUN_AS_NODE: '1' });
+  assert.equal('env' in claude(false), false);
+
+  const codex = electron => codexThreadParams({ cwd: 'C:/work', nativeMcp: mcpOf(electron, 'codex') }).config.mcp_servers['onem1nd-relay'];
+  assert.deepEqual(codex(true).env, { ELECTRON_RUN_AS_NODE: '1' });
+  assert.deepEqual(codex(true).env_vars, ['HIVEM1ND_SERVICE_BRIDGE', 'HIVEM1ND_SERVICE_GRANT']);
+  assert.equal('env' in codex(false), false);
+  // Cursor receives the entry as it is, in the shape its protocol takes.
 });

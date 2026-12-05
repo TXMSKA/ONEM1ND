@@ -2,12 +2,13 @@ import { createOperation, request } from "./api.mjs";
 import { applyLookTokens } from "./looks.mjs";
 import { element, icon, labelDialog, labeledField, pathIcon } from "./components.mjs";
 import { cardinal, formatNumber, formatShortTime, formatWhen, limitsUsage, syncUsage } from "./i18n.mjs";
-import { encodeHomeQr } from "./qr.mjs";
-import { renderQr } from "./qr-render.mjs";
 import { catalogLabel, clientLabel } from './clusters.mjs';
-import { startText } from './start-copy.mjs';
+import { lyraGrant, startText } from './start-copy.mjs';
 import { displayName, openContextMenu } from './hierarchy.mjs';
 import { addButton, renderAddedContent } from './add-view.mjs';
+import { renderSettingsAccount } from './settings-account.mjs';
+import { deviceText, renderDevicesPage } from './devices-view.mjs';
+import { createOfflinePage, renderAgentGroups } from './settings-agents.mjs';
 
 export function updateExpiry(home, nowMs) {
   if (!home?.enabled || !home.expiresAt) return { remainingSeconds: 0, expired: true };
@@ -142,22 +143,6 @@ export async function saveSettings(api, revision, patch, retained = null) {
   return finishOperation(api, operation);
 }
 
-export async function openHome(api, addresses, retained = null) {
-  const body = { enabled: true };
-  if (addresses?.length) body.addresses = addresses;
-  const operation = retained ?? createOperation({ method: "POST", path: "/settings/home-network", body });
-  return finishOperation(api, operation);
-}
-
-export async function closeHome(api, retained = null) {
-  const operation = retained ?? createOperation({
-    method: "POST",
-    path: "/settings/home-network",
-    body: { enabled: false },
-  });
-  return finishOperation(api, operation);
-}
-
 // The preview and the apply of one agent's configuration; Review all runs them for each agent in turn.
 export async function previewAgent(api, client, body, retained = null) {
   const operation = retained ?? createOperation({ method: "POST", path: `/settings/agents/${encodeURIComponent(client)}/preview`, body });
@@ -180,65 +165,51 @@ async function finishOperation(api, operation) {
   }
 }
 
-export function renderHomeGrant(document, grant, index, label) {
-  const payload = grant?.qrPayloads?.[index];
-  const host = element(document, "div", { "data-secret": "true" });
-  host.append(element(document, "p", { "data-code": grant?.shortCode ?? "", text: grant?.shortCode ?? "" }));
-  const links = element(document, "div", { class: "home-links" });
-  for (let item = 0; item < (grant?.links?.length ?? 0); item += 1) {
-    links.append(element(document, "button", {
-      type: "button",
-      class: "btn",
-      "data-link": String(item),
-      "aria-pressed": String(item === index),
-      text: new URL(grant.links[item]).origin,
-    }));
-  }
-  host.append(links);
-  if (payload) {
-    const svg = renderQr(document, encodeHomeQr(payload), label);
-    svg.setAttribute("data-qr", payload);
-    host.setAttribute("data-qr", payload);
-    host.append(svg);
-  }
-  return host;
-}
-
 export function renderSettings(document, model, t, actions) {
   const panel = element(document, "section", { class: "settings-panel", "data-settings": "true" });
-  const tabs = [["general", "settingsGeneral", "settings"], ["agents", "settingsAgents", "executor"],
-    ["projects", "settingsProjects", "document"], ["content", "settingsContent", "blueprint"]];
-  // Permissions was a tab of its own; a saved or requested "permissions" opens it where it lives now, at the end of Agents.
-  const requested = model.tab ?? "general";
-  const tab = requested === "permissions" ? "agents" : requested;
-  const bar = element(document, "div", { class: "settings-tabs", role: "tablist", "aria-label": t("settings") });
-  for (const [id, key, glyph] of tabs) {
-    const button = element(document, "button", { type: "button", role: "tab", id: `settings-tab-${id}`,
-      "data-settings-tab": id, "data-action": `settings-tab-${id}`, "aria-selected": String(tab === id), "aria-controls": "settings-page", tabindex: tab === id ? "0" : "-1",
+  const sections = [
+    ["account", "settingsAccount", "person"], ["devices", "settingsDevices", "devices"],
+    ["agents", "settingsAgents", "executor"], ["appearance", "settingsAppearance", "look"],
+    ["advanced", "settingsAdvanced", "settings"],
+  ];
+  const selected = model.tab === "permissions" ? "agents" : model.tab ?? "account";
+  const rail = element(document, "nav", { class: "settings-rail", "aria-label": t("settings") },
+    element(document, "h2", { text: t("settings") }));
+  const list = element(document, "div", { class: "settings-scroll", "data-settings-list": "true" });
+  if (model.loading && !(selected === "devices" && model.devices)) list.append(element(document, "p", { role: "status", text: t("loadingList") }));
+  if (model.error) list.append(element(document, "p", { role: "alert", text: model.error }),
+    settingsButton(document, "retry-settings", t("retry"), actions.onRetry));
+  const bodies = {
+    account: () => model.canManageAccount === false ? element(document, "p", { text: t("actionForbidden") }) : renderSettingsAccount(document, model.language, model.account, actions.onAccountAction),
+    devices: () => model.devices ? renderDevicesPage(document, model.devices, actions.devices)
+      : element(document, "p", { role: "status", text: t("loadingList") }),
+    agents: () => model.tab === "permissions" ? renderPermissionsPage(document, model, t, actions) : renderAgentList(document, model, t, actions),
+    appearance: () => renderAppearance(document, model, t, actions),
+    advanced: () => renderAdvanced(document, model, t, actions),
+  };
+  for (const [id, key, glyph] of sections) {
+    const button = element(document, "button", { type: "button", "data-settings-tab": id, "data-action": `settings-tab-${id}`,
+      "aria-controls": `settings-section-${id}`, "aria-current": selected === id ? "location" : null,
       onclick: () => actions.onTab?.(id) }, icon(document, glyph), t(key));
     button.addEventListener("keydown", event => {
-      const index = tabs.findIndex(item => item[0] === id);
-      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
-        : event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length : null;
+      const index = sections.findIndex(item => item[0] === id);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? sections.length - 1
+        : event.key === "ArrowDown" ? (index + 1) % sections.length
+        : event.key === "ArrowUp" ? (index + sections.length - 1) % sections.length : null;
       if (next === null) return;
       event.preventDefault();
-      actions.onTab?.(tabs[next][0], true);
+      const target = sections[next][0];
+      actions.onTab?.(target);
+      const selector = `[data-settings-tab="${target}"]`;
+      (document.querySelector?.(selector) ?? rail.querySelector(selector))?.focus();
     });
-    bar.append(button);
+    rail.append(button);
+    const heading = element(document, "h2", { id: `settings-heading-${id}`, text: t(key) });
+    // One block per tab: only the chosen tab's block is shown.
+    list.append(element(document, "section", { class: "settings-block", id: `settings-section-${id}`,
+      "data-settings-section": id, "aria-labelledby": `settings-heading-${id}`, hidden: selected === id ? null : "" }, heading, bodies[id]()));
   }
-  panel.append(element(document, "header", { class: "settings-header" }, element(document, "h2", { text: t("settings") }), bar,
-    renderMachinePicker(document, model, t, actions)));
-  if (model.readOnly) panel.append(element(document, "p", { class: "settings-offline", role: "status", "data-settings-readonly": "true",
-    text: t("settingsOfflineReport", { machine: model.machine, time: formatWhen(model.language, model.reportedAt) || t("unknown") }) }));
-  if (model.loading) panel.append(element(document, "p", { role: "status", text: t("loadingList") }));
-  if (model.error) panel.append(element(document, "p", { role: "alert", text: model.error }),
-    settingsButton(document, "retry-settings", t("retry"), actions.onRetry));
-  const page = element(document, "div", { id: "settings-page", role: "tabpanel", "aria-labelledby": `settings-tab-${tab}`, "data-settings-page": tab });
-  if (tab === "general") page.append(renderGeneral(document, model, t, actions));
-  if (tab === "agents") page.append(renderAgents(document, model, t, actions, requested === "permissions"));
-  if (tab === "projects") page.append(renderProjects(document, model, t, actions));
-  if (tab === "content") page.append(renderContent(document, model, t, actions));
-  panel.append(page);
+  panel.append(rail, list);
   return panel;
 }
 
@@ -310,10 +281,11 @@ function settingsFact(document, name, value, attributes = {}) {
 
 // A folded card: the title at the left, a muted status at the right and the content inside. It stays closed until asked.
 function settingsDisclosure(document, key, title, status, open, ...children) {
+  const target = ["settings-projects", "settings-content"].includes(key) ? key.slice(9) : null;
   const details = element(document, "details", { class: "settings-disclosure", "data-disclosure": key },
-    element(document, "summary", {}, icon(document, "chevronRight"), element(document, "span", { class: "settings-disclosure-title", text: title }),
+    element(document, "summary", { "data-action": target ? `settings-tab-${target}` : null }, icon(document, "chevronRight"), element(document, "span", { class: "settings-disclosure-title", text: title }),
       status ? element(document, "span", { class: "settings-disclosure-status", text: status }) : null),
-    element(document, "div", { class: "settings-disclosure-body" }, ...children));
+    element(document, "div", { class: "settings-disclosure-body", "data-settings-page": target }, ...children));
   if (open) { details.open = true; details.setAttribute("open", ""); }
   return details;
 }
@@ -325,8 +297,7 @@ function settingsNotice(document, tone, attributes, title, body, ...extra) {
     element(document, "div", { class: "settings-notice-text" }, element(document, "strong", { text: title }), ...lines), ...extra);
 }
 
-function renderGeneral(document, model, t, actions) {
-  const service = model.service ?? {};
+function renderAppearance(document, model, t, actions) {
   const looks = element(document, "div", { class: "settings-looks" });
   for (const look of LOOK_OPTIONS) {
     const preview = renderLookPreview(document, { id: look.id, label: t(look.label) }, model.look === look.id, actions.onLook);
@@ -345,28 +316,9 @@ function renderGeneral(document, model, t, actions) {
     choice(document, "language", "en", t("english"), model.language === "en", actions.onLanguage),
     choice(document, "language", "es", t("spanish"), model.language === "es", actions.onLanguage));
   for (const button of language.children) button.disabled = !model.canWrite;
-  const startup = element(document, "input", { type: "checkbox", "data-start-with-windows": "true", "aria-label": t("settingsStartup") });
-  startup.setAttribute("data-action", "settings-startup");
-  startup.checked = service.startWithWindows === true;
-  startup.disabled = !model.canWrite || model.readOnly || model.loading;
-  startup.addEventListener("change", () => actions.onStartup?.(startup.checked));
-  const restart = settingsButton(document, "settings-restart", t("settingsRestartShort"), actions.onRestart, !model.canWrite || model.readOnly || model.loading, true, retryGlyph(document));
-  restart.setAttribute("aria-label", t("settingsRestart"));
-  const relay = settingsCard(document, t("settingsService"), restart,
-    settingsFact(document, t("settingsState"), service.state === "running" ? t("finalRunningOn", { machine: service.machine }) : t(service.state === "stopped" ? "settingsStopped" : "unknown"), { "data-machine": service.machine ?? "" }),
-    settingsFact(document, t("settingsVersion"), service.version ?? t("unknown"), { "data-version": service.version ?? "" }),
-    settingsFact(document, t("settingsStarted"), formatWhen(model.language, service.startedAt) || t("unknown")),
-    element(document, "label", { class: "settings-line is-toggle" }, t("settingsStartup"), element(document, "span", {}, startup, t(startup.checked ? "finalOn" : "finalOff"))));
-  // Transport status remains diagnostic; it never offers a synchronization choice.
-  if (model.limits) relay.append(renderLimits(document, model, t));
-  if (model.issues?.length) relay.append(renderIssues(document, model, t, actions));
-  const coming = settingsButton(document, "relay-coming-soon", t("settingsComingSoon"), null, true);
   const importLook = settingsButton(document, "settings-import-look", model.importing ? t("importingTheme") : t("importTheme"), actions.onImportLook,
     !model.canWrite || model.importing, true, pathIcon(document, "M12 15V4M7 9l5-5 5 5M5 20h14"));
-  const lookNotes = [element(document, "div", { class: "settings-look-hints" },
-    element(document, "p", { class: "settings-hint", text: t("finalPreviewHint") }),
-    element(document, "p", { class: "settings-hint", text: t("importLookHint") }))];
-  // One line under the hints carries the import outcome: checking, refused, already there, or done.
+  const lookNotes = [];
   if (model.importing) {
     lookNotes.push(element(document, "p", { class: "settings-look-status", role: "status", "data-look-status": "importing", text: t("lookChecking", { file: model.lookFile || "ZIP" }) }));
   } else if (model.lookError) {
@@ -380,14 +332,53 @@ function renderGeneral(document, model, t, actions) {
   } else if (model.lookNotice) {
     lookNotes.push(element(document, "p", { class: "settings-look-status", role: "status", "data-look-notice": "true", text: model.lookNotice }));
   }
-  return element(document, "div", { class: "settings-columns" },
-    element(document, "div", { class: "settings-column" }, settingsCard(document, t("finalLook"), importLook, looks, ...lookNotes),
-    settingsSection(document, t("settingsLanguage"), language)),
-    element(document, "div", { class: "settings-column" }, relay, renderHome(document, model, t, actions),
-      settingsDisclosure(document, "settings-relay-plus", "Relay+", t("settingsComingSoon"), false, coming, element(document, "p", { text: t("settingsRelayPlus") })),
-      settingsDisclosure(document, "settings-locations", t("settingsLocations"), t("settingsLocationsStatus"), false,
-        settingsFact(document, "M1ND", model.locations?.mind || t("unknown")),
-        settingsFact(document, t("settingsStaging"), model.locations?.staging || t("unknown")))));
+  return element(document, "div", { class: "settings-groups" },
+    settingsGroup(document, "theme", t("settingsTheme"), looks, importLook, ...lookNotes),
+    settingsGroup(document, "language", t("settingsLanguage"), language));
+}
+
+function settingsGroup(document, id, title, ...children) {
+  return element(document, "div", { class: "settings-group", "data-settings-group": id },
+    element(document, "h3", { text: title }), element(document, "div", { class: "settings-group-body" }, ...children));
+}
+
+// A pre-release reads as the board writes it: 1.0.0-beta.1 is "1.0.0 beta" (2-5); any other version is shown as it is.
+export function versionLabel(version) {
+  const found = /^(\d+\.\d+\.\d+)-(alpha|beta|rc)(?:\.\d+)?$/.exec(String(version ?? ""));
+  return found ? `${found[1]} ${found[2]}` : String(version ?? "");
+}
+
+function renderAdvanced(document, model, t, actions) {
+  const service = model.service ?? {};
+  // Autostart as the board draws it (2-5): the state as a word, On or Off, and a button that turns it the other way.
+  const startsOn = service.startWithWindows === true;
+  const startup = settingsButton(document, "settings-startup", t(startsOn ? "p1TurnOff" : "p1TurnOn"), () => actions.onStartup?.(!startsOn), !model.canWrite || model.readOnly || model.loading, true);
+  const restart = settingsButton(document, "settings-restart", t("settingsRestartShort"), actions.onRestart, !model.canWrite || model.readOnly || model.loading, true, retryGlyph(document));
+  restart.setAttribute("aria-label", t("settingsRestart"));
+  const state = settingsFact(document, t("settingsState"), service.state === "running"
+    ? t("finalRunningOn", { machine: service.machine }) : t(service.state === "stopped" ? "settingsStopped" : "unknown"),
+    { "data-machine": service.machine ?? "" });
+  state.append(restart);
+  const relay = settingsGroup(document, "service", t("settingsService"), state,
+    settingsFact(document, t("settingsVersion"), versionLabel(service.version) || t("unknown"), { "data-version": service.version ?? "" }),
+    element(document, "div", { class: "settings-line is-toggle" }, element(document, "span", { text: t("settingsStartup") }),
+      element(document, "span", { "data-start-with-windows": String(startsOn), text: t(startsOn ? "finalOn" : "finalOff") }), startup));
+  // Transport status remains diagnostic; it never offers a synchronization choice.
+  if (model.limits) relay.append(renderLimits(document, model, t));
+  if (model.issues?.length) relay.append(renderIssues(document, model, t, actions));
+  const folder = settingsFact(document, deviceText(model.language, "folder"), model.locations?.mind || t("unknown"), { title: model.locations?.mind });
+  folder.setAttribute("data-mind-folder", "true");
+  if ((model.canManageAccount ?? model.devices?.canManage) && actions.devices?.onChangeFolder && !model.readOnly) folder.append(
+    settingsButton(document, "devices-change-folder", deviceText(model.language, "change"), actions.devices.onChangeFolder, false, true));
+  const advanced = element(document, "div", { class: "settings-groups" },
+    settingsGroup(document, "locations", t("settingsLocations"), folder,
+      settingsFact(document, t("settingsStaging"), model.locations?.staging || t("unknown"), { title: model.locations?.staging })),
+    relay, renderMachinePicker(document, model, t, actions));
+  if (model.readOnly) advanced.append(element(document, "p", { role: "status", "data-settings-readonly": "true",
+    text: t("settingsOfflineReport", { machine: model.machine, time: formatWhen(model.language, model.reportedAt) || t("unknown") }) }));
+  // Advanced: Locations, Service, then Content. Projects left Advanced.
+  advanced.append(settingsDisclosure(document, "settings-content", t("settingsContent"), "", false, renderContent(document, model, t, actions)));
+  return advanced;
 }
 
 // While the limits are normal the usage is one muted line; slowing or paused is a notice that says until when.
@@ -428,7 +419,43 @@ function renderIssues(document, model, t, actions) {
   return settingsNotice(document, "error", { "data-issues": "true" }, cardinal(model.language, "settingsIssues", issues.length), [t("settingsIssuesNote"), files], toggle);
 }
 
-function renderAgents(document, model, t, actions, permissionsOpen = false) {
+const OFFLINE_PAGE = createOfflinePage();
+
+function renderAgentList(document, model, t, actions) {
+  const disabled = !model.canWrite || model.readOnly || model.loading;
+  const lead = model.overseer?.runsIn?.client ?? model.agents?.defaultRunsIn?.client;
+  const picker = settingsButton(document, "change-runs-in", lead ? clientLabel(lead, model.language) : t("settingsNoAccount"),
+    actions.onOverseerAgent, disabled || !model.overseer, true);
+  picker.append(icon(document, "chevron"));
+  // Providers, Local, API keys and Local models, in the board's order (frames 2-1 to 2-4; settings-agents.mjs). The page that holds
+  // their state comes with the shell's account controller (settings-account.mjs); without one only what the shell already holds is drawn.
+  const page = model.agentsPage ?? model.account?.agentsPage ?? OFFLINE_PAGE;
+  const board = renderAgentGroups(document, { language: model.language, model, page, actions, disabled });
+  const grants = model.permissions?.unitGrants ?? [];
+  const firstUnit = grants[0]?.unitId;
+  const permissionCount = grants.length + (model.permissions?.agentPermissions?.length ?? 0);
+  let summary = permissionCount ? cardinal(model.language, "standingCount", permissionCount) : t("settingsPermissionsNone");
+  if (grants.length === permissionCount && firstUnit && grants.every(item => item.unitId === firstUnit && item.grant?.pattern?.command)) {
+    summary = t(grants.length === 1 ? "settingsCommandForOne" : "settingsCommandForOther", {
+      count: grants.length, name: model.unitInfo?.(firstUnit)?.name || firstUnit,
+    });
+  }
+  const integrations = settingsDisclosure(document, "settings-agents", t("settingsIntegrations"), "", false, renderAgents(document, model, t, actions));
+  const addAgent = settingsButton(document, "settings-add-agent", t("settingsAddAgent"), () => {
+    integrations.open = true;
+    integrations.setAttribute("open", "");
+    integrations.scrollIntoView?.({ block: "start" });
+    integrations.querySelector("[data-action='settings-scan']")?.focus();
+  }, disabled, true);
+  const permissions = settingsButton(document, "settings-open-permissions", t("settingsReviewPermissions"), () => actions.onTab?.("permissions"), false, true);
+  return element(document, "div", { class: "settings-groups", "data-agents-groups": "true" }, ...board.nodes, board.banner,
+    element(document, "div", { class: "settings-compact-card" }, startText(model.language, "overseerAgentTitle"), picker), addAgent,
+    element(document, "div", { class: "settings-compact-card" }, element(document, "div", { class: "settings-agent-identity" },
+      element(document, "strong", { text: t("settingsStandingTitle") }), element(document, "small", { text: summary })), permissions),
+    integrations);
+}
+
+function renderAgents(document, model, t, actions) {
   const disabled = !model.canWrite || model.readOnly || model.loading;
   const reviewDisabled = disabled || model.machine !== model.localMachine;
   const items = model.agents?.items ?? [];
@@ -440,12 +467,14 @@ function renderAgents(document, model, t, actions, permissionsOpen = false) {
   for (const agent of items) {
     const row = element(document, "div", { class: agent.found ? "settings-agent-row" : "settings-agent-row is-missing", "data-agent": agent.id });
     row.append(element(document, "span", { class: "settings-avatar", "aria-hidden": "true" }, icon(document, "executor")),
-      element(document, "div", { class: "settings-agent-identity" }, element(document, "strong", { text: agent.name }),
+      element(document, "div", { class: "settings-agent-identity" }, element(document, "strong", { text: catalogLabel(agent.name, agent.id, model.language) }),
         element(document, "small", { text: agent.found ? `CLI ${agent.version ?? t("unknown")}` : t("settingsNotFound") })));
     if (!agent.found) row.append(settingsButton(document, `settings-find-${agent.id}`, t("settingsFindIt"), () => actions.onFind?.(agent), disabled, true));
     else {
       const cli = element(document, "div", { class: "settings-agent-cli" });
-      if (agent.cli?.state === "connected") {
+      const grant = lyraGrant(model.language, agent);
+      if (grant) cli.append(element(document, "span", { text: grant }));
+      else if (agent.cli?.state === "connected") {
         cli.append(element(document, "span", { class: "settings-connected", text: t("settingsConnected") }));
         const modes = element(document, "div", { class: "settings-segment settings-agent-mode" });
         for (const [mode, key] of [["auto", "settingsAuto"], ["on-demand", "settingsOnDemand"]]) {
@@ -478,10 +507,17 @@ function renderAgents(document, model, t, actions, permissionsOpen = false) {
   if (!items.length) section.append(element(document, "p", { text: t("settingsNoAgents") }));
   if (model.machine !== model.localMachine && !model.readOnly) section.append(element(document, "p", { class: "settings-hint", text: t("settingsReviewOwner", { machine: model.machine }) }));
   for (const key of ["finalCliExplanation", "finalAppExplanation", "finalManualExplanation"]) section.append(element(document, "p", { class: "settings-hint", text: t(key) }));
-  const standing = model.permissions ? (model.permissions.unitGrants?.length ?? 0) + (model.permissions.agentPermissions?.length ?? 0) : null;
   const accounts = renderAccounts(document, model, t, actions);
-  return element(document, "div", { class: "settings-column" }, section, ...(accounts ? [accounts] : []), settingsDisclosure(document, "settings-permissions", t("settingsPermissions"),
-    standing === null ? "" : standing ? cardinal(model.language, "settingsPermissionsCount", standing) : t("settingsPermissionsNone"), permissionsOpen, renderPermissions(document, model, t, actions)));
+  return element(document, "div", { class: "settings-column" }, section, accounts);
+}
+
+// The page of the permissions always allowed (B21c, board frames 13.16 to 13.18): back to Agents, the title, every Always grant per
+// agent, then the permissions given to each agent client.
+function renderPermissionsPage(document, model, t, actions) {
+  const back = element(document, "button", { type: "button", class: "btn is-link settings-back", "data-action": "settings-back-agents", onclick: () => actions.onTab?.("agents") },
+    pathIcon(document, "M15 6l-6 6 6 6", "icon"), t("settingsAgents"));
+  return element(document, "div", { class: "settings-column settings-standing-page", "data-standing-page": "true" }, back,
+    element(document, "h3", { class: "settings-page-title", text: t("settingsAlwaysAllowed") }), renderPermissions(document, model, t, actions));
 }
 
 // The accounts of Claude Code and Codex on this machine, each with its setup state. Accounts belong to the machine the app runs on.
@@ -532,7 +568,7 @@ function renderAgentsNotice(document, model, t, actions, waiting, disabled) {
 
 function renderPermissions(document, model, t, actions) {
   const disabled = model.readOnly || model.loading;
-  const standing = settingsSection(document, t("settingsStanding"));
+  const standing = element(document, "div", { class: "settings-standing" });
   const agents = settingsSection(document, t("settingsAgentPermissions"));
   const row = (id, name, description, at, action, cannotWrite) => {
     const revoke = settingsButton(document, `settings-revoke-${id}`, t("revoke"), action, disabled || cannotWrite, true);
@@ -540,20 +576,56 @@ function renderPermissions(document, model, t, actions) {
     return element(document, "div", { class: "settings-grant", "data-permission": id }, element(document, "strong", { text: name }),
       element(document, "code", { text: description }), element(document, "small", { text: formatWhen(model.language, at) }), revoke);
   };
-  for (const item of model.permissions?.unitGrants ?? []) standing.append(row(item.grant.id, item.unitId,
-    item.grant.pattern?.command ?? `${item.grant.action}: ${JSON.stringify(item.grant.pattern)}`, item.grant.grantedAt,
-    () => actions.onRevokeGrant?.(item), !model.canRevoke || model.pendingGrants?.has(item.grant.id)));
+  standing.append(...renderStandingGrants(document, model, t, actions, disabled));
   for (const item of model.permissions?.agentPermissions ?? []) {
-    const automatic = item.actions.includes('native.automatic');
+    // The older automatic grant says nothing any more: working in its folders without asking is what every agent does.
+    if (item.actions.includes('native.automatic')) continue;
+    const automatic = item.actions.includes('native.ask-first');
     agents.append(row(item.id, automatic ? item.unitId : clientLabel(item.client, model.language), automatic ? startText(model.language, 'automaticPermission', { client: clientLabel(item.client, model.language) }) : item.actions.join(", "),
       item.grantedAt, () => actions.onRevokePermission?.(item), !model.canWrite));
   }
-  if ((model.permissions?.agentPermissions ?? []).some(item => item.actions.includes('native.automatic'))) agents.append(element(document, 'p', { class: 'settings-hint', text: startText(model.language, 'automaticRevokeHint') }));
-  standing.append(element(document, "p", { class: "settings-hint", text: t("finalStandingExplanation") }));
+  if ((model.permissions?.agentPermissions ?? []).some(item => item.actions.includes('native.ask-first'))) agents.append(element(document, 'p', { class: 'settings-hint', text: startText(model.language, 'automaticRevokeHint') }));
   agents.append(element(document, "p", { class: "settings-hint", text: t("finalAgentPermissionExplanation") }));
   if (!model.permissions?.unitGrants?.length) standing.append(element(document, "p", { text: t("settingsNoStanding") }));
   if (!model.permissions?.agentPermissions?.length) agents.append(element(document, "p", { text: t("settingsNoAgentPermissions") }));
   return element(document, "div", { class: "settings-permissions" }, standing, agents);
+}
+
+// Every "Always" grant, per agent (B21c, board frames 13.16 to 13.18): what each agent may do without asking, when and where it
+// was allowed, and Take back, which makes the agent ask again the next time.
+export function grantWords(grant, t) {
+  const pattern = grant?.pattern ?? {};
+  if (typeof pattern.command === 'string') return { verb: t('grantRun'), code: pattern.command };
+  if (grant?.action === 'file.write' && typeof pattern.path === 'string') return { verb: t('grantWrite'), code: pattern.path };
+  if (grant?.action === 'network.request' && pattern.origin) return { verb: t('grantNetwork'), code: `${pattern.method ?? 'GET'} ${pattern.origin}${pattern.path ?? ''}` };
+  return { verb: String(grant?.action ?? ''), code: JSON.stringify(pattern) };
+}
+
+export function renderStandingGrants(document, model, t, actions, disabled = false) {
+  const grants = model.permissions?.unitGrants ?? [];
+  const agents = new Map();
+  for (const item of grants) { if (!agents.has(item.unitId)) agents.set(item.unitId, []); agents.get(item.unitId).push(item); }
+  const nodes = [];
+  if (grants.length) nodes.push(element(document, 'p', { class: 'settings-hint sp-lead', 'data-standing-count': String(grants.length),
+    text: t('standingLead', { count: cardinal(model.language, 'standingCount', grants.length), agents: cardinal(model.language, 'standingAgents', agents.size) }) }));
+  for (const [unitId, items] of agents) {
+    const info = model.unitInfo?.(unitId) ?? { name: unitId, sub: '' };
+    const card = element(document, 'div', { class: 'sp-agent', 'data-standing-agent': unitId },
+      element(document, 'div', { class: 'sp-head' }, element(document, 'span', { class: 'sp-av', 'aria-hidden': 'true' }, icon(document, info.icon ?? 'executor')),
+        element(document, 'div', { class: 'sp-who' }, element(document, 'strong', { text: info.name }),
+          element(document, 'small', { text: [info.sub, cardinal(model.language, 'standingCount', items.length)].filter(Boolean).join(', ') }))));
+    for (const item of items) {
+      const words = grantWords(item.grant, t), at = item.grantedAt ?? item.grant.grantedAt, machine = item.machine ?? item.grant.machine ?? null;
+      const take = settingsButton(document, `settings-revoke-${item.grant.id}`, t('takeBack'), () => actions.onRevokeGrant?.(item), disabled || !model.canRevoke || model.pendingGrants?.has(item.grant.id), true);
+      take.setAttribute('aria-label', `${t('takeBack')}: ${info.name}, ${words.verb} ${words.code}`);
+      card.append(element(document, 'div', { class: 'settings-grant sp-grant', 'data-permission': item.grant.id },
+        element(document, 'div', { class: 'sp-what' }, element(document, 'strong', {}, `${words.verb} `, element(document, 'code', { text: words.code })),
+          element(document, 'small', { text: machine ? t('grantAllowedOn', { date: formatWhen(model.language, at), machine }) : t('grantAllowed', { date: formatWhen(model.language, at) }) })),
+        take));
+    }
+    nodes.push(card);
+  }
+  return nodes;
 }
 
 function renderProjects(document, model, t, actions) {
@@ -586,9 +658,13 @@ function renderProjects(document, model, t, actions) {
     if (link.kind !== "none") items.push({ id: "unlink", label: t("settingsUnlink"), danger: true, rule: items.length > 0, disabled: !canWrite, run: () => actions.onRemoveLink?.(link) });
     const more = !items.length ? null : element(document, "button", { type: "button", class: "settings-more", "data-action": "settings-link-more", "aria-haspopup": "menu",
       "aria-label": startText(model.language, "menuLabel", { name }), title: startText(model.language, "moreMenu") }, pathIcon(document, "M5 12h.1M12 12h.1M19 12h.1"));
-    more?.addEventListener("click", () => {
+    // The menu has the canvas menu's look (P8: openFinalMenu in main.mjs): nothing filled, and the focus held by the menu itself when the
+    // pointer opened it (a click with a position), by its first entry when the keyboard did.
+    more?.addEventListener("click", event => {
       const box = more.getBoundingClientRect?.();
-      openContextMenu(document, { x: box ? box.right - 210 : 0, y: box ? box.bottom + 6 : 0, items, label: startText(model.language, "menuLabel", { name }) });
+      const opened = openContextMenu(document, { x: box ? box.right - 210 : 0, y: box ? box.bottom + 6 : 0, anchor: box, pointer: (event?.detail ?? 0) > 0,
+        bounds: more.closest?.(".settings-scroll")?.getBoundingClientRect?.(), items: items.map(item => ({ ...item, primary: false })), label: startText(model.language, "menuLabel", { name }) });
+      opened?.menu?.setAttribute?.("data-canvas-menu", "true");
     });
     return element(document, "div", { class: "settings-link-row", "data-cluster-link": link.clusterId }, icon(document, link.kind === "folder" ? "folder" : "graph"),
       element(document, "strong", { class: "settings-link-name", text: name }), place(link), more);
@@ -611,7 +687,7 @@ function renderProjects(document, model, t, actions) {
 
 function renderContent(document, model, t, actions) {
   const content = model.content;
-  if (!content) return element(document, "p", { text: t("loadingList") });
+  if (!content) return null;
   const draft = model.contentDraft ?? content;
   const select = (item, field) => {
     if (item.additionId) {
@@ -699,7 +775,8 @@ export function renderClientReview(document, review, t, actions) {
   const dialog = element(document, "dialog", { class: "dialog settings-review", "data-settings-review": review.agent.id });
   const heading = element(document, "h2", { text: t("settingsConnectTitle", { client: review.target === "app" ? review.agent.app.name : `${review.agent.name} CLI` }) });
   labelDialog(dialog, heading);
-  dialog.append(heading, element(document, "p", { text: t("finalReviewExplanation", { machine: review.machine }) }));
+  dialog.append(heading, element(document, "p", { text: t("finalReviewExplanation", { machine: review.machine }) }),
+    element(document, "p", { class: "settings-hint", "data-review-fact": "true", text: t("settingsReviewFact") }));
   const selected = review.selected;
   const apply = settingsButton(document, "settings-apply", "", () => actions.onApply?.([...selected]));
   const update = () => { apply.textContent = t("settingsApply", { count: selected.size }); apply.disabled = !selected.size; };
@@ -782,75 +859,6 @@ export function renderReviewAll(document, review, t, actions) {
   dialog.append(element(document, "div", { class: "dialog-actions" }, settingsButton(document, "settings-review-cancel", t("cancel"), () => dialog.close(), false, true),
     settingsButton(document, "settings-apply-all", t("settingsApplyAll"), () => actions.onApplyAll?.(review), !review.items.some(({ preview }) => preview.changes.some(change => !change.optional)))));
   return dialog;
-}
-
-function renderHome(document, model, t, actions) {
-  const home = model.home;
-  const expiry = updateExpiry(home, model.now ?? Date.now());
-  const open = Boolean(home?.enabled) && !expiry.expired;
-  const body = [element(document, "p", { text: t("finalPhoneHint") })];
-  if (!open) {
-    body.push(element(document, "p", { text: t("homeClosed") }));
-  } else {
-    body.push(element(document, "p", { "data-phone-count": home.phoneCount ?? "unknown", text: Number.isInteger(home.phoneCount)
-      ? t(home.phoneCount === 1 ? "finalPhoneStatus" : "finalPhoneStatusPlural", { time: formatShortTime(model.language, home.expiresAt), count: home.phoneCount })
-      : `${t("homeActive", { time: formatShortTime(model.language, home.expiresAt) })} ${t("settingsPhoneCountUnknown")}` }));
-    const hours = Math.floor(expiry.remainingSeconds / 3600), minutes = Math.floor(expiry.remainingSeconds % 3600 / 60);
-    body.push(element(document, "p", { "data-remaining": String(expiry.remainingSeconds), text: expiry.remainingSeconds < 60
-      ? t("finalAccessClosesSoon") : t("finalAccessCloses", { hours, minutes }) }));
-  }
-  const grant = !expiry.expired ? model.grant : null;
-  if (grant?.qrPayloads?.length) {
-    const dialog = element(document, "dialog", { class: "dialog settings-phone-dialog", "data-phone-dialog": "true" });
-    const heading = element(document, "h2", { text: t("settingsOpenPhone") });
-    labelDialog(dialog, heading);
-    dialog.append(heading, element(document, "p", { text: t("finalPhoneHint") }),
-      element(document, "div", { class: "settings-phone-columns" }, renderHomeGrant(document, grant, model.selected ?? 0, t("qrTitle")),
-        element(document, "div", {}, element(document, "p", { text: t("finalTypeCode") }),
-          element(document, "p", { "data-secret": "true", text: grant.shortCode }),
-          element(document, "p", { text: t("finalAccessCloses", { hours: Math.floor(expiry.remainingSeconds / 3600), minutes: Math.floor(expiry.remainingSeconds % 3600 / 60) }) }),
-          element(document, "p", { text: t("finalNewCodeHint") }))),
-      element(document, "div", { class: "dialog-actions" }, settingsButton(document, "close-home", t("settingsCloseAccess")),
-        settingsButton(document, "phone-done", t("finalDone"), () => actions.onDismissHome?.())));
-    dialog.addEventListener("cancel", event => { event.preventDefault(); actions.onDismissHome?.(); });
-    dialog.addEventListener("keydown", event => {
-      if (event.key === "Escape") { event.preventDefault(); actions.onDismissHome?.(); }
-      if (event.key !== "Tab") return;
-      const controls = [...dialog.querySelectorAll("button, input")].filter(control => !control.disabled);
-      if (event.shiftKey && document.activeElement === controls[0]) { event.preventDefault(); controls.at(-1)?.focus(); }
-      else if (!event.shiftKey && document.activeElement === controls.at(-1)) { event.preventDefault(); controls[0]?.focus(); }
-    });
-    body.push(dialog);
-  }
-  else if (open) body.push(element(document, "p", { text: t("noGrantSecret") }));
-  if (model.canManage && !open) {
-    body.push(addressField(document, t));
-    body.push(element(document, "div", { class: "settings-actions" },
-      element(document, "button", { type: "button", class: "btn is-secondary", "data-action": "open-home", text: t("settingsOpenPhone") })));
-  } else if (model.canManage && home?.enabled) {
-    body.push(addressField(document, t));
-    body.push(element(document, "div", { class: "settings-actions" },
-      element(document, "button", { type: "button", class: "btn is-secondary", "data-action": "replace-home", text: t("settingsOpenPhone") }),
-      element(document, "button", { type: "button", class: "btn", "data-action": "close-home", text: t("settingsCloseAccess") })));
-  }
-  // A grant is shown in a dialog inside this disclosure, so it stays open while the dialog is.
-  const block = settingsDisclosure(document, "settings-phone", t("settingsPhone"),
-    open ? t("settingsOpenUntil", { time: formatShortTime(model.language, home.expiresAt) }) : t("settingsClosed"), Boolean(grant?.qrPayloads?.length), ...body);
-  block.setAttribute("data-home", open ? "open" : "closed");
-  block.addEventListener("click", (event) => {
-    const link = event.target?.closest?.("[data-link]");
-    if (link) actions.onSelect?.(Number(link.getAttribute("data-link")));
-    const action = event.target?.closest?.("[data-action]")?.getAttribute("data-action");
-    if (action === "open-home" || action === "replace-home") actions.onOpen?.(block.querySelector("[data-addresses]")?.value ?? "", action === "replace-home");
-    if (action === "close-home") actions.onClose?.();
-  });
-  return block;
-}
-
-function addressField(document, t) {
-  const input = element(document, "input", { "data-addresses": "true", "data-keep": "home|addresses" });
-  input.value = "";
-  return labeledField(document, t("addressLabel"), t("addressHint"), input);
 }
 
 function choice(document, kind, value, label, selected, onChoose) {

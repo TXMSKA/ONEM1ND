@@ -97,6 +97,19 @@ test('a chat picture is uploaded, sent and read only through a chat that shows i
   await assert.rejects(postChatAsset(stranger, chat.id, { contentType: 'image/png', bytesBase64: PNG.toString('base64') }), { code: 'not_chat_member' });
 });
 
+test('G5: the sketch a person sends keeps the id of the offer message it answers', async (t) => {
+  const { fixture, context } = await world(t);
+  const chat = (await createChat(context, { members: ['project:shop:executor-shop'] })).chat;
+  const parts = [{ kind: 'sketch-board', path: BOARD, label: 'Home screen', offer: 'offer-1_a' }];
+  const posted = await postChat(context, chat.id, { body: 'Sketch: Home screen', attachments: parts });
+  assert.deepEqual(posted.message.attachments, parts);
+  const stored = (await readdir(path.join(fixture.paths.mind, 'user', 'relay', 'chats', chat.id))).filter(name => name.endsWith('.md'));
+  const texts = await Promise.all(stored.map(name => readFile(path.join(fixture.paths.mind, 'user', 'relay', 'chats', chat.id, name), 'utf8')));
+  assert.ok(texts.some(text => text.includes('"offer":"offer-1_a"')), 'the stored message names the offer');
+  await assert.rejects(postChat(context, chat.id, { body: 'x', attachments: [{ kind: 'sketch-board', path: BOARD, offer: 'not valid!' }] }), { code: 'invalid_body' });
+  await assert.rejects(postChat(context, chat.id, { body: 'x', attachments: [{ kind: 'link', path: 'https://example.com', offer: 'offer-1' }] }), { code: 'invalid_body' });
+});
+
 test('a picture an agent sent to the person shows in their direct chat', async (t) => {
   const { fixture, context } = await world(t);
   const chat = (await createChat(context, { members: ['project:shop:executor-shop'] })).chat;

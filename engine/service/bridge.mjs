@@ -1,5 +1,6 @@
+import { acceptedPolicy } from '../relay/record-auth.mjs';
+import { listDurableDirectory, readDurableFile } from '../relan/durable-files.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -61,6 +62,8 @@ export async function openBridge(options = {}) {
     relay: options.relay ?? null,
     operations: options.operations ?? {},
     ownerShutdown: options.ownerShutdown ?? null,
+    // Under Electron process.execPath is the app itself, which runs a script only when told to behave as Node.
+    electron: options.electron ?? Boolean(process.versions.electron),
     settled: new Map(),
     sockets: new Set(),
     server: null,
@@ -122,7 +125,7 @@ export function createNativeLaunch(bridge, request) {
       name: 'onem1nd-relay',
       command: process.execPath,
       args: [fileURLToPath(new URL('../../cli/index.mjs', import.meta.url)), 'relay', 'mcp', '--mind-path', bridge.paths.mind, '--client', request.client],
-      env: [],
+      env: bridge.electron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : [],
     },
     ready(nativeSessionId) {
       if (typeof nativeSessionId !== 'string' || !nativeSessionId || bridge.launches.get(secret) !== launch) {
@@ -196,7 +199,7 @@ export async function initializeNativeEntry({ controller, bridge, request, regis
   const readMatches = async () => {
     const found = [];
     for (const name of await jsonNames(directory)) {
-      const policy = await readJson(path.join(directory, name));
+      const policy = acceptedPolicy(bridge.paths, path.basename(name, '.json'), await readJson(path.join(directory, name)));
       const binding = policy?.binding;
       if (binding?.nativeSessionId !== proof.nativeSessionId || binding.client !== proof.client || binding.machine !== proof.machine) continue;
       if (binding.unitId && binding.unitId !== proof.unitId || !binding.unitId && binding.unit !== registration.unit) continue;
@@ -238,7 +241,7 @@ export async function renewPlanWakeLease(context, run, binding) {
   if (await context.adapters?.[binding.client]?.confirm?.(binding) !== true) return { pausedReason: 'wake_unavailable' };
   const exact = { unit: parseUnitId(binding.unitId).unit, unitId: binding.unitId, client: binding.client, machine: binding.machine, nativeSessionId: binding.nativeSessionId };
   try {
-    const relay = await createRelay({ mindPath: context.paths.mind, hostname: binding.machine, sessionId: binding.sessionId, client: binding.client });
+    const relay = await createRelay({ mindPath: context.paths.mind, hostname: binding.machine, localDirectory: context.paths.localDirectory, aclRunner: context.store?.aclRunner, sessionId: binding.sessionId, client: binding.client });
     if (!await relay.wakePersistence.resolveBinding(exact)) await relay.register({ unit: exact.unit, unitId: exact.unitId, client: exact.client,
       nativeSessionId: exact.nativeSessionId, hostSessionId: binding.sessionId });
     const status = await controller.renewRunLease(exact, { runId: run.id, role: binding.role, hostSessionId: binding.sessionId });
@@ -262,7 +265,7 @@ export async function maintainPlanActorWake(context, run, binding) {
     return await controller.maintainActor(native, { ...binding, hostSessionId: binding.sessionId }, { verify,
       inbox: async () => {
         const rows = [];
-        for (const name of await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+        for (const name of await listDurableDirectory(directory)) {
           if (!isUuid(path.basename(name, '.json'))) continue;
           const bytes = await readBytes(context.store, path.join(directory, name));
           if (bytes) {
@@ -456,7 +459,7 @@ async function activeWake(bridge, proof, unitId) {
   const names = await jsonNames(directory);
   let chosen = null;
   for (const name of names) {
-    const policy = await readJson(path.join(directory, name));
+    const policy = acceptedPolicy(bridge.paths, path.basename(name, '.json'), await readJson(path.join(directory, name)));
     const binding = policy?.binding ?? {};
     if (binding.unitId !== unitId || binding.nativeSessionId !== proof.nativeSessionId || binding.client !== proof.client || binding.machine !== proof.machine) continue;
     if (policy.enabled !== true || policy.pausedReason) continue;
@@ -470,17 +473,13 @@ async function activeWake(bridge, proof, unitId) {
 }
 
 async function jsonNames(directory) {
-  try {
-    return (await readdir(directory)).filter((name) => /^[A-Za-z0-9._-]+\.json$/.test(name));
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  return (await listDurableDirectory(directory)).filter((name) => /^[A-Za-z0-9._-]+\.json$/.test(name));
 }
 
 async function readJson(file) {
+  const bytes = await readDurableFile(file);
   try {
-    return JSON.parse(await readFile(file, 'utf8'));
+    return JSON.parse(bytes);
   } catch {
     return null;
   }

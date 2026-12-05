@@ -1,6 +1,6 @@
+import { listDurableDirectory, readDurableFile } from '../relan/durable-files.mjs';
 import { PRODUCT_VERSION } from '../version.mjs';
 import { randomUUID } from 'node:crypto';
-import { open, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { admitMessage } from '../sync/limits.mjs';
 import { noteSync, openSync, stageTransaction } from '../sync/store.mjs';
@@ -14,17 +14,28 @@ import { assertGitCapability, assertReadableInScope, readScopedFile, requestScop
 import { carryHostConversation } from '../relay/carry-over.mjs';
 import { recordActivity } from './watch.mjs';
 import { atomicWrite, commitTransaction, readBytes, revisionOf, withLocalChanges, withReceipt } from './store.mjs';
-import { lyraToolDefinitions, validateLyraInput } from './lyra.mjs';
+import { LYRA_ASKS, lyraToolDefinitions, validateLyraInput } from './lyra.mjs';
 import { paginate, readCollection, readDetail, readProjection, viewBatch } from './projection.mjs';
 import { postMailbox, readMailbox } from './chats.mjs';
 import { loadTask } from './tasks.mjs';
 import { customRoleText } from './state.mjs';
 import { additionsForUnit, readScopedAdditions } from './additions.mjs';
-import { assertNoLinks } from './paths.mjs';
 import { openInApp } from './app-bridge.mjs';
 import { assertPlanActor, callPlanTool, planToolSchemas, planBindingForSession, planFileTool, assertOrdinaryRunSend, readPlanInbox } from './runs.mjs';
 import { readCanvasContext, readCanvasNote } from './canvas-connections.mjs';
 import { assertOverseerCreation, createConversation, createConversationGroup } from './conversations.mjs';
+import { createTeam } from './teams.mjs';
+import { BROWSER_TOOLS, browserToolSchemas, callBrowserTool } from './browser-tools.mjs';
+import { noteToolReply } from './turn-answer.mjs';
+import { createAsk, readAskStatus, readGrantedFile, requestRead } from './asks.mjs';
+import { ensureKeyMasking, maskSavedKeysDeep } from './api-keys.mjs';
+
+// What an agent sends through a tool is cut of every saved API key before it is checked, stored or shown (package G1 follow-up):
+// the three ways in are `dispatch`/`callTool` (the agents of programs), `callLocalTool` (the local model) and runs.mjs `callPlanTool`.
+async function withoutSavedKeys(context, value) {
+  await ensureKeyMasking(context);
+  return maskSavedKeysDeep(value);
+}
 
 const PROTOCOL = '2025-03-26';
 const MUTATIONS = new Set(['blueprint_create', 'void_create', 'blueprint_add_node', 'blueprint_update_node', 'blueprint_remove_node', 'blueprint_reply_comment', 'void_replace_range', 'void_reply_comment']);
@@ -32,8 +43,31 @@ const MUTATIONS = new Set(['blueprint_create', 'void_create', 'blueprint_add_nod
 export function localToolNames(context) {
   return lyraToolDefinitions().filter(tool => context.localPlanBinding?.unitId !== null || tool.name.startsWith('plan_') || ['m1nd_read', 'file_read', 'file_write'].includes(tool.name)).filter(tool => !tool.name.startsWith('plan_') || tool.name === 'plan_propose'
     || context.localPlanBinding && (tool.name !== 'plan_dispatch' || context.localPlanBinding.lead === true)).filter(tool => tool.name !== 'plan_propose'
-    || !context.localPlanBinding && context.localLead === true).filter(tool => !['conversation_create', 'canvas_group_create'].includes(tool.name)
-      || context.localCreation === true).map(tool => tool.name);
+    || !context.localPlanBinding && context.localLead === true).filter(tool => !['conversation_create', 'canvas_group_create', 'team_create'].includes(tool.name)
+      || context.localCreation === true).map(tool => tool.name).reduce(fitToLyra(context), []);
+}
+
+// Lyra takes at most 16 tools in one turn (Lyra packages/service/src/tools.ts:38 `toolSelection ... .max(16)` and :134 `select`, which refuses `true`
+// when the app has more than 16; ONEM1ND's own check is `boundedRequest` in lyra.mjs). Each local agent gets what its role needs within that: every
+// tool its role has, and the five of the browser (decision 12 addition) unless that is more than 16. Then the least needed go first. The Overseer, which
+// creates teams and does not test pages, gives up the browser first; an agent of a plan gives up the direct messages (the plan's own send and read are
+// the same) and the asking and granting of folders, which a conversation agent has, and last its ask_person.
+export const LYRA_TURN_TOOLS = 16;
+const GIVE_UP_CREATOR = ['browser', 'read_granted', 'ask_status', 'read_request'];
+const GIVE_UP_PLAN = ['message_send', 'message_read', 'read_granted', 'ask_status', 'read_request', 'ask_person'];
+const GIVE_UP_AGENT = ['read_granted', 'ask_status', 'read_request'];
+function fitToLyra(context) {
+  let dropped = null;
+  return (kept, name, index, all) => {
+    if (dropped === null) {
+      const order = context.localCreation === true ? GIVE_UP_CREATOR : context.localPlanBinding ? GIVE_UP_PLAN : GIVE_UP_AGENT;
+      dropped = new Set();
+      // The browser goes whole or not at all: five tools that do not work together are no use.
+      for (const candidate of order) { if (all.length - dropped.size <= LYRA_TURN_TOOLS) break; for (const name of candidate === 'browser' ? BROWSER_TOOLS : [candidate]) if (all.includes(name)) dropped.add(name); }
+    }
+    if (!dropped.has(name)) kept.push(name);
+    return kept;
+  };
 }
 
 function localText(value) {
@@ -72,7 +106,8 @@ function localOutput(value) {
 
 // Both schema validation and ownership run again here, even if the upstream service validated input.
 export async function callLocalTool(context, registration, event, signal) {
-  const verify = () => context.localPlanBinding?.role ? assertPlanActor(context, context.localPlanBinding.runId) : verifiedSessionScope(context);
+  if (event && typeof event === 'object' && event.input !== undefined) event = { ...event, input: await withoutSavedKeys(context, event.input) };
+  const verify =() => context.localPlanBinding?.role ? assertPlanActor(context, context.localPlanBinding.runId) : verifiedSessionScope(context);
   await verify();
   if (registration.client !== 'lyra' || registration.machine !== context.paths.machine
     || registration.unitId !== context.principal.unitId || registration.sessionId !== context.principal.sessionId) throw new CoreError(403, 'forbidden', 'The local callback cannot change its actor.');
@@ -80,10 +115,10 @@ export async function callLocalTool(context, registration, event, signal) {
   if (!isUuid(event?.id) || !localToolNames(context).includes(event.name) || !['allowed', 'ask'].includes(event.permission)) throw new CoreError(403, 'forbidden', 'This tool is unavailable to the local actor.');
   const args = validateLyraInput(event.name, event.input);
   const tool = lyraToolDefinitions().find(item => item.name === event.name);
-  if (['conversation_create', 'canvas_group_create'].includes(event.name)) {
+  if (['conversation_create', 'canvas_group_create', 'team_create'].includes(event.name)) {
     try {
       signal?.throwIfAborted();
-      await assertOverseerCreation(context, args);
+      await assertOverseerCreation(context, event.name === 'team_create' ? null : args); // a team's members are not canvas references
       return await transactLegacy(context, `lyra/${event.name}`, args, registration, 'local', async () => {
         if (!await approveLocalTool(context, tool, args, args.requestId, signal)) return { error: 'denied', ...(event.permission === 'ask' ? { decision: 'once' } : {}) };
         await verify(); signal?.throwIfAborted();
@@ -101,7 +136,8 @@ export async function callLocalTool(context, registration, event, signal) {
   const value = await transactLegacy(context, `lyra/${event.name}`, { ...args, requestId: event.id }, registration, 'local', async () => {
     try {
       signal?.throwIfAborted();
-      if (!context.localPlanBinding && (tool.effect !== 'read' || event.permission === 'ask')) {
+      // An ask is itself the person's decision in the conversation; it needs no approval of its own.
+      if (!context.localPlanBinding && !LYRA_ASKS.includes(event.name) && (tool.effect !== 'read' || event.permission === 'ask')) {
         if (!await approveLocalTool(context, tool, args, event.id, signal)) return { error: 'denied', ...(event.permission === 'ask' ? { decision: 'once' } : {}) };
       }
       await verify(); signal?.throwIfAborted();
@@ -133,7 +169,13 @@ async function approveLocalTool(context, tool, args, id, signal) {
 }
 
 async function waitLocalApproval(context, id, signal) {
-  const deadline = Date.now() + Math.min(context.nativeApprovalTimeoutMs ?? 120000, 120000);
+  // A turn that is stopped leaves no card waiting: the listener is set before the first check, and every way out that is
+  // not the person's answer closes the card.
+  const cancel = () => import('./approvals.mjs').then(module => module.cancelApproval(context, id)).catch(() => {});
+  signal?.addEventListener('abort', cancel, { once: true });
+  let answered = false;
+  try {
+  const deadline = context.nativeApprovalTimeoutMs ? Date.now() + context.nativeApprovalTimeoutMs : Infinity;
   for (;;) {
     signal?.throwIfAborted();
     const plan = context.localPlanBinding?.role ? await assertPlanActor(context, context.localPlanBinding.runId) : null;
@@ -142,17 +184,29 @@ async function waitLocalApproval(context, id, signal) {
     const approval = await readApproval(context, id);
     if (approval.unitId !== (plan?.actorId ?? context.principal.unitId) || approval.sessionId !== context.principal.sessionId
       || Date.parse(approval.expiresAt) <= context.now() || Date.now() >= deadline) return false;
-    if (!['pending', 'answering'].includes(approval.state)) return approval.state === 'approved';
+    if (!['pending', 'answering'].includes(approval.state)) { answered = true; return approval.state === 'approved'; }
     await new Promise(resolve => {
       const finish = () => { clearTimeout(timer); signal?.removeEventListener('abort', finish); resolve(); };
       const timer = setTimeout(finish, 25); signal?.addEventListener('abort', finish, { once: true });
     });
   }
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    if (!answered) await cancel();
+  }
+}
+
+// The tools of the hidden browser, for an agent of a program and for the local model: the folders a file address may name are the session's.
+export function runBrowserTool(context, actor, name, args) {
+  const inFolders = file => assertReadableInScope({ ...context, principal: { audience: 'agent', unitId: actor.unitId, sessionId: actor.sessionId, client: actor.client } }, file).then(() => true, () => false);
+  return callBrowserTool(context, { unitId: actor.unitId, sessionId: actor.sessionId }, name, args, { inFolders });
 }
 
 async function executeLocalTool(context, registration, name, args, id, signal) {
+  if (BROWSER_TOOLS.includes(name)) return runBrowserTool(context, { unitId: registration.unitId, sessionId: registration.sessionId, client: registration.client }, name, args);
   if (name === 'conversation_create') return createConversation(context, args);
   if (name === 'canvas_group_create') return createConversationGroup(context, args);
+  if (name === 'team_create') return createTeam(context, args);
   if (name === 'message_send') await assertOrdinaryRunSend(context);
   if (context.localPlanBinding?.role && name === 'm1nd_read') {
     const binding = await assertPlanActor(context, context.localPlanBinding.runId);
@@ -184,6 +238,13 @@ async function executeLocalTool(context, registration, name, args, id, signal) {
     return { messages };
   }
   if (name === 'plan_propose') return (await import('./plans.mjs')).proposePlan(context, args);
+  if (['ask_person', 'read_request', 'ask_status', 'read_granted'].includes(name)) {
+    const agent = { ...context, principal: { audience: 'agent', unitId: registration.unitId, sessionId: registration.sessionId } };
+    if (name === 'ask_person') return createAsk(agent, { ...args, requestId: args.requestId ?? id });
+    if (name === 'read_request') return requestRead(agent, { ...args, requestId: args.requestId ?? id });
+    if (name === 'ask_status') return readAskStatus(agent, args.askId, { offset: args.offset, limit: args.limit });
+    return readGrantedFile(agent, args);
+  }
   if (name.startsWith('plan_')) return context.localPlanBinding.tools[name](args, { actor: context.principal, signal });
   return readLocalResource(context, registration, args);
 }
@@ -218,15 +279,12 @@ async function readLocalResource(context, registration, args) {
       return { resourceId: args.resourceId, excerpt: customRoleText({ name: unit.roleName, description: unit.roleDescription }).slice(0, 7000) };
     }
     const file = args.resourceId === 'rules' ? path.join(context.paths.mind, 'rules.md') : path.join(context.paths.mind, 'roles', `${unit.role}.md`);
-    await assertNoLinks(file, { root: context.paths.mind });
-    const handle = await open(file, 'r');
-    try {
-      const state = await handle.stat();
+    const bytes = await readDurableFile(file, { store: { confineRoot: context.paths.mind }, validate(state) {
       if (!state.isFile() || state.nlink !== 1 || state.size > 1048576) throw new CoreError(413, 'body_too_large', 'The role text exceeds its bound.');
-      const text = await handle.readFile('utf8');
-      await verifiedSessionScope(context);
-      return { resourceId: args.resourceId, excerpt: text.slice(0, 7000) };
-    } finally { await handle.close(); }
+    } });
+    if (bytes === null) throw Object.assign(new Error('Role text is absent.'), { code: 'ENOENT' });
+    await verifiedSessionScope(context);
+    return { resourceId: args.resourceId, excerpt: bytes.toString('utf8').slice(0, 7000) };
   }
   if (args.resourceId.startsWith('task:')) {
     const task = await loadTask(context, parseTaskId(args.resourceId.slice(5)).id);
@@ -281,10 +339,15 @@ export function toolSchemas() {
       title: { type: 'string', minLength: 1, maxLength: 240 }, members: { type: 'array', maxItems: 255, items: { type: 'string', maxLength: 300 } },
       position: canvasPosition, expectedLayoutRevision: revision, requestId,
     }, ['title', 'members', 'requestId']),
+    tool('team_create', 'Create a team as the registered Overseer: one agent for each member and the group chat that holds them, with its lead (the member at position leader, the first by default). Name a client only when the person asked for it; one that is not connected refuses the whole call, nothing is made, and the refusal names the clients that are connected: tell the person which. Reuse requestId after a lost response. This does not launch work.', {
+      title: { type: 'string', minLength: 1, maxLength: 240 }, requestId, leader: { type: 'integer', minimum: 0, maximum: 11 },
+      members: { type: 'array', minItems: 2, maxItems: 12, items: { type: 'object', properties: { templateId: { type: 'string', minLength: 1, maxLength: 60 }, name: { type: 'string', minLength: 1, maxLength: 128 },
+        client: { type: 'string', enum: ['claude', 'codex', 'cursor', 'lyra'] } }, required: ['templateId'], additionalProperties: false } },
+    }, ['title', 'members', 'requestId']),
     tool('canvas_context', 'List the handoff recipients and note references attached to this owned agent. Connections grant no execution or file authority.', {}, []),
     tool('canvas_note_read', 'Read one plain-text note attached to this owned agent.', { noteId: resourceId }, ['noteId']),
     ...planToolSchemas(),
-    tool('plan_propose', 'Propose a plan to the person as a draft card in the chat of the cluster this agent leads. Nothing is built or sent; new tasks go to the lead until the person changes them.', { clusterId: resourceId, title: { type: 'string', maxLength: 240 }, branch: { type: 'string', maxLength: 240 },
+    tool('plan_propose', 'Propose a plan to the person as a draft card in the chat of the cluster this agent leads. Nothing is built or sent; new tasks go to the lead until the person changes them. Match each task to the protocols that fit it (protocol_list) and name them in its protocols: the person ticks which stay.', { clusterId: resourceId, title: { type: 'string', maxLength: 240 }, branch: { type: 'string', maxLength: 240 },
       tasks: { type: 'array', maxItems: 50, items: { type: 'object' } }, requestId }, ['clusterId', 'title', 'tasks']),
     tool('native_permission', 'Resolve one exact native file or process permission for this owned actor.', { toolName: label, input: { type: 'object' }, cwd: { type: 'string', maxLength: 4096 }, requestId }, ['toolName', 'input', 'cwd', 'requestId']),
     tool('file_read', 'Read one bounded file through the owned session scope.', { path: { type: 'string', maxLength: 4096 }, approvalId: requestId }, ['path']),
@@ -292,7 +355,28 @@ export function toolSchemas() {
     tool('git_execute', 'Execute one separately approved scoped Git instruction.', { intentId: requestId, requestId }, ['intentId', 'requestId']),
     tool('git_request', 'Request a separate explicit instruction for one reviewed scoped commit or push.', { action: { type: 'string', enum: ['git.commit', 'git.push'] }, repository: { type: 'string', maxLength: 4096 }, branch: label,
       paths: { type: 'array', maxItems: 256, items: { type: 'string', maxLength: 4096 } }, message: { type: 'string', maxLength: 10000 }, remote: label, requestId }, ['action', 'repository', 'branch', 'paths', 'requestId']),
-    tool('session_open', 'Ask the person to open one connected CLI for a registered unit on this machine.', { client: { type: 'string', enum: ['claude', 'codex', 'cursor'], maxLength: 32 }, machine: label, unitId: { type: 'string', maxLength: 256 }, runMode: { type: 'string', enum: ['task', 'chat'] }, taskId: { type: ['string', 'null'], maxLength: 256 }, requestId }, ['client', 'machine', 'unitId', 'runMode', 'taskId', 'requestId']),
+    tool('session_open', 'Ask the person to open one connected CLI for a registered unit on this device.', { client: { type: 'string', enum: ['claude', 'codex', 'cursor'], maxLength: 32 }, machine: label, unitId: { type: 'string', maxLength: 256 }, runMode: { type: 'string', enum: ['task', 'chat'] }, taskId: { type: ['string', 'null'], maxLength: 256 }, requestId }, ['client', 'machine', 'unitId', 'runMode', 'taskId', 'requestId']),
+    tool('ask_person', 'Ask the person one thing in this conversation: choose one of 2 to 8 options, or type a line. The ask waits behind earlier ones; read the answer with ask_status. Nothing in the answer grants file, Git or session authority.', {
+      shape: { type: 'string', enum: ['choose', 'type'] }, title: { type: 'string', minLength: 1, maxLength: 160 }, purpose: { type: 'string', maxLength: 400 },
+      options: { type: 'array', maxItems: 8, items: { type: 'object', properties: { label: { type: 'string', minLength: 1, maxLength: 120 }, detail: { type: 'string', maxLength: 200 } }, required: ['label'], additionalProperties: false } },
+      placeholder: { type: 'string', maxLength: 120 }, requestId }, ['shape', 'title', 'requestId']),
+    tool('read_request', 'Ask the person to read up to 32 absolute folders or files, with a one-line purpose. The service measures them (files, size; no links followed) and never offers secrets, tokens, account files or credentials. Nothing is readable until the person grants all, some or none; read the grant with ask_status and each file with read_granted. Stop withdraws the grant.', {
+      paths: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 4096 } }, purpose: { type: 'string', minLength: 1, maxLength: 400 }, requestId }, ['paths', 'purpose', 'requestId']),
+    tool('ask_status', 'Read one ask of this agent: its state (pending, answered, declined, reading, stopped, done, stale), the answer, and for a reading the granted files (paged by offset) and the progress.', {
+      askId: resourceId, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 500 } }, ['askId']),
+    tool('read_granted', 'Read one granted text file of a reading (up to 60,000 characters from start). Each file read counts towards the progress the person sees; a stopped reading refuses.', {
+      askId: resourceId, path: { type: 'string', maxLength: 4096 }, start: { type: 'integer', minimum: 0 }, end: { type: 'integer', minimum: 0 } }, ['askId', 'path']),
+    tool('pass_word', 'As the leader of a room, pass the word on one message of the person to another member of the room: a line in the room says so and that member answers in your place.', {
+      chatId: resourceId, messageId: resourceId, unitId: { type: 'string', maxLength: 256 } }, ['chatId', 'messageId', 'unitId']),
+    tool('resolve_conflict', 'As the lead of the agents whose work met in one file, decide a file the person asked you about: side copy keeps the version of the agent copy, side folder keeps the version in the folder. One file per call; the person may also pick on the card.', {
+      askId: resourceId, path: { type: 'string', minLength: 1, maxLength: 1024 }, side: { type: 'string', enum: ['copy', 'folder'] } }, ['askId', 'path', 'side']),
+    // P19 (D9, A:Q19, A:Q20): the protocols of the mind, the answer to Check and the report of each step of a run.
+    tool('protocol_list', 'List the protocols of the mind (name, purpose, scope, trigger, number of steps), or read one in full by name. Use it to match the work to the protocols that fit it: a plan lists them per task, Check offers the ones that fit what changed.', { name: { type: 'string', maxLength: 80 } }, []),
+    tool('protocol_offer', 'Answer Check: say which protocols fit what changed in this conversation, one short reason each, or an empty list when none fits. Offer only the ones that match, never every protocol; nothing runs until the person chooses.', {
+      matches: { type: 'array', maxItems: 64, items: { type: 'object', properties: { name: { type: 'string', maxLength: 80 }, why: { type: 'string', maxLength: 240 } }, required: ['name'], additionalProperties: false } } }, ['matches']),
+    tool('protocol_report', 'Report one step of a protocol the person chose to run: the protocol, the step number, the number of steps, one verdict (pass, fail, not applicable, not run, not verifiable) and, for a fail, what you observed. Set stop to true only on a fail that is the case named by the stop line of the protocol, which ends the protocol there.', {
+      protocol: { type: 'string', maxLength: 80 }, step: { type: 'integer', minimum: 1, maximum: 100 }, steps: { type: 'integer', minimum: 1, maximum: 100 },
+      verdict: { type: 'string', enum: ['pass', 'fail', 'not applicable', 'not run', 'not verifiable'] }, finding: { type: 'string', maxLength: 1000 }, stop: { type: 'boolean' } }, ['protocol', 'step', 'steps', 'verdict']),
     tool('session_complete', 'Acknowledge terminal delivery or failure of this assigned task; wait for native completion before the CLI closes.', { outcome: { type: 'string', enum: ['delivered', 'failed'] }, taskId: { type: ['string', 'null'], maxLength: 256 }, requestId }, ['outcome', 'requestId']),
     tool('blueprint_create', 'Create a Blueprint format 4 JSON board with one frame in docs/flows/boards/<id>.json in this agent\'s project; the agent is attached to it.', { title: documentTitle, requestId }, ['title', 'requestId']),
     tool('blueprint_open', 'Read one Blueprint format 4 board and its threads; revision and commentsRevision are the SHA-256 of the same JSON bytes. Legacy module boards are read-only imports.', { resourceId }, ['resourceId']),
@@ -304,6 +388,8 @@ export function toolSchemas() {
     tool('void_create', 'Create a Void text in this agent\'s project, for a document or copy; the agent is attached to it.', { title: documentTitle, requestId }, ['title', 'requestId']),
     tool('void_open', 'Read one Void text.', { resourceId }, ['resourceId']),
     tool('void_replace_range', 'Apply or propose a text range.', { resourceId, k: { type: 'string', maxLength: 240 }, lang: { type: 'string', maxLength: 16 }, start: { type: 'integer', minimum: 0 }, end: { type: 'integer', minimum: 0 }, expectedText: text, replacement: text, expectedRevision: revision, mode: { type: 'string', enum: ['apply', 'propose'] }, threadId: label, expectedCommentsRevision: revision, requestId }, ['resourceId', 'k', 'lang', 'start', 'end', 'expectedText', 'replacement', 'expectedRevision', 'requestId']),
+    // The hidden browser every agent gets (decision 12 addition, board 4-08).
+    ...browserToolSchemas(),
     tool('void_reply_comment', 'Reply on a Void comment.', { resourceId, threadId: label, text, expectedCommentsRevision: revision, requestId }, ['resourceId', 'threadId', 'text', 'expectedCommentsRevision', 'requestId']),
   ];
 }
@@ -349,6 +435,7 @@ function checkArgs(name, args) {
 function valueMatches(rule, value) {
   if (rule.anyOf) return rule.anyOf.some(choice => valueMatches(choice, value));
   if (Array.isArray(rule.type)) return value === null && rule.type.includes('null') || typeof value === 'string' && rule.type.includes('string') && value.length <= (rule.maxLength ?? Infinity);
+  if (rule.type === 'boolean') return typeof value === 'boolean';
   if (rule.type === 'number') return typeof value === 'number' && Number.isFinite(value) && value >= (rule.minimum ?? -Infinity) && value <= (rule.maximum ?? Infinity);
   if (rule.type === 'integer') return Number.isInteger(value) && value >= (rule.minimum ?? 0) && value <= (rule.maximum ?? Number.MAX_SAFE_INTEGER);
   if (rule.type === 'object') return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && (!rule.properties
@@ -364,6 +451,7 @@ function valueMatches(rule, value) {
 }
 
 export async function callTool(context, name, args) {
+  args = await withoutSavedKeys(context, args);
   if (name === 'send_message') await assertOrdinaryRunSend(context);
   const value = await runTool(context, name, args);
   if (name.startsWith('plan_') || await planBindingForSession(context, context.principal?.sessionId ?? context.credential?.sessionId)) return value;
@@ -382,12 +470,12 @@ async function runTool(context, name, args) {
   }
   if (name.startsWith('plan_')) return callPlanTool(context, name, args);
   const planBinding = await planBindingForSession(context, context.principal?.sessionId ?? context.credential?.sessionId);
-  if (['conversation_create', 'canvas_group_create'].includes(name)) {
+  if (['conversation_create', 'canvas_group_create', 'team_create'].includes(name)) {
     if (planBinding) throw new CoreError(403, 'forbidden', 'Plan actors cannot create conversations or canvas groups.');
     const registration = await canonicalRegistration(context);
     if (!await proveBinding(context, registration)) throw new CoreError(403, 'forbidden', 'The Overseer process is no longer owned.');
     await assertOverseerCreation(context);
-    return name === 'conversation_create' ? createConversation(context, args) : createConversationGroup(context, args);
+    return name === 'conversation_create' ? createConversation(context, args) : name === 'team_create' ? createTeam(context, args) : createConversationGroup(context, args);
   }
   if (planBinding && ['list_inbox', 'read_inbox', 'history'].includes(name)) {
     if (args.unit !== undefined && args.unit !== planBinding.unitId || args.nativeSessionId !== undefined && args.nativeSessionId !== planBinding.nativeSessionId
@@ -399,6 +487,33 @@ async function runTool(context, name, args) {
   }
   if (planBinding && ['file_read', 'file_write'].includes(name)) return planFileTool(context, name, { ...args, expectedRevision: args.expectedRevision ?? null });
   if (planBinding?.unitId === null) throw new CoreError(403, 'forbidden', 'A direct plan actor may use only its bound plan tools.');
+  if (['ask_person', 'read_request', 'ask_status', 'read_granted'].includes(name)) {
+    await canonicalRegistration(context);
+    const agent = { ...context, principal: { audience: 'agent', unitId: context.credential.unitId, sessionId: context.credential.sessionId } };
+    if (name === 'ask_person') return createAsk(agent, args);
+    if (name === 'read_request') return requestRead(agent, args);
+    if (name === 'ask_status') return readAskStatus(agent, args.askId, { offset: args.offset, limit: args.limit });
+    return readGrantedFile(agent, args);
+  }
+  if (name === 'resolve_conflict') {
+    await canonicalRegistration(context);
+    const agent = { ...context, principal: { audience: 'agent', unitId: context.credential.unitId, sessionId: context.credential.sessionId } };
+    return import('./work-copies.mjs').then(module => module.resolveConflictAsLead(agent, args));
+  }
+  if (['protocol_list', 'protocol_offer', 'protocol_report'].includes(name)) {
+    await canonicalRegistration(context);
+    const agent = { ...context, principal: { audience: 'agent', unitId: context.credential.unitId, sessionId: context.credential.sessionId } };
+    return import('./checks.mjs').then(module => module.callProtocolTool(agent, name, args));
+  }
+  if (BROWSER_TOOLS.includes(name)) {
+    await canonicalRegistration(context);
+    return runBrowserTool(context, context.credential, name, args);
+  }
+  if (name === 'pass_word') {
+    await canonicalRegistration(context);
+    const agent = { ...context, principal: { audience: 'agent', unitId: context.credential.unitId, sessionId: context.credential.sessionId } };
+    return import('./rooms.mjs').then(module => module.passWord(agent, args.chatId, args.messageId, { unitId: args.unitId }));
+  }
   if (name === 'canvas_context') return readCanvasContext(context);
   if (name === 'canvas_note_read') return readCanvasNote(context, args.noteId);
   if (name === 'native_permission') {
@@ -481,6 +596,7 @@ export async function dispatch(context, message) {
   if (method === 'ping') return { jsonrpc: '2.0', id: rpcId, result: {} };
   if (method === 'tools/list') return { jsonrpc: '2.0', id: rpcId, result: { tools: await listedTools() } };
   if (method === 'tools/call') {
+    if (params.arguments !== undefined) params.arguments = await withoutSavedKeys(context, params.arguments);
     const problem = checkArgs(params.name, params.arguments ?? {});
     if (problem?.code === -32601 && await legacyNamed(params.name)) {
       try {
@@ -577,18 +693,14 @@ async function canonicalRegistration(context) {
     throw new CoreError(403, 'forbidden', 'The tool needs a bound agent session.');
   }
   const directory = path.join(context.paths.mind, 'user', 'relay', 'sessions');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-  }
+  const names = await listDurableDirectory(directory);
   let match = null;
   for (const name of names) {
     if (!/^[A-Za-z0-9._-]+\.json$/.test(name)) continue;
+    const bytes = await readDurableFile(path.join(directory, name));
     let record;
     try {
-      record = JSON.parse(await readFile(path.join(directory, name), 'utf8'));
+      record = JSON.parse(bytes);
     } catch {
       continue;
     }
@@ -656,18 +768,13 @@ async function proveBinding(context, registration) {
   });
   if (confirmed !== true) return false;
   const directory = path.join(context.paths.localDirectory, 'session-starts');
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false;
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    const bytes = await readDurableFile(path.join(directory, name));
     let journal;
     try {
-      journal = JSON.parse(await readFile(path.join(directory, name), 'utf8'));
+      journal = JSON.parse(bytes);
     } catch {
       continue;
     }
@@ -679,17 +786,12 @@ async function proveBinding(context, registration) {
 
 async function sessionStopped(context, sessionId) {
   const directory = path.join(context.paths.mind, 'user', 'relay', 'session-status', sessionId);
-  let names = [];
-  try {
-    names = await readdir(directory);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false;
-    throw error;
-  }
+  const names = await listDurableDirectory(directory);
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    const bytes = await readDurableFile(path.join(directory, name));
     try {
-      const record = JSON.parse(await readFile(path.join(directory, name), 'utf8'));
+      const record = JSON.parse(bytes);
       if (record?.state === 'stopped') return true;
     } catch {
       continue;
@@ -730,6 +832,9 @@ async function transactLegacy(context, name, args, registration, method, run) {
 }
 
 async function commitMindFile(context, destination, bytes) {
+  // A board an agent's message carries gets the picture of its screen before it is committed, outside the lock of local changes (decision 21, board 4-07c).
+  const relative = path.relative(context.paths.mind, destination).split(path.sep).join('/');
+  if (/^user\/relay\/chats\/[^/]+\/(?!chat\.md$)[^/]+\.md$/.test(relative)) bytes = await import('./chats.mjs').then(module => module.withBoardPicturesInFile(context, bytes));
   return withLocalChanges(context.store, () => commitMindFileLocked(context, destination, bytes));
 }
 
@@ -740,6 +845,9 @@ async function commitMindFileLocked(context, destination, bytes) {
   }
   const normalized = relative.split(path.sep).join('/');
   const current = await readBytes(context.store, destination);
+  const chatFile = !current && /^user\/relay\/chats\/([^/]+)\/(?!chat\.md$)[^/]+\.md$/.exec(normalized);
+  const turn = chatFile ? await import('./chats.mjs').then(module => module.withTurnParts(context, chatFile[1], bytes)) : null;
+  if (turn) bytes = turn.bytes;
   const id = randomUUID();
   await commitTransaction(context.store, {
     id,
@@ -751,9 +859,21 @@ async function commitMindFileLocked(context, destination, bytes) {
     }],
     events: [],
   });
+  turn?.spend();
   const sync = context.sync ?? openSync({ store: context.store, paths: context.paths, now: () => context.now?.() ?? Date.now() });
   const changes = await stageTransaction(sync, [{ target: { kind: 'mind', path: normalized }, bytes }], { transactionId: id });
   noteSync(context, changes.length ? 'pending' : 'local');
+  const sent = !current && /^user\/relay\/chats\/([^/]+)\/(?!chat\.md$)[^/]+\.md$/.exec(normalized);
+  if (sent) {
+    const { announceChatMessage } = await import('./chats.mjs');
+    const message = await announceChatMessage(context, sent[1], normalized, bytes);
+    if (message?.fromId) {
+      noteToolReply(context, message.fromId, sent[1], message.body);
+      const { noteRoomReply } = await import('./rooms.mjs');
+      await noteRoomReply(context, sent[1], message.fromId, message.id).catch(error => { process.stderr.write(`ONEM1ND: the room did not take the reply: ${error?.code ?? 'error'}
+`); });
+    }
+  }
   if (typeof context.pulse?.changed === 'function') {
     const result = await context.pulse.changed(changes.map((change) => change.id));
     if (result?.published === true) noteSync(context, 'published');

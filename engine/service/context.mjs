@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises';
+import { listDurableDirectory, durableFileFailure } from '../relan/durable-files.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CoreError, canonicalJson, isUuid, uuidV8 } from './identity.mjs';
@@ -6,6 +6,7 @@ import { checkRevision, commitTransaction, readBytes, revisionOf, withLocks } fr
 import { contextSession } from './adapters.mjs';
 import { contextBootstrap, contextHistory } from './chats.mjs';
 import { publishDomainEvents } from './events.mjs';
+import { maskSavedKeysDeep } from './api-keys.mjs';
 
 const unavailable = () => { throw new CoreError(409, 'context_unavailable', 'The native context cannot be verified.'); };
 const unknown = () => ({ used: null, capacity: null, unit: 'unknown', percent: null, estimated: false, budgets: null });
@@ -44,7 +45,8 @@ async function owner(context, sessionId, write = false) {
 
 const directory = (context, sessionId) => path.join(context.paths.localDirectory, 'contexts', sessionId);
 const statePath = (context, sessionId) => path.join(directory(context, sessionId), 'context.json');
-const bytesOf = value => Buffer.from(`${canonicalJson(value)}\n`);
+// Everything kept here is the agent's conversation: a saved API key it repeats is cut before it is written (QA2-A finding 1).
+const bytesOf = value => Buffer.from(`${canonicalJson(maskSavedKeysDeep(value))}\n`);
 const entry = (file, before, after) => ({ resource: file, recordPath: file, private: true, beforeRevision: revisionOf(before), afterBytes: bytesOf(after) });
 const projected = (value, bytes) => ({ sessionId: value.sessionId, generationId: value.generationId, revision: revisionOf(bytes),
   ...value.meter, dismissed: value.dismissed, operation: value.operation });
@@ -150,6 +152,7 @@ async function execute(context, binding, value, before) {
       { requestId, generationId: replacement.generationId ?? randomUUID(), replacement, summary, bootstrap })], events: [] });
     return reconcile(context, binding, value, before);
   } catch (error) {
+    if (durableFileFailure(error)) throw error;
     return save(context, file, before, { ...value, operation: { ...value.operation, state: 'failed',
       error: { code: error.code === 'context_unavailable' ? error.code : 'context_unconfirmed', message: 'The current context was kept; retry reconciles this same operation.' } } });
   } finally { await binding.adapter.releaseContext?.(binding.registration); }
@@ -180,13 +183,11 @@ async function reconcile(context, binding, value, before) {
 }
 
 export async function recoverContexts(context) {
-  let names;
-  try { names = await readdir(path.join(context.paths.localDirectory, 'contexts')); }
-  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  const names = await listDurableDirectory(path.join(context.paths.localDirectory, 'contexts'));
   for (const sessionId of names.filter(isUuid)) {
     const bytes = await readBytes(context.store, statePath(context, sessionId));
     if (!bytes || JSON.parse(bytes).operation?.state !== 'pending') continue;
-    const binding = await contextSession(context, sessionId).catch(() => null);
+    const binding = await contextSession(context, sessionId).catch(error => { if (durableFileFailure(error)) throw error; return null; });
     if (binding) await withLocks(context.store, [`context:${sessionId}`], () => reconcile(context, binding, JSON.parse(bytes), bytes));
   }
 }

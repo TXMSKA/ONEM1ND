@@ -91,3 +91,12 @@ test('the installed Void skill leaves the modules only the service loads in the 
   const shipped = skill.supportFiles.map((support) => support.relativePath);
   assert.ok(!shipped.includes('comments.mjs') && !shipped.includes('text.mjs'), `shipped: ${shipped.join(', ')}`);
 });
+
+test('the installed Widgets skill leaves the kit files only the service reads in the kit', async () => {
+  const kitPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const { assets } = await listInstallableAssets(kitPath);
+  const skill = assets.find((asset) => asset.type === 'feature' && path.basename(path.dirname(asset.sourcePath)) === 'widgets');
+  assert.ok(skill?.mainContent?.includes('name: widgets'), 'the Widgets skill is installable from widgets.md');
+  const shipped = skill.supportFiles.map((support) => support.relativePath);
+  assert.ok(!shipped.includes('widget.css') && !shipped.includes('widget.js'), `shipped: ${shipped.join(', ')}`);
+});

@@ -11,7 +11,8 @@ function action(document,text,id,glyph,primary,busy,callback){
 }
 export function renderPlanCard(document,model,actions={}){
   const t=(key,values)=>startText(model.language,key,values);
-  const root=element(document,'section',{class:'plan-card'+(model.phase==='warning'?' is-warning':''),'aria-label':t('plan',{title:model.title})});
+  // A plan ready to run is the one ask card (B21a) in its plan shape: edit, then run.
+  const root=element(document,'section',{class:'plan-card'+(model.phase==='warning'?' is-warning':'')+(model.phase==='ready'?' ask-card':''),'data-ask-shape':model.phase==='ready'?'plan':null,'aria-label':t('plan',{title:model.title})});
   root.append(element(document,'header',{class:'plan-title'},svg(document,paths.list,15),
     element(document,'strong',{text:t('plan',{title:model.title})}),element(document,'span',{class:'plan-branch'},svg(document,paths.graph,11),element(document,'span',{text:model.branch}))));
   for(const[ordinal,task]of model.tasks.entries()){
@@ -37,8 +38,7 @@ export function renderPlanCard(document,model,actions={}){
   const controls=element(document,'div',{class:'plan-actions'});
   if(model.phase==='ready'){
     controls.append(action(document,t('run'),'run-plan','play',true,model.busy,()=>actions.onRun?.()),
-      action(document,t('edit'),'edit-plan','edit',false,model.busy,()=>actions.onEdit?.()),
-      element(document,'span',{class:'plan-note',text:t('editableHint')}));
+      action(document,t('edit'),'edit-plan','edit',false,model.busy,()=>actions.onEdit?.()));
   }else if(model.phase==='warning'){
     if(model.problem?.kind==='stalled')controls.append(
       action(document,t('stopStep'),'stop-step','stop',true,model.busy,()=>actions.onStopStep?.()),

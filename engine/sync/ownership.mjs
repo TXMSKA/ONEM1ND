@@ -25,7 +25,17 @@ export async function claimDirectory(directory) {
   server.unref();
   const port = server.address().port;
   const file = path.join(claims, `${token}.json`);
-  const save = (record) => writeDurable({ confineRoot: directory }, file, Buffer.from(canonicalJson(record)), [directory]);
+  // Other claimants read this record while it is replaced; on Windows the replace then fails with EPERM or EBUSY until they let go,
+  // longer than the writer's own short retry under many claimants (B16), so the record is written again for up to about a second.
+  const save = async (record) => {
+    for (let attempt = 1; ; attempt += 1) {
+      try { return await writeDurable({ confineRoot: directory }, file, Buffer.from(canonicalJson(record)), [directory]); }
+      catch (error) {
+        if (!['EPERM', 'EBUSY'].includes(error.code) || attempt >= 20) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 10 + Math.floor(Math.random() * 30)));
+      }
+    }
+  };
   let releasing;
   const release = () => {
     releasing ??= (async () => {
@@ -37,11 +47,18 @@ export async function claimDirectory(directory) {
   const liveClaims = async () => {
     const records = await Promise.all((await readdir(claims)).filter((name) => /^[0-9a-f-]{36}\.json$/.test(name)).map(async (name) => {
       const claimFile = path.join(claims, name);
+      if (name === `${token}.json`) return null;
       let record;
       try {
         await assertNoLinks(claimFile);
         record = JSON.parse(await readFile(claimFile, 'utf8'));
-      } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        // On Windows a record that another claimant is replacing at that moment cannot be opened (EPERM, EBUSY). It counts as a
+        // claimant still choosing its ticket: it is read again, and one that stays unreadable ends in store_in_use at the deadline (B16).
+        if (['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) return { unreadable: true, choosing: true, ticket: 0 };
+        throw error;
+      }
       // Only endpoint claims identify an owner; provisional PID-only records were never shipped.
       if (!isUuid(record?.token) || name !== `${record.token}.json` || typeof record.choosing !== 'boolean'
         || !Number.isSafeInteger(record.ticket) || record.ticket < 0

@@ -1,12 +1,13 @@
+import { listDurableDirectory, lstatDurableFile, readDurableFile, writeDurableFile } from '../relan/durable-files.mjs';
 import { watch } from 'node:fs';
-import { lstat, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { hashBytes } from './identity.mjs';
 import { assertNoLinks, resolveTarget } from './paths.mjs';
 import { noteProjectionChange, readBytes, withLocalChanges, withoutLocalChanges } from './store.mjs';
 import { observeExternal, readComments, readEditor } from './editors.mjs';
 import { appAgentsChanged, observeAppFiles, setAppObservationScheduler, stopAppObservation } from './app-bridge.mjs';
-import { eligibleTargets, observationSnapshot, observeLocalChange, settleAppliedMarker, targetKey, withVersionBatch } from '../sync/store.mjs';
+import { eligibleTargets, observationSnapshot, observeLocalChange, ownStagedFolder, ownStagedWrite, settleAppliedMarker, targetKey, withVersionBatch } from '../sync/store.mjs';
 
 const SLICE_MS = 60;
 const SLICE_TARGETS = 400;
@@ -41,24 +42,88 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
   let baselineRun = null;
   let appTimer = null;
   let appRunning = null;
+  // Events under the M1ND's user folder that may be the service's own writes, held until the next drain decides (package F6b).
+  const ownEvents = [];
+  const userRoot = path.join(runtime.paths.mind, 'user');
   context.store.localChangesWatched = true;
-  setAppObservationScheduler(context, schedule);
+  setAppObservationScheduler(context, () => schedule());
+  // An import applied to an editor's document is what the editor shows from that moment (package G11). It becomes the editor's
+  // baseline at once, without outside history: an outside edit that lands before a pass has read the imported bytes records them
+  // as its "before", not the document from before the import.
+  const appliedWriteObservers = context.store.appliedWriteObservers ??= new Set();
+  async function adoptAppliedWrite(target, bytes) {
+    if (closed || target?.kind !== 'project') return;
+    const entry = (await resources()).find(item => item.project === target.project && item.path === target.path);
+    if (!entry || entry.readOnly || entry.kind !== 'void') return;
+    await observeExternal(context, entry.id, { baseline: true, bytes });
+  }
+  appliedWriteObservers.add(adoptAppliedWrite);
 
-  function schedule() {
+  // `own` is an event under the user folder with its name. It is held for the drain, which passes over the whole M1ND unless
+  // every held event is one of the service's own staged writes. Anything else marks the M1ND dirty, as every event did before.
+  function schedule(own = null) {
     if (closed) return;
     // Whatever moved on disk, the next read of the M1ND builds it again.
     noteProjectionChange(context.store);
-    dirty = true;
-    if (!baselineDone || timer || running) return;
+    if (own && baselineDone) ownEvents.push(own);
+    else dirty = true;
+    arm();
+  }
+
+  function arm() {
+    if (closed || !baselineDone || timer || running) return;
     timer = setTimeout(() => {
       timer = null;
       // A drain scheduled during the startup reconcile must wait for it, not run beside it under its lease.
-      running = withoutLocalChanges(() => drain()).catch(report).finally(() => {
+      running = withoutLocalChanges(async () => {
+        const events = ownEvents.splice(0);
+        if (!dirty && events.length > 0 && await ownOnly(events)) return;
+        if (events.length > 0) dirty = true;
+        await drain();
+      }).catch(report).finally(() => {
         running = null;
-        if (dirty && !closed) schedule();
+        if ((dirty || ownEvents.length > 0) && !closed) arm();
       });
     }, 75);
     timer.unref?.();
+  }
+
+  // Whether every event names what the service itself staged, read under the same lock a pass takes, so a write of the service
+  // that is still on its way has finished and is staged. A file passes when it still holds the bytes staged here and the staged
+  // version is what a pass would find (no import marker on it): the pass would only note it. The temporary file of such a write
+  // and a change of the folder holding one pass with it. Anything else, or any error, answers false and the pass runs.
+  async function ownOnly(events) {
+    try {
+      return await withLocalChanges(context.store, async () => {
+        const snapshot = await observationSnapshot(runtime.sync);
+        const noted = new Map();
+        for (const { event, name } of events) {
+          const file = path.join(userRoot, name);
+          const own = ownStagedWrite(context.store, file);
+          if (own) {
+            if (snapshot.markers.has(own.key)) return false;
+            const bytes = await readBytes(context.store, file);
+            if ((bytes ? hashBytes(bytes) : null) !== own.hash || !await snapshot.unchanged(own.target, bytes, bytes === null)) return false;
+            noted.set(own.key, { target: own.target, present: bytes !== null });
+            continue;
+          }
+          const temporary = /^(.+)\.(\d+)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.exec(file);
+          if (temporary && Number(temporary[2]) === process.pid && ownStagedWrite(context.store, temporary[1])) continue;
+          if (event === 'change' && ownStagedFolder(context.store, file)) {
+            const stats = await lstatDurableFile(file).catch(() => null);
+            if (stats?.isDirectory() && !stats.isSymbolicLink()) continue;
+          }
+          return false;
+        }
+        for (const [key, { target, present }] of noted) {
+          if (present) known.set(key, target);
+          else known.delete(key);
+        }
+        return true;
+      });
+    } catch {
+      return false;
+    }
   }
 
   function report(error) {
@@ -78,8 +143,10 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
     const previous = handles.get(key);
     if (previous?.identity === identity && previous.directory === directory) return;
     closeBinding(key);
-    const watcher = watch(directory, { persistent: false, recursive: filename === null }, (_event, name) => {
-      if (filename === null || name === null || String(name).split(/[\\/]/)[0] === filename) schedule();
+    const watcher = watch(directory, { persistent: false, recursive: filename === null }, (event, name) => {
+      // An event of the user folder that names its file may be the service's own write; the drain decides (package F6b).
+      if (filename === null && directory === userRoot && name !== null && name !== undefined) schedule({ event, name: String(name) });
+      else if (filename === null || name === null || String(name).split(/[\\/]/)[0] === filename) schedule();
     });
     watcher.on('error', error => {
       closeBinding(key);
@@ -133,10 +200,7 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
     const held = new Set();
     const received = path.join(runtime.paths.localDirectory, 'received');
     const directory = path.join(received, 'groups');
-    const names = await readdir(directory).catch(error => {
-      if (error.code === 'ENOENT') return [];
-      throw error;
-    });
+    const names = await listDurableDirectory(directory);
     await readImported(directory, names.filter(item => /^[a-f0-9-]+\.json$/.test(item)), (file, bytes) => {
       const group = JSON.parse(bytes.toString('utf8'));
       if (!Array.isArray(group.ops)) return;
@@ -155,15 +219,12 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
       if (group.done === group.ops.length && group.emitted === true) completedImports.add(file);
     });
     if (closed) return held;
-    const machines = await readdir(received, { withFileTypes: true }).catch(error => {
-      if (error.code === 'ENOENT') return [];
-      throw error;
-    });
+    const machines = await listDurableDirectory(received, { withFileTypes: true });
     for (const machine of machines) {
       if (closed) return held;
       if (!machine.isDirectory() || machine.isSymbolicLink() || ['groups', 'pending'].includes(machine.name)) continue;
       const directory = path.join(received, machine.name);
-      const names = await readdir(directory);
+      const names = await listDurableDirectory(directory);
       await readImported(directory, names.filter(item => /^\d+\.applied\.json$/.test(item)), (file, bytes) => {
         const record = JSON.parse(bytes.toString('utf8'));
         for (const target of record.targets ?? []) known.set(targetKey(target), target);
@@ -192,6 +253,8 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
   // A pass over a large M1ND takes seconds. It holds the local-observation lock that every read of the M1ND and every write
   // waits on, so it takes the lock for a slice of the targets at a time and lets what is waiting through in between.
   async function reconcileLocal(baseline) {
+    // How many passes this store has made, for a test or a diagnosis that asks whether a write started one.
+    context.store.localPasses = (context.store.localPasses ?? 0) + 1;
     const previousError = localError;
     localError = null;
     await bindRoots();
@@ -260,7 +323,7 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
       try {
         const { absolute } = await resolveTarget(runtime.paths, target, { projects: runtime.sync.projects });
         // A file whose size and time are those of the last pass is not read again: a pass reads every file of the M1ND.
-        const stats = await lstat(absolute).catch(() => null);
+        const stats = await lstatDurableFile(absolute);
         const signature = stats?.isFile() ? `${stats.size}:${stats.mtimeMs}:${stats.ino}` : null;
         if (!baseline && signature !== null && seen.get(key) === signature && known.has(key) && !snapshot.markers.has(key)) continue;
         // On the first pass a M1ND file unchanged since the last run is not read again.
@@ -338,6 +401,7 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
 
   async function close() {
     closed = true;
+    appliedWriteObservers.delete(adoptAppliedWrite);
     dirty = false;
     if (timer) clearTimeout(timer);
     clearTimeout(appTimer);
@@ -359,33 +423,28 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
   // A service that is stopped without closing still leaves signatures no older than this.
   function scheduleSave() {
     if (saveTimer || closed || !baselineDone) return;
-    saveTimer = setTimeout(() => { saveTimer = null; saveSignatures(); }, 30000);
+    saveTimer = setTimeout(() => { saveTimer = null; saveSignatures().catch(report); }, 30000);
     saveTimer.unref?.();
   }
 
   async function loadSignatures() {
+    const bytes = await readDurableFile(path.join(runtime.paths.localDirectory, SIGNATURES_FILE));
     try {
-      const record = JSON.parse(await readFile(path.join(runtime.paths.localDirectory, SIGNATURES_FILE), 'utf8'));
+      const record = JSON.parse(bytes);
       if (record?.format === SIGNATURES_FORMAT && record.entries && typeof record.entries === 'object') remembered = new Map(Object.entries(record.entries));
     } catch { remembered = new Map(); }
   }
 
   async function saveSignatures() {
-    const file = path.join(runtime.paths.localDirectory, SIGNATURES_FILE), temporary = `${file}.${process.pid}.tmp`;
-    try {
-      await writeFile(temporary, JSON.stringify({ format: SIGNATURES_FORMAT, entries: Object.fromEntries(seen) }));
-      await rename(temporary, file);
-    } catch { /* the next start only reads more */ }
+    const file = path.join(runtime.paths.localDirectory, SIGNATURES_FILE);
+    await writeDurableFile(file, JSON.stringify({ format: SIGNATURES_FORMAT, entries: Object.fromEntries(seen) }));
   }
 
   async function baseline() {
     await loadSignatures();
     for (const folder of ['acked', 'changes']) {
       const directory = path.join(runtime.paths.localDirectory, 'staging', folder);
-      const names = await readdir(directory).catch(error => {
-        if (error.code === 'ENOENT') return [];
-        throw error;
-      });
+      const names = await listDurableDirectory(directory);
       for (const name of names.filter(item => /^[a-f0-9-]+\.json$/.test(item))) {
         const bytes = await readBytes(context.store, path.join(directory, name));
         if (!bytes) continue;
@@ -399,14 +458,21 @@ export async function watchLocalChanges(runtime, onChanges, { deferBaseline = fa
   }
 
   function startBaseline() {
-    baselineRun ??= (async () => {
+    if (closed || baselineRun) return baselineRun;
+    clearTimeout(timer);
+    timer = null;
+    baselineRun = (async () => {
       try {
         await baseline();
+        baselineDone = true;
       } catch (error) {
         if (!deferBaseline) throw error;
+        baselineRun = null;
+        if (!closed) {
+          timer = setTimeout(startBaseline, 1000);
+          timer.unref?.();
+        }
         report(error);
-      } finally {
-        baselineDone = true;
       }
       if (dirty) schedule();
     })();

@@ -298,8 +298,9 @@ test('remote, expired, and prepared crashes do not invent a second native sessio
   assert.equal(crashed.code, 'injected_crash');
   fixture.clock.now += 121000;
   context.launchFault = null;
-  const expired = await recoverStarts(context);
-  assert.equal(expired[0].result.state, 'expired');
+  // A start never tried is not tried by the recovery either (N7): it fails, and says why.
+  const unfinished = await recoverStarts(context);
+  assert.deepEqual([unfinished[0].state, unfinished[0].error.code], ['failed', 'service_restarted']);
   assert.equal(calls.create, 0);
 });
 
@@ -376,7 +377,7 @@ test('a wrapper resolves to the executable and a missing login does not register
       return child;
     },
   });
-  await assert.rejects(() => denied.create({ cwd: root }), { code: 'client_unavailable' });
+  await assert.rejects(() => denied.create({ cwd: root }), { code: 'client_signed_out' });
   assert.equal(launches[0].options.shell, false);
   assert.equal(launches[0].options.windowsHide, true);
   assert.equal(launches[0].args.includes('--session-id'), true);
@@ -737,6 +738,7 @@ function installHandshake(child, accountBody) {
   child.onRequest((message) => {
     if (message.method === 'initialize') child.respond(message, { result: { userAgent: 'codex' } });
     else if (message.method === 'account/read') child.respond(message, accountBody);
+    else if (message.method === 'config/read') child.respond(message, { result: { config: { mcp_servers: {} } } });
     else if (message.method === 'thread/start') child.respond(message, { result: { thread: { id: 'thread-1' },
       ...(message.params.model ? { model: message.params.model, reasoningEffort: message.params.config?.model_reasoning_effort, sandbox: { type: 'readOnly' } } : {}) } });
   });
@@ -819,8 +821,10 @@ test('codex account read accepts a signed-in account and an unauthenticated prov
       assert.equal(rpcMethods(child).some((line) => line.method === 'thread/start'), true);
     } else {
       await assert.rejects(started, (error) => {
-        assert.equal(error.code, 'client_unavailable');
+        // A program that says it is not logged in is signed out; any other refusal keeps the general cause.
+        assert.equal(error.code, entry.error?.message === 'not logged in' ? 'client_signed_out' : 'client_unavailable');
         assert.equal(String(error.message).includes(FIXTURE_EMAIL), false);
+        assert.equal(String(error.nativeText ?? '').includes(FIXTURE_EMAIL), false);
         assert.equal(JSON.stringify(error.details ?? {}).includes(FIXTURE_EMAIL), false);
         return true;
       });
@@ -839,7 +843,7 @@ test('codex account read accepts a signed-in account and an unauthenticated prov
   });
   const { fixture, adapter } = await ownedCodex(t, child);
   await assert.rejects(() => adapter.create({ cwd: fixture.root, unitId: UNIT }), (error) => {
-    assert.equal(error.code, 'client_unavailable');
+    assert.equal(error.code, 'client_signed_out');
     assert.equal(String(error.message).includes(FIXTURE_EMAIL), false);
     return true;
   });

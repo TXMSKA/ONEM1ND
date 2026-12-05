@@ -32,7 +32,7 @@ test("a failed setup install clears the Retry spinner", async () => {
   const document = createWizardDocument();
   const session = new Map([["hivem1nd.session", "test-token"]]); // Compatibility: browser storage and desktop bridge names remain stable.
   const source = await readFile(new URL("../gui/app.js", import.meta.url), "utf8");
-  const start = new AsyncFunction("document", "location", "sessionStorage", "history", "fetch", "window", "CSS", "setTimeout", source);
+  const start = new AsyncFunction("document", "location", "sessionStorage", "history", "fetch", "window", "CSS", "setTimeout", "requestAnimationFrame", source);
   await start(
     document,
     { hash: "#session=test-token", assign() {} },
@@ -42,9 +42,10 @@ test("a failed setup install clears the Retry spinner", async () => {
       if (String(url).endsWith("/install")) return { ok: false, status: 500, json: async () => ({ error: { message: "The service did not start." } }) };
       return { ok: true, status: 200, json: async () => ({ data: failedStep }) };
     },
-    {},
+    new EventTarget(),
     { escape: (value) => String(value) },
     (fn) => setTimeout(fn, 0),
+    runAnimationFrame,
   );
   const button = document.getElementById("continue-button");
   assert.equal(button.textContent, "Retry");
@@ -63,14 +64,14 @@ test("the 2.x sessions to close start folded under their count", async () => {
   const session = new Map([["hivem1nd.session", "test-token"]]); // Compatibility: browser storage and desktop bridge names remain stable.
   const sessions = Array.from({ length: 30 }, (_, index) => ({ unit: `executor-${index}`, client: "codex", machine: "MOTHERSHIP", local: true }));
   const step = { ...failedStep, id: "location", number: 2, failure: null, progress: [], fields: [{ id: "mindPath", type: "text", label: "Folder", required: true }],
-    values: { mindPath: "C:/M1ND" }, languages: [{ value: "en", label: "English" }], relayPlus: { title: "Relay+", badge: "Soon", body: "", disabled: true },
+    values: { mindPath: "C:/M1ND" }, languages: [{ value: "en", label: "English" }],
     legacy: { confirmation: true, closeTitle: "Close ONEM1ND 2.x first", closeCopy: "Close them.", action: "Sessions closed, migrate", offline: "", sessions },
     ui: { ...failedStep.ui, onMachine: "{client} on {machine}", legacySessionsOne: "1 open 2.x session", legacySessionsOther: "{count} open 2.x sessions", cancel: "Cancel" } };
   const source = await readFile(new URL("../gui/app.js", import.meta.url), "utf8");
-  const start = new AsyncFunction("document", "location", "sessionStorage", "history", "fetch", "window", "CSS", "setTimeout", source);
+  const start = new AsyncFunction("document", "location", "sessionStorage", "history", "fetch", "window", "CSS", "setTimeout", "requestAnimationFrame", source);
   await start(document, { hash: "#session=test-token", assign() {} },
     { getItem: (key) => session.get(key) ?? null, setItem: (key, value) => session.set(key, String(value)) }, { replaceState() {} },
-    async () => ({ ok: true, status: 200, json: async () => ({ data: step }) }), {}, { escape: (value) => String(value) }, (fn) => setTimeout(fn, 0));
+    async () => ({ ok: true, status: 200, json: async () => ({ data: step }) }), new EventTarget(), { escape: (value) => String(value) }, (fn) => setTimeout(fn, 0), runAnimationFrame);
   const fold = document.getElementById("legacy-sessions");
   assert.ok(fold, `dialog ${document.getElementById("mode-dialog").open}, message ${document.getElementById("status-message").textContent}`);
   assert.equal(fold.tag, "details");
@@ -84,7 +85,7 @@ const locationStep = {
   fields: [{ id: "mindPath", type: "text", label: "Folder", required: true }],
   values: { mindPath: "C:/M1ND", migrateLegacy: true },
   languages: [{ value: "en", label: "English" }],
-  relayPlus: { title: "Use Relay+", badge: "Coming soon", body: "Sync your preferences.", disabled: true },
+  relayPlusNotice: "Relay+ is turned on later in Settings, under Account.",
   legacy: { confirmation: false, title: "Migrate legacy M1ND", body: "Found.", sessions: [] },
   ui: { ...failedStep.ui, browse: "Browse", browseUnavailable: "No picker here." },
 };
@@ -95,8 +96,9 @@ async function openWizard(step, routes, hivem1nd) { // Compatibility: browser st
   const session = new Map([["hivem1nd.session", "test-token"]]); // Compatibility: browser storage and desktop bridge names remain stable.
   const calls = [];
   const assigned = [];
+  const window = Object.assign(new EventTarget(), { hivem1nd }); // Compatibility: the wizard reads the installed desktop bridge.
   const source = await readFile(new URL("../gui/app.js", import.meta.url), "utf8");
-  const start = new AsyncFunction("document", "location", "sessionStorage", "history", "fetch", "window", "CSS", "setTimeout", source);
+  const start = new AsyncFunction("document", "location", "sessionStorage", "history", "fetch", "window", "CSS", "setTimeout", "requestAnimationFrame", source);
   await start(document, { hash: "#session=test-token", assign(url) { assigned.push(url); } },
     { getItem: (key) => session.get(key) ?? null, setItem: (key, value) => session.set(key, String(value)) }, { replaceState() {} },
     async (url, options = {}) => {
@@ -105,8 +107,8 @@ async function openWizard(step, routes, hivem1nd) { // Compatibility: browser st
       const handler = routes[route];
       const reply = handler ? await handler(options) : { data: step };
       return { ok: reply.error === undefined, status: reply.error ? 501 : 200, json: async () => reply };
-    }, { hivem1nd }, { escape: (value) => String(value) }, (fn) => setTimeout(fn, 0)); // Compatibility: browser storage and desktop bridge names remain stable.
-  return { document, calls, assigned };
+    }, window, { escape: (value) => String(value) }, (fn) => setTimeout(fn, 0), runAnimationFrame);
+  return { document, window, calls, assigned };
 }
 const spinnerIn = (node) => node.querySelector(".button-spinner");
 
@@ -181,15 +183,14 @@ test("Continue and Back show a loader while their request runs, including Contin
   assert.equal(spinnerIn(back.document.getElementById("back-button")), null);
 });
 
-test("the Relay+ offer reads as unavailable: disabled, marked Coming soon, and never checked", async () => {
+test("the location step renders the Relay+ notice as plain text beside the migration choice", async () => {
   const { document } = await openWizard(locationStep, {});
-  const offer = document.querySelectorAll(".relay-plus")[0];
-  assert.ok(offer, "the Relay+ offer is marked");
-  assert.equal(offer.getAttribute("aria-disabled"), "true");
-  const checkbox = offer.querySelector("input");
-  assert.equal(checkbox.disabled, true);
-  assert.equal(checkbox.checked, false);
-  assert.equal(offer.querySelector(".offer-badge").textContent, "Coming soon");
+  const notice = document.querySelector(".relay-plus-notice");
+  assert.equal(notice.tag, "p");
+  assert.equal(notice.textContent, locationStep.relayPlusNotice);
+  assert.equal(notice.children.length, 0);
+  assert.equal(document.getElementById("relay-plus"), null);
+  assert.equal(document.querySelector(".offer-badge"), null);
   const migrate = document.getElementById("migrate-legacy");
   assert.equal(migrate.disabled, false);
   assert.equal(migrate.parent.className.includes("relay-plus"), false);
@@ -367,15 +368,26 @@ function createWizardDocument() {
   return document;
 }
 
+const runAnimationFrame = (callback) => callback(performance.now());
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
 const oneScreenLocation = {
-  ...locationStep, number: 1, total: 2, back: false, action: 'Install', legacy: undefined, relayPlus: undefined,
+  ...locationStep, number: 1, total: 2, back: false, action: 'Install', legacy: undefined,
   values: { mindPath: 'C:/M1ND', desktopShortcut: true },
   shortcut: { title: 'Add a shortcut to the desktop' },
   folderState: { kind: 'missing', title: 'The folder will be created.', body: 'No folder exists at this path yet.' },
   ui: { ...locationStep.ui, stepOfTwo: 'Step {step} of 2' },
 };
+
+test('resizing the wizard shows the end of the selected folder path', async () => {
+  const step = { ...oneScreenLocation, values: { ...oneScreenLocation.values, mindPath: 'C:/projects/selected/folder/M1ND' } };
+  const { document, window } = await openWizard(step, {});
+  const input = document.getElementById('mind-path');
+  input.scrollWidth = 320;
+  input.scrollLeft = 0;
+  window.dispatchEvent(new Event('resize'));
+  assert.equal(input.scrollLeft, input.scrollWidth);
+});
 
 test('one-screen client shows two stages, the folder explanation and a plain shortcut checkbox', async () => {
   const { document } = await openWizard(oneScreenLocation, {});
@@ -400,10 +412,25 @@ test('one-screen client blocks an earlier mind and re-enables Install after anot
   assert.equal(calls.at(-1).body.values.changeFolder, true);
 });
 
+test('the one-screen notice follows the checked shortcut and makes no request', async () => {
+  for (const relayPlusNotice of [locationStep.relayPlusNotice, 'Relay+ se activa después en Ajustes, en Cuenta.']) {
+    const { document, calls } = await openWizard({ ...oneScreenLocation, relayPlusNotice }, {});
+    const fields = document.getElementById('fields');
+    const shortcut = document.getElementById('desktop-shortcut');
+    assert.equal(shortcut.checked, true);
+    assert.equal(fields.children.at(-2), shortcut.parent);
+    const notice = fields.children.at(-1);
+    assert.equal(notice.tag, 'p');
+    assert.equal(notice.textContent, relayPlusNotice);
+    assert.equal(notice.children.length, 0);
+    assert.deepEqual(calls.map(call => call.route), ['step']);
+  }
+});
+
 test('one-screen client installs once and opens verified completion automatically without a ready summary', async () => {
   const ready = { ...oneScreenLocation, id: 'ready', number: 2, done: true, fields: [], progress: [],
     result: { completed: true, viewerUrl: 'http://127.0.0.1:9/gui/viewer' } };
-  let current = oneScreenLocation;
+  let current = { ...oneScreenLocation, relayPlusNotice: undefined };
   const { document, calls, assigned } = await openWizard(current, {
     step: async () => ({ data: current }),
     answer: async () => { current = { ...oneScreenLocation, id: 'service', number: 2, fields: [], progress: [], preview: { conflicts: [] } }; return { data: current }; },
@@ -414,6 +441,7 @@ test('one-screen client installs once and opens verified completion automaticall
   assert.equal(calls.filter(call => call.route === 'install').length, 1);
   assert.equal(calls.filter(call => call.route === 'open').length, 1);
   assert.deepEqual(assigned, [ready.result.viewerUrl]);
+  assert.ok(calls.every(call => ['step', 'answer', 'install', 'open'].includes(call.route)));
   assert.equal(document.querySelector('.setup-summary'), null);
   assert.equal(document.getElementById('continue-button').hidden, true);
   assert.deepEqual(calls.find(call => call.route === 'answer').body.values, { mindPath: 'C:/M1ND', desktopShortcut: true });

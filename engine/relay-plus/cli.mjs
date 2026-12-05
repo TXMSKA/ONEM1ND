@@ -111,7 +111,7 @@ export async function runRelayPlusCommand(options, dependencies, output) {
         return 0;
       }
       const fields = {};
-      for (const key of ['deviceId', 'messageId', 'after', 'limit']) if (options[key] !== undefined) fields[key] = options[key];
+      for (const key of ['attemptId', 'deviceId', 'messageId', 'after', 'limit']) if (options[key] !== undefined) fields[key] = options[key];
       if (options.action === 'publish') fields.ciphertext = (await readStdin(input, { limit: 360000 })).trim();
       const result = await post(options.action, fields);
       if (!machine && (options.action === 'status' || options.action === 'sign-out')) {
@@ -129,7 +129,8 @@ export async function runRelayPlusCommand(options, dependencies, output) {
       output.write(`${JSON.stringify(result)}\n`);
       printed = true;
       if (result.state === 'sign-in-pending' || PENDING_APPROVAL.has(result.state)) {
-        pendingAction = result.state === 'sign-in-pending' ? 'cancel-sign-in' : 'cancel-approval';
+        pendingAction = result.state === 'sign-in-pending'
+          ? () => post('cancel-sign-in', { attemptId: result.attemptId }) : () => post('cancel-approval');
         await hold(post, result, dependencies, signal);
       }
       return signal.aborted ? 130 : 0;
@@ -140,7 +141,8 @@ export async function runRelayPlusCommand(options, dependencies, output) {
     }
   } finally {
     process.off('SIGINT', cancel);
-    try { if (pendingAction && signal.aborted) await post(pendingAction); }
+    const cancelled = options.action === 'sign-in' ? controller.signal.aborted : signal.aborted;
+    try { if (pendingAction && cancelled) await pendingAction(); }
     finally { await service.release({ stop: true }); }
   }
 }

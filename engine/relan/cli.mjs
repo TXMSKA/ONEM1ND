@@ -38,12 +38,21 @@ async function ensureRunning(selected, dependencies) {
   });
 }
 
+const JOIN_PHASES = { requesting: 'asking', waiting: 'waiting for permission', key: 'receiving the key', importing: 'importing history',
+  complete: 'joined', declined: 'declined', cancelled: 'cancelled', expired: 'expired', failed: 'failed' };
+
 function humanStatus(result) {
   const lines = [result.paired && Array.isArray(result.listeners) && result.listeners.length === 0
     ? 'ReLAN is offline. Changes are saved locally until the private network returns.'
     : result.hosting ? `Hosting ReLAN on ${result.machine}.`
     : result.paired ? `ReLAN member; host: ${result.host ?? 'waiting'}.` : 'ReLAN is waiting for pairing.'];
   if (result.pairing?.code) lines.push(`Pairing code: ${result.pairing.code} (expires ${result.pairing.expiresAt}).`);
+  if (result.join?.phase) {
+    lines.push(`Joining ${result.join.target?.machine ?? 'a member'}: ${JOIN_PHASES[result.join.phase] ?? result.join.phase}${result.join.verification ? ` (verification ${result.join.verification})` : ''}.`);
+  }
+  for (const request of Array.isArray(result.enrollments) ? result.enrollments : []) {
+    lines.push(`Waiting for your permission: ${request.machine} at ${request.address} (verification ${request.verification}).`);
+  }
   if (Array.isArray(result.peers)) lines.push(`Known peers: ${result.peers.map(peer => `${peer.address}:${peer.port}`).join(', ') || 'none'}.`);
   return lines.join('\n');
 }

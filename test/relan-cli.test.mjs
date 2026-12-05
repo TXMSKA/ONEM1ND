@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import test from 'node:test';
 import { helpText, parseArgs, runCli } from '../cli/index.mjs';
 import { request } from '../engine/service/client.mjs';
 import { composeCore } from '../engine/service/service.mjs';
+import { openMemberIdentity } from '../engine/relan/rekey.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 
 function sink() {
@@ -184,4 +186,77 @@ test('ReLAN local service controls peers and forwards discovery and direct joins
   const denied = await request({ ...caller, token: phone.token }, { path: '/api/v1/relan',
     body: { action: 'peer-add', address: '100.64.0.2' } });
   assert.equal(denied.status, 403);
+});
+
+test('ReLAN status reports a join in progress and the requests that wait for the person', async () => {
+  const output = sink();
+  const relanClient = connection({ status: 200, json: { data: { machine: 'MEMBER', paired: false, hosting: false, host: null,
+    join: { phase: 'waiting', target: { machine: 'HOST' }, verification: '482913' },
+    enrollments: [{ id: 'request-one', machine: 'SCOUT', address: '192.168.1.9', verification: '120045' }] } } });
+  assert.equal(await runCli(['relan', 'status'], { relanClient, stdout: output, stderr: sink() }), 0);
+  assert.match(output.read(), /Joining HOST: waiting for permission \(verification 482913\)\./);
+  assert.match(output.read(), /Waiting for your permission: SCOUT at 192\.168\.1\.9 \(verification 120045\)\./);
+  assert.match(output.read(), /^ReLAN is waiting for pairing\./);
+  assert.deepEqual(relanClient.calls.filter(call => call.spec).map(call => call.spec.body), [{ action: 'status' }]);
+});
+
+test('the code join stays a plain code join: its request carries no permission fields', async () => {
+  const relanClient = connection();
+  assert.equal(await runCli(['relan', 'join', 'ABC234', '--host', '100.64.0.2:43220', '--json'], { relanClient, stdout: sink(), stderr: sink() }), 0);
+  assert.deepEqual(relanClient.calls.find(call => call.spec).spec.body, { action: 'join', code: 'ABC234', host: '100.64.0.2:43220' });
+  for (const argv of [['relan', 'approve'], ['relan', 'request-join'], ['relan', 'join']]) assert.throws(() => parseArgs(argv), undefined, argv.join(' '));
+});
+
+test('permission to join comes from the desktop alone, needs the verification the person saw and releases the key only then', async t => {
+  const { beginEnrollment, newDestinationId, pollEnrollment } = await import('../engine/relan/enrollment.mjs');
+  const { loadRelanKey } = await import('../engine/relan/keys.mjs');
+  const fixture = await makeCoreFixture();
+  let core;
+  t.after(async () => { await core?.http.close(); await dispose(fixture); });
+  core = await composeCore({ store: fixture.store, paths: { ...fixture.paths, origin: path.join(fixture.root, 'mirror') },
+    now: () => fixture.clock.now, originKind: 'relan', projects: [], clients: [],
+    relan: { autoKey: false, addresses: ['127.0.0.1'], allowLoopback: true, port: 0, discovery: { port: 0, targets: [] } } });
+  const relan = core.runtime.relan;
+  await relan.ensureKey();
+  const material = await loadRelanKey({ localDirectory: fixture.paths.localDirectory, store: fixture.store, aclRunner: fixture.store.aclRunner });
+  const caller = { origin: new URL(`http://127.0.0.1:${core.http.port}`), token: core.bootstrap.secret };
+  const login = await request(caller, { path: '/api/v1/auth/local', body: { embedded: false, hostOrigin: null, look: null, language: null } });
+  caller.token = login.json.data.token;
+  const phone = core.credentials.issue({ audience: 'phone', capabilities: ['read'] });
+  const act = (credential, body) => request({ ...caller, token: credential }, { path: '/api/v1/relan', body, headers: { 'idempotency-key': randomUUID() } });
+  const listener = relan.status().listeners[0];
+  const destination = newDestinationId();
+  const identity = await openMemberIdentity({ localDirectory: path.join(fixture.root, 'scout'), store: fixture.store });
+  const begun = await beginEnrollment({ ...listener, machine: 'SCOUT', destination, network: null,
+    identity: { key: identity.public, sign: identity.signPublic }, identityKey: identity });
+  const join = { target: listener, network: { relanId: begun.network }, machine: 'SCOUT', destination, request: begun.request };
+  const listed = await act(caller.token, { action: 'status' });
+  assert.equal(listed.status, 200, JSON.stringify(listed.json));
+  const seen = listed.json.data;
+  assert.equal(seen.enrollments.length, 1);
+  assert.equal(seen.enrollments[0].machine, 'SCOUT');
+  assert.equal(seen.enrollments[0].verification, begun.verification);
+  const [pending] = seen.enrollments;
+  const body = { action: 'approve', id: pending.id, binding: pending.binding };
+  assert.equal((await act(phone.token, body)).status, 403);
+  assert.equal((await act(phone.token, { action: 'decline', id: pending.id })).status, 403);
+  const wrong = await act(caller.token, { ...body, binding: 'f'.repeat(32) });
+  assert.equal(wrong.status, 409);
+  assert.equal(wrong.json.error.code, 'enrollment_changed');
+  assert.equal((await act(caller.token, { action: 'approve', id: pending.id })).status, 409);
+  assert.equal((await pollEnrollment(join)).state, 'pending');
+  const approved = await act(caller.token, body);
+  assert.equal(approved.status, 200);
+  assert.deepEqual(approved.json.data.enrollments, []);
+  const current = await loadRelanKey({ localDirectory: fixture.paths.localDirectory, store: fixture.store, aclRunner: fixture.store.aclRunner });
+  assert.equal(current.relanId, material.relanId);
+  assert.deepEqual((await pollEnrollment(join)).material, current);
+  // A second request is declined from the desktop.
+  const secondDestination = newDestinationId();
+  const secondIdentity = await openMemberIdentity({ localDirectory: path.join(fixture.root, 'scout-b'), store: fixture.store });
+  const second = await beginEnrollment({ ...listener, machine: 'SCOUT-B', destination: secondDestination, network: null,
+    identity: { key: secondIdentity.public, sign: secondIdentity.signPublic }, identityKey: secondIdentity });
+  const other = (await act(caller.token, { action: 'status' })).json.data.enrollments[0];
+  assert.equal((await act(caller.token, { action: 'decline', id: other.id })).status, 200);
+  assert.equal((await pollEnrollment({ target: listener, network: { relanId: second.network }, machine: 'SCOUT-B', destination: secondDestination, request: second.request })).state, 'declined');
 });

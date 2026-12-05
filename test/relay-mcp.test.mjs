@@ -85,6 +85,16 @@ test('the register tool offers every wake adapter client, Antigravity included',
   assert.equal(lines[1].result.structuredContent.client, 'antigravity');
 });
 
+test('the send_message schema lists widget-file and its description says what the part does and the ending of the file', async (context) => {
+  const mindPath = await fixture(context);
+  const { lines } = await run(mindPath, [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
+  const attachments = lines[0].result.tools.find((tool) => tool.name === 'send_message').inputSchema.properties.attachments;
+  const kinds = attachments.items.anyOf.find((entry) => entry.type === 'object').properties.kind.enum;
+  assert.deepEqual(kinds, ['image', 'link', 'board', 'text', 'task', 'widget', 'widget-file', 'sketch', 'console']);
+  assert.ok(attachments.description.includes('{kind:"widget-file", ...} takes what a widget part takes and gives the person the widget as one file ending in .m1w to save, instead of showing it'));
+  assert.ok(attachments.description.includes('package file ending in .m1w'));
+});
+
 test('invalid MCP JSON, primitives, extra fields, unknown tools and oversized lines return errors and keep serving', async (context) => {
   const mindPath = await fixture(context);
   const requests = [
@@ -181,7 +191,7 @@ test('stdio advertises protocol 3.0.0 and editor tools, and a caller flag is not
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'blueprint_open', arguments: { resourceId: 'board-1' } } },
     { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'blueprint_open', arguments: { resourceId: 'board-1' } } },
   ]);
-  assert.equal(lines[0].result.serverInfo.version, '1.0.0-beta.1');
+  assert.equal(lines[0].result.serverInfo.version, '1.0.0');
   assert.equal(lines[0].result.protocolVersion, '2025-03-26');
   const names = lines[1].result.tools.map((tool) => tool.name);
   for (const name of ['register', 'send_message', 'link', 'blueprint_open', 'blueprint_add_node', 'blueprint_update_node', 'blueprint_remove_node', 'blueprint_reply_comment', 'void_open', 'void_replace_range', 'void_reply_comment']) {

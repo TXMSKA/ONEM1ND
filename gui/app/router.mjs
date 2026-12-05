@@ -12,17 +12,21 @@ const ends = (a, b, s1, s2, o1 = 0, o2 = 0) => {
   const [p2, n2] = b.round ? radial(b, q1 || centre(a)) : [q2, SIDES[s2]];
   return { p1, n1, p2, n2 };
 };
-const shape = ({ p1, n1, p2, n2 }) => {
+// bulge: extra length of both control handles, so a curve that leaves its side can swing wide enough to clear a card in its way.
+const BULGES = [0, 40, 80, 130, 190, 260];
+const shape = ({ p1, n1, p2, n2 }, bulge = 0) => {
   const e = [p2[0] + n2[0] * 7, p2[1] + n2[1] * 7];
   const vx = e[0] - p1[0], vy = e[1] - p1[1];
   const a1 = vx * n1[0] + vy * n1[1], a2 = -(vx * n2[0] + vy * n2[1]);
   const par = n1[0] * n2[0] + n1[1] * n2[1] < -0.98;
-  const k1 = Math.max(14, Math.min(110, a1 * (par ? 0.5 : 0.6))), k2 = Math.max(14, Math.min(110, a2 * (par ? 0.5 : 0.6)));
+  const k1 = Math.max(14, Math.min(110, a1 * (par ? 0.5 : 0.6))) + bulge, k2 = Math.max(14, Math.min(110, a2 * (par ? 0.5 : 0.6))) + bulge;
   return { p1, e, c1: [p1[0] + n1[0] * k1, p1[1] + n1[1] * k1], c2: [e[0] + n2[0] * k2, e[1] + n2[1] * k2] };
 };
 const at = ({ p1, c1, c2, e }, t) => { const u = 1 - t, a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t; return [a * p1[0] + b * c1[0] + c * c2[0] + d * e[0], a * p1[1] + b * c1[1] + c * c2[1] + d * e[1]]; };
-// The side of each card a connection uses: the shortest clean path, never through a card it does not join.
-export function pick(a, b, others = []) {
+const SAMPLES = Array.from({ length: 39 }, (_, i) => (i + 1) / 40);
+const crosses = (sh, others) => { const pts = SAMPLES.map(t => at(sh, t)); return others.some(o => pts.some(p => p[0] > o.x - 8 && p[0] < o.x + o.w + 8 && p[1] > o.y - 8 && p[1] < o.y + o.h + 8)); };
+// The sides of both cards a connection uses, and how wide it swings: the shortest clean path, never through a card it does not join.
+export function pickRoute(a, b, others = []) {
   let best = null;
   for (const s1 of a.round ? ['O'] : NAMES) for (const s2 of b.round ? ['O'] : NAMES) {
     const en = ends(a, b, s1, s2), { p1, n1, p2, n2 } = en;
@@ -32,25 +36,32 @@ export function pick(a, b, others = []) {
     if (n1[0] * n2[0] + n1[1] * n2[1] < -0.98) cost += Math.max(0, Math.abs(vx * n1[1] - vy * n1[0]) - 1.4 * a1) * 0.8;
     if (s1 === 'T' || s1 === 'B') cost += 3;
     if (s2 === 'T' || s2 === 'B') cost += 3;
+    let bulge = 0;
     if (others.length) {
-      const sh = shape(en), pts = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9].map(t => at(sh, t));
-      for (const o of others) if (pts.some(p => p[0] > o.x - 5 && p[0] < o.x + o.w + 5 && p[1] > o.y - 5 && p[1] < o.y + o.h + 5)) cost += 350;
+      // The narrowest swing that clears every card; a combination that never clears is charged for the card it crosses.
+      let clear = false;
+      for (const extra of BULGES) { bulge = extra; if (!crosses(shape(en, extra), others)) { clear = true; break; } }
+      cost += bulge * 0.6 + (clear ? 0 : 1500);
     }
-    if (!best || cost < best.cost) best = { cost, s1, s2 };
+    if (!best || cost < best.cost) best = { cost, s1, s2, bulge };
   }
-  return [best.s1, best.s2];
+  return best;
+}
+export function pick(a, b, others = []) {
+  const { s1, s2 } = pickRoute(a, b, others);
+  return [s1, s2];
 }
 // list: [{ a, b, ka, kb }] with a and b as { x, y, w, h, round? } and ka, kb naming the two cards.
 // boxes: every card on the canvas as { key, box }, so a connection can keep clear of the others.
 export function routeAll(list, boxes = []) {
-  const groups = new Map(), picks = list.map(w => pick(w.a, w.b, boxes.filter(o => o.key !== w.ka && o.key !== w.kb).map(o => o.box)));
+  const groups = new Map(), picks = list.map(w => pickRoute(w.a, w.b, boxes.filter(o => o.key !== w.ka && o.key !== w.kb).map(o => o.box)));
   const add = (key, box, side, i, end, other) => {
     if (side === 'O') return;
     const k = `${key}:${side}`;
     if (!groups.has(k)) groups.set(k, { box, side, items: [] });
     groups.get(k).items.push({ i, end, at: side === 'R' || side === 'L' ? other.y + other.h / 2 : other.x + other.w / 2 });
   };
-  list.forEach((w, i) => { add(w.ka, w.a, picks[i][0], i, 0, w.b); add(w.kb, w.b, picks[i][1], i, 1, w.a); });
+  list.forEach((w, i) => { add(w.ka, w.a, picks[i].s1, i, 0, w.b); add(w.kb, w.b, picks[i].s2, i, 1, w.a); });
   const offs = list.map(() => [0, 0]);
   for (const { box, side, items } of groups.values()) {
     const span = (side === 'R' || side === 'L' ? box.h : box.w) - 28;
@@ -59,7 +70,7 @@ export function routeAll(list, boxes = []) {
   }
   const r = v => Math.round(v * 10) / 10;
   return list.map((w, i) => {
-    const [s1, s2] = picks[i], en = ends(w.a, w.b, s1, s2, offs[i][0], offs[i][1]), { p1, p2, n2 } = en, { e, c1, c2 } = shape(en);
+    const { s1, s2, bulge } = picks[i], en = ends(w.a, w.b, s1, s2, offs[i][0], offs[i][1]), { p1, p2, n2 } = en, { e, c1, c2 } = shape(en, bulge);
     const bx = p2[0] + n2[0] * 9.5, by = p2[1] + n2[1] * 9.5, px = -n2[1] * 4.5, py = n2[0] * 4.5;
     return {
       d: `M${r(p1[0])} ${r(p1[1])}C${r(c1[0])} ${r(c1[1])} ${r(c2[0])} ${r(c2[1])} ${r(e[0])} ${r(e[1])}`,

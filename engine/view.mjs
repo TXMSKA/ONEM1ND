@@ -1,4 +1,5 @@
-import { promises as fs } from "node:fs";
+import { readDurableFile, lstatDurableFile, durableFileFailure } from "./relan/durable-files.mjs";
+import { acceptedPolicy, recordPaths } from "./relay/record-auth.mjs";
 import os from "node:os";
 import path from "node:path";
 import { assertSafePath, bodyFirstLine, collectScopes, headerValue, listDirectories, listFiles } from "./lifecycle.mjs";
@@ -52,6 +53,7 @@ function createReader(mindPath) {
       flag(directory, `holds ${names.length} entries, only the first ${FOLDER_MAX_ENTRIES} were read`);
       return names.slice(0, FOLDER_MAX_ENTRIES);
     } catch (error) {
+      if (durableFileFailure(error)) throw error;
       flag(directory, error.code === "UNSAFE_SYMLINK" ? "is a link, not followed"
         : error.code === "UNSAFE_PATH" ? "is not a plain folder"
           : `cannot be listed (${error.code ?? "error"})`);
@@ -62,12 +64,20 @@ function createReader(mindPath) {
   // A link is refused here too, since the folder walk only vouches for the folder.
   async function read(filePath, { optional = false } = {}) {
     try {
-      const state = await fs.lstat(filePath);
+      const state = await lstatDurableFile(filePath);
+      if (!state) { if (!optional) flag(filePath, "cannot be read (ENOENT)"); return null; }
       if (!state.isFile()) { flag(filePath, "is not a plain file"); return null; }
       if (state.size > FILE_MAX_BYTES) { flag(filePath, "is larger than 128 KB"); return null; }
-      const text = await fs.readFile(filePath, "utf8");
+      const bytes = await readDurableFile(filePath, { validate(info) {
+        if (info.isFile() && info.size <= FILE_MAX_BYTES) return true;
+        flag(filePath, info.isFile() ? "is larger than 128 KB" : "is not a plain file");
+        return false;
+      } });
+      if (bytes === null) return null;
+      const text = bytes.toString("utf8");
       return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
     } catch (error) {
+      if (durableFileFailure(error)) throw error;
       if (!(optional && error.code === "ENOENT")) flag(filePath, `cannot be read (${error.code ?? "error"})`);
       return null;
     }
@@ -259,7 +269,7 @@ async function readProduct(reader, scope, delivered) {
 }
 
 // The newest registration of a unit speaks for it, and the wake policies are matched by their unit.
-async function readRelay(reader, userPath) {
+async function readRelay(reader, userPath, localDirectory) {
   const registrations = new Map();
   const sessions = path.join(userPath, "relay", "sessions");
   for (const fileName of (await reader.list(sessions)).filter((name) => /^[a-f0-9-]{36}\.json$/i.test(name))) {
@@ -273,8 +283,13 @@ async function readRelay(reader, userPath) {
   const policies = [];
   const folder = path.join(userPath, "relay", "wake", "policies");
   for (const fileName of (await reader.list(folder, listFiles, path.join(userPath, "relay"))).filter((name) => /^[a-f0-9]{64}\.json$/i.test(name))) {
-    const policy = await reader.readJson(path.join(folder, fileName), (value) => value.kind === "relay-wake-policy" && value.binding && typeof value.binding.unit === "string");
-    if (policy) policies.push(policy);
+    const file = path.join(folder, fileName);
+    const wire = await reader.readJson(file, () => true);
+    if (!wire) continue;
+    const paths = recordPaths(path.dirname(userPath), os.hostname(), localDirectory);
+    const policy = acceptedPolicy(paths, fileName.slice(0, -5), wire);
+    if (policy?.kind === "relay-wake-policy" && typeof policy.binding?.unit === "string") policies.push(policy);
+    else if (policy) reader.flag(file, "is not a Relay record of the expected kind");
   }
   return { registrations, policies };
 }
@@ -351,7 +366,7 @@ function buildSquads(chats) {
     || (left.lead === null) - (right.lead === null) || (left.lead ?? "").localeCompare(right.lead ?? "", "en"));
 }
 
-export async function readView({ mindPath, project, hostname, now } = {}) {
+export async function readView({ mindPath, project, hostname, localDirectory, now } = {}) {
   const root = path.resolve(mindPath ?? process.cwd());
   const userPath = path.join(root, "user");
   await assertSafePath(root, userPath, { allowMissing: false });
@@ -428,7 +443,7 @@ export async function readView({ mindPath, project, hostname, now } = {}) {
     if (product) products.push(product);
   }
 
-  const relayState = await readRelay(reader, userPath);
+  const relayState = await readRelay(reader, userPath, localDirectory);
   const byUnit = new Map();
   for (const chat of chats) {
     chat.relay = relayOf(chat.unit, relayState, clock);

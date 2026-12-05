@@ -1,3 +1,4 @@
+import { listDurableDirectory, durableFileFailure, readDurableFile } from '../relan/durable-files.mjs';
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir, rmdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -47,26 +48,31 @@ async function location(context, kind, id) {
 async function save(context, kind, record) {
   await writeAdditionLocal(acquisitionContext(context), await location(context, kind, record.id), Buffer.from(canonicalJson(record)));
 }
-async function load(context, kind, id, { allowCancelled = false } = {}) {
+async function load(context, kind, id, { allowCancelled = false, disposeExpired = false } = {}) {
   binding(context);
   machine(context, context.paths.machine);
   const file = await location(context, kind, id);
-  await assertNoLinks(file, { root: context.paths.localDirectory });
-  const info = await lstat(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-  if (!info) fail(404, kind === 'previews' ? 'preview_not_found' : 'invalid_source', 'The local review was not found.');
-  if (!info.isFile() || info.nlink !== 1 || info.size > 32 * 1024 * 1024) fail(409, 'source_changed', 'The local review changed.');
-  let record; try { record = JSON.parse(await readBytes(context.store, file)); } catch { fail(409, 'source_changed', 'The local review changed.'); }
+  const bytes = await readDurableFile(file, { store: { confineRoot: context.paths.localDirectory }, validate(info) {
+    if (!info.isFile() || info.nlink !== 1 || info.size > 32 * 1024 * 1024) fail(409, 'source_changed', 'The local review changed.');
+  } });
+  if (bytes === null) fail(404, kind === 'previews' ? 'preview_not_found' : 'invalid_source', 'The local review was not found.');
+  let record; try { record = JSON.parse(bytes); } catch { fail(409, 'source_changed', 'The local review changed.'); }
   bound(context, record);
   if (record.id !== id) fail(409, 'source_changed', 'The local review changed.');
   const accepted = kind === 'previews' && record.preview.state === 'accepted';
-  const deadline = accepted ? (typeof record.retainedUntil === 'number' ? record.retainedUntil : Date.parse(record.retainedUntil))
-    || (typeof record.acceptedAt === 'number' ? record.acceptedAt : Date.parse(record.acceptedAt)) + RETENTION_MS : Date.parse(record.expiresAt);
-  if (!Number.isFinite(Number(deadline)) || Number(deadline) <= context.now()) {
-    await disposeRecord(context, kind, record);
+  const timestamp = value => typeof value === 'number' ? value : Date.parse(value);
+  const deadline = !accepted ? Date.parse(record.expiresAt) : record.retainedUntil == null
+    ? timestamp(record.acceptedAt) + RETENTION_MS : timestamp(record.retainedUntil);
+  if (!Number.isFinite(deadline)) fail(409, 'source_changed', 'The local review deadline is invalid.');
+  if (deadline <= context.now()) {
+    if (disposeExpired) await disposeRecord(context, kind, record);
     fail(409, 'preview_expired', 'The local review expired. Inspect the source again.');
   }
   if (record.cancelled && !allowCancelled) fail(404, 'preview_not_found', 'The local review was canceled.');
   return record;
+}
+function loadForRequest(context, kind, id, options) {
+  return withLocks(context.store, [`addition:${id}`], () => load(context, kind, id, { ...options, disposeExpired: true }));
 }
 async function disposeRecord(context, kind, record) {
   const service = owner(context);
@@ -86,7 +92,7 @@ function expiry(context, kind, record) {
   const timer = setTimeout(async () => {
     service.additionExpiry.delete(key);
     await withLocks(context.store, [`addition:${record.id}`], async () => {
-      const current = await load(context, kind, record.id).catch(() => null);
+      const current = await load(context, kind, record.id, { disposeExpired: true }).catch(error => { if (durableFileFailure(error)) throw error; return null; });
       if (current?.preview?.state === 'accepted') await disposeRecord(context, kind, current);
     }).catch(() => {});
   }, Math.max(1, Date.parse(record.expiresAt) - context.now()));
@@ -106,7 +112,7 @@ export async function assertAdditionRequest(context, operation, input, id = null
       if (!isUuid(selection.candidateId) || ids.has(selection.candidateId)) fail(422, 'invalid_body', 'Select each candidate once.');
       ids.add(selection.candidateId); validateScope(selection.scope);
     }
-    await load(context, 'previews', input.previewId);
+    await loadForRequest(context, 'previews', input.previewId);
   } else if (operation === 'remove') {
     exact(input, ['machine', 'confirmed', 'expectedRevision']); machine(context, input.machine);
     if (input.confirmed !== true || !/^[a-f0-9]{64}$/.test(input.expectedRevision ?? '')) fail(422, 'invalid_body', 'Confirm removal of the reviewed addition.');
@@ -120,20 +126,20 @@ export async function assertAdditionRequest(context, operation, input, id = null
   } else if (operation === 'inspect') {
     exact(input, ['machine', 'source', 'updateOf']); machine(context, input.machine); validateAdditionSource(input.source);
     if (input.updateOf !== null && !isUuid(input.updateOf)) fail(422, 'invalid_body', 'The update identity must be a UUID or null.');
-    if (input.source.kind === 'folder') await load(context, 'uploads', input.source.uploadId);
+    if (input.source.kind === 'folder') await loadForRequest(context, 'uploads', input.source.uploadId);
     if (input.updateOf) await updateTarget(context, input);
   } else if (operation === 'chunk') {
-    exact(input, ['path', 'index', 'total', 'base64']); await load(context, 'uploads', id);
+    exact(input, ['path', 'index', 'total', 'base64']); await loadForRequest(context, 'uploads', id);
   } else {
     if (operation !== 'read') exact(input, []);
-    await load(context, operation === 'cancelUpload' ? 'uploads' : 'previews', id, { allowCancelled: ['cancel', 'cancelUpload'].includes(operation) });
+    await loadForRequest(context, operation === 'cancelUpload' ? 'uploads' : 'previews', id, { allowCancelled: ['cancel', 'cancelUpload'].includes(operation) });
   }
 }
 
 async function updateTarget(context, input) {
   const target = path.join(context.paths.mind, 'user', 'additions', `${input.updateOf}.json`);
-  await assertNoLinks(target, { root: context.paths.mind });
-  const bytes = await readFile(target).catch(error => { if (error.code === 'ENOENT') fail(404, 'addition_not_found', 'The accepted addition was not found.'); throw error; });
+  const bytes = await readDurableFile(target, { store: { confineRoot: context.paths.mind } });
+  if (bytes === null) fail(404, 'addition_not_found', 'The accepted addition was not found.');
   let record; try { record = JSON.parse(bytes); } catch { fail(409, 'destination_changed', 'The accepted addition changed.'); }
   if (record.id !== input.updateOf || record.removed || record.machine !== input.machine || !['skill', 'repository', 'docs'].includes(record.kind)) fail(409, 'source_changed', 'The update target changed.');
   if (input.source.kind === 'folder') {
@@ -250,7 +256,10 @@ function launchInspection(context, record, upload) {
         record.preview.pin = evidence.pin.digest ? evidence.pin : null;
         if (!controller.signal.aborted) await publishInspection(context, record);
       } });
-    if (controller.signal.aborted || Date.parse(record.expiresAt) <= context.now()) { await disposeAdditionSource(acquisitionContext(context), record.id); return; }
+    if (controller.signal.aborted || Date.parse(record.expiresAt) <= context.now()) {
+      await disposeAdditionSource(acquisitionContext(context), record.id, 'sources', record.attemptId);
+      return;
+    }
     if (record.updateTarget && (canonicalJson(record.updateTarget.source) !== canonicalJson(result.source)
       || !result.candidates.some(candidate => candidate.kind === record.updateTarget.kind && candidate.name === record.updateTarget.name && candidate.path === record.updateTarget.sourcePath))) {
       fail(409, 'source_changed', 'The update does not match the accepted source and part.');
@@ -259,10 +268,11 @@ function launchInspection(context, record, upload) {
     record.preview = { ...record.preview, state: 'ready', sourceDisplay: result.source.display, pin: result.pin, candidates: result.candidates };
     await publishInspection(context, record);
   }).catch(async error => {
+    if (durableFileFailure(error)) throw error;
     if (controller.signal.aborted || Date.parse(record.expiresAt) <= context.now()) return;
     const safe = additionSourceError(error);
     record.preview.state = 'failed'; record.preview.error = { code: safe.code, message: safe.message };
-    await disposeAdditionSource(acquisitionContext(context), record.id);
+    await disposeAdditionSource(acquisitionContext(context), record.id, 'sources', record.attemptId);
     await publishInspection(context, record);
   }).finally(() => { if (service.additionJobs.get(record.id)?.controller === controller) service.additionJobs.delete(record.id); });
   service.additionJobs.set(record.id, { controller, promise });
@@ -271,7 +281,7 @@ function launchInspection(context, record, upload) {
 
 export async function readAdditionPreview(context, id) {
   return withLocks(context.store, [`addition:${id}`], async () => {
-    const record = await load(context, 'previews', id);
+    const record = await load(context, 'previews', id, { disposeExpired: true });
     if (record.preview.state === 'inspecting' && !owner(context).additionJobs?.has(id)) {
       record.preview.state = 'failed';
       record.preview.error = { code: 'source_unavailable', message: 'The inspection was interrupted. Retry the inspection.' };
@@ -378,7 +388,7 @@ async function acceptedRecords(context) {
   const root = path.join(context.paths.mind, 'user', 'additions');
   await readBytes(context.store, path.join(context.paths.mind, 'user', 'gui', 'content.json'));
   await assertNoLinks(root, { root: context.paths.mind });
-  const names = await readdir(root).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const names = await listDurableDirectory(root);
   const result = [];
   for (const name of names.sort()) if (isUuid(name.slice(0, -5)) && name.endsWith('.json')) {
     const file = path.join(root, name);

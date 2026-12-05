@@ -6,6 +6,8 @@ import test from 'node:test';
 import { createCluster, listClusters, migrateClusters, patchCluster, rawClusters, readCluster, readClusterMappings, removeCluster, validateClusterBundle } from '../engine/service/clusters.mjs';
 import { createGroup, projectGroup } from '../engine/service/groups.mjs';
 import { postChat } from '../engine/service/chats.mjs';
+import { registerNative } from '../engine/service/adapters.mjs';
+import { createRelayWakePersistence, parseRoutes } from '../engine/relay/store.mjs';
 import { createSettingsOwner, answerDiscoveryOffer, createClusterLink, discoveryOffer, publishMachineSettings, readMachineSettings, removeClusterLink } from '../engine/service/settings.mjs';
 import { composeCore, writeBeat } from '../engine/service/service.mjs';
 import { createUnit, resolveUnitCluster } from '../engine/service/units.mjs';
@@ -147,6 +149,16 @@ test('Not now persists across reopen, empty acceptance creates no tree, worktree
   await assert.rejects(answerDiscoveryOffer(context, offer.id, { machine: fixture.machine, repositoryIds: [], confirmed: true, expectedRevision: offer.revision }), { code: 'revision_conflict' });
 });
 
+test('an accepted repository offer lists its project, so its agents can be woken', async t => {
+  const { fixture, context } = await world(t);
+  await mkdir(path.join(fixture.home, 'repo', '.git'), { recursive: true });
+  const offer = await discoveryOffer(context), repository = offer.groups[0].repositories[0];
+  const result = await answerDiscoveryOffer(context, offer.id, { machine: fixture.machine, repositoryIds: [repository.id], confirmed: true, expectedRevision: offer.revision });
+  const name = result.clusters.find(cluster => cluster.link.kind === 'repository').link.projectId;
+  assert.ok(parseRoutes(await readFile(path.join(context.paths.mind, 'user', 'routes.md'), 'utf8')).projects.some(project => project.name === name));
+  assert.match(await readFile(path.join(context.paths.mind, 'user', 'machines', `${fixture.machine}.md`), 'utf8'), new RegExp(`- ${name}: `));
+});
+
 test('a missing or unconfined discovery root produces an empty persisted offer without scanning a foreign home', async t => {
   const { fixture, context } = await world(t);
   context.discoveryRoots = [path.join(fixture.root, 'missing'), path.dirname(fixture.root)];
@@ -259,4 +271,50 @@ test('a cluster agent takes any preset role or a custom one with its own name an
   assert.equal(preset.roleName, null);
   const state = await readFile(path.join(context.paths.mind, 'user', 'state', `${consultant.unit}.md`), 'utf8');
   assert.ok(state.split('\n').includes(`role-description: ${JSON.stringify(description)}`), 'the description stays on one header line');
+});
+
+// A repository chosen on the Map: the link, the cluster and an agent filed in it, as the New cluster dialog does them.
+async function repositoryAgent(context, fixture, directory) {
+  context.paths = { ...context.paths, origin: path.join(fixture.root, 'origin') };
+  await writeBeat(context, 'running');
+  const report = await publishMachineSettings(context);
+  const { link } = await createClusterLink(context, { machine: fixture.machine, kind: 'repository', path: directory, expectedReportRevision: report.projects.revision });
+  const cluster = await createCluster(context, { title: 'Repository', parentId: null, link, machine: fixture.machine, confirmed: true });
+  const { unit } = await createUnit(context, { role: 'executor', clusterId: cluster.id, machine: fixture.machine });
+  // What Relay is asked before an agent can be woken: the registration its launch writes.
+  const native = { client: 'codex', nativeSessionId: `thread-${unit.unit}`, unitId: unit.id };
+  await registerNative(context, native);
+  const relay = await createRelayWakePersistence({ mindPath: context.paths.mind, hostname: fixture.machine, localDirectory: context.paths.localDirectory, aclRunner: context.store.aclRunner });
+  const found = await relay.resolveBinding({ unit: unit.unit, unitId: unit.id, client: 'codex', machine: fixture.machine, nativeSessionId: native.nativeSessionId });
+  return { link, unit, found };
+}
+const read = relative => readFile(relative, 'utf8').catch(() => '');
+
+test('a repository cluster files its agents under a project the mind lists, so Relay finds their registration', async t => {
+  const { fixture, context, cleanups } = await world(t);
+  await writeBeat(context, 'running');
+  const directory = path.join(fixture.root, 'chosen-repository'); await mkdir(path.join(directory, '.git'), { recursive: true });
+  const routes = path.join(context.paths.mind, 'user', 'routes.md');
+  await writeFile(routes, '# Routes\n\n## Environments\n- Web: Shop\n\n## Projects\n- Shop (Web)\n');
+  const { link, unit, found } = await repositoryAgent(context, fixture, directory);
+  assert.ok(unit.id.startsWith(`project:${link.projectId}:`));
+  assert.ok(parseRoutes(await read(routes)).projects.some(project => project.name === link.projectId), 'the project is listed');
+  assert.match(await read(routes), /## Environments\n- Web: Shop/);
+  assert.ok(parseRoutes(await read(routes)).projects.some(project => project.name === 'Shop' && project.environment === 'Web'), 'what was listed stays');
+  assert.match(await read(path.join(context.paths.mind, 'user', 'machines', `${fixture.machine}.md`)), new RegExp(`- ${link.projectId}: `));
+  assert.equal(found?.unitId, unit.id);
+});
+
+test('a repository the mind already lists under another name keeps that name', async t => {
+  const { fixture, context } = await world(t);
+  await writeBeat(context, 'running');
+  const directory = path.join(fixture.root, 'listed-repository'); await mkdir(path.join(directory, '.git'), { recursive: true });
+  const routes = path.join(context.paths.mind, 'user', 'routes.md');
+  await writeFile(routes, '# Routes\n\n## Environments\n\n## Projects\n- Proof\n');
+  context.projects.push({ name: 'Proof', localPath: directory, eligible: true });
+  const { link, unit, found } = await repositoryAgent(context, fixture, directory);
+  assert.equal(link.projectId, 'Proof');
+  assert.ok(unit.id.startsWith('project:Proof:'));
+  assert.deepEqual(parseRoutes(await read(routes)).projects.map(project => project.name), ['Proof']);
+  assert.equal(found?.unitId, unit.id);
 });

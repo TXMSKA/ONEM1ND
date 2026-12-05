@@ -157,6 +157,7 @@ test('native Codex telemetry and bounded normal summary replace a thread only af
     if (message.id === undefined) return;
     let result = {};
     if (message.method === 'account/read') result = { account: { type: 'chatgpt' }, requiresOpenaiAuth: true };
+    if (message.method === 'config/read') result = { config: { mcp_servers: {} } };
     if (message.method === 'thread/start' || message.method === 'thread/fork') result = { thread: { id: `thread-${++counter}` }, model: 'strong', reasoningEffort: 'high', sandbox: { type: 'readOnly' } };
     if (message.method === 'thread/read') result = { thread: { id: message.params.threadId, turns: [{ id: 'original', items: [{ type: 'agentMessage', text: 'Keep this native decision.' }] }] } };
     if (message.method === 'turn/start') {

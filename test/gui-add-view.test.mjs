@@ -17,7 +17,7 @@ test('discovery lists mixed parts and disables the excluded tool with a named co
   const rows = nodes(view).filter(node => node.getAttribute('data-candidate-id'));
   assert.deepEqual(rows.map(row => row.getAttribute('data-candidate-id')), ['pdf', 'docx', 'tool']);
   assert.equal(rows[2].children[0].getAttribute('disabled'), ''); assert.match(copy(rows[2]), /Reads and writes cloud files/);
-  assert.match(rows[2].children[0].getAttribute('aria-label'), /Available after 3.0/);
+  assert.equal(rows[2].children[0].getAttribute('aria-label'), 'acme-files'); // Available after 3.0 was a support line that is neither a state nor a fact; the disabled box keeps the name
   assert.equal(addButton(document, 'en', () => {}).getAttribute('aria-label'), 'Add to M1ND');
   assert.match(copy(renderAdd(document, { ...model, language: 'es' }, {})), /Agregar a la M1ND/);
 });

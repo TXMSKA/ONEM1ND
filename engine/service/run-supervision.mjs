@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises';
+import { listDurableDirectory, durableFileFailure } from '../relan/durable-files.mjs';
 import { hashBytes, uuidV8 } from './identity.mjs';
 import { readBytes, revisionOf, withLocalChanges, withLocks } from './store.mjs';
 import { planBytes } from './plans.mjs';
@@ -86,8 +86,7 @@ export async function deliverRunActions(context) {
   for (const id of await runIds(context)) {
     const run = (await readRunRecord(context, id)).record;
     if (run.machine !== context.paths.machine) continue;
-    let names;
-    try { names = await readdir(runPrivateFile(context, id, 'outbox')); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    const names = await listDurableDirectory(runPrivateFile(context, id, 'outbox'));
     const records = await Promise.all(names.filter(n => /^[a-f0-9]{64}\.json$/.test(n)).map(n => saved(context, runPrivateFile(context, id, `outbox/${n}`))));
     records.sort((a, b) => a.record.dueAt - b.record.dueAt || a.record.id.localeCompare(b.record.id));
     const latestSummary = Math.max(0, ...records.filter(r => r.record.kind === 'summary').map(r => r.record.slot));
@@ -109,7 +108,7 @@ export async function deliverRunActions(context) {
         let deadline; const abort = new AbortController();
         try { outcome = await Promise.race([(context.runDelivery ?? deliverRunPointer)(context, fresh, { ...action, reconcile, signal: abort.signal }),
           new Promise(resolve => { deadline = setTimeout(() => { abort.abort(); resolve({ state: 'ambiguous' }); }, context.runDeliveryTimeoutMs ?? 3000); })]); }
-        catch { outcome = { state: 'ambiguous' }; }
+        catch (error) { if (durableFileFailure(error)) throw error; outcome = { state: 'ambiguous' }; }
         finally { clearTimeout(deadline); }
         const after = await saved(context, file);
         const acknowledged = outcome?.state === 'submitted';
@@ -138,22 +137,27 @@ export async function deliverRunActions(context) {
 
 export async function openRunSupervisor(context) {
   if (supervisors.has(context.store)) return supervisors.get(context.store);
-  let closed = false, pending = Promise.resolve(), scan = null, openCount = 0;
+  let closed = false, pending = Promise.resolve(), scan = null, openCount = 0, queued = 0, countKnown = false;
   const starts = new Map();
   const schedule = (fn, delay) => { const timer = context.schedule ? context.schedule(fn, delay) : setTimeout(fn, delay); timer?.unref?.(); return timer; };
   const cancel = timer => { if (timer == null) return; if (context.cancelSchedule) context.cancelSchedule(timer); else clearTimeout(timer); };
-  const serial = fn => { pending = pending.then(() => closed ? undefined : fn()).catch(error => { supervisor.lastError = error; }); return pending; };
+  const serial = fn => {
+    queued++;
+    pending = pending.then(() => closed ? undefined : fn()).catch(error => {
+      countKnown = false;
+      supervisor.lastError = error;
+    }).finally(() => { queued--; });
+    return pending;
+  };
   const arm = async () => {
     if (closed) return;
     const needed = new Map();
-    openCount = 0;
-    let hasOpen = false;
+    let count = 0;
     for (const id of await runIds(context)) {
       const run = (await readRunRecord(context, id)).record;
       if (run.machine !== context.paths.machine) continue;
       if (!active(run)) { await maintainRunLease(context, run); continue; }
-      hasOpen = true;
-      openCount++;
+      count++;
       for (const attempt of run.attempts.filter(a => !a.resolved && a.confirmedAt === null)) {
         const due = Date.parse(attempt.sentAt) + RUN_TIMING.start;
         if (due > context.now()) needed.set(`${id}:${attempt.id}`, due);
@@ -163,12 +167,15 @@ export async function openRunSupervisor(context) {
     for (const [key, due] of needed) if (!starts.has(key)) starts.set(key, schedule(() => {
       starts.delete(key); void serial(async () => { await checkRuns(context, { startsOnly: true }); await arm(); });
     }, due - context.now()));
-    if (hasOpen && scan === null) scan = schedule(() => { scan = null; void serial(async () => { await checkRuns(context); await arm(); }); }, RUN_TIMING.scan);
-    if (!hasOpen && scan !== null) { cancel(scan); scan = null; }
+    if (count && scan === null) scan = schedule(() => { scan = null; void serial(async () => { await checkRuns(context); await arm(); }); }, RUN_TIMING.scan);
+    if (!count && scan !== null) { cancel(scan); scan = null; }
+    openCount = count;
+    countKnown = true;
   };
   const supervisor = { lastError: null, check: () => serial(async () => { await checkRuns(context); await arm(); }),
     async close() { closed = true; cancel(scan); scan = null; for (const timer of starts.values()) cancel(timer); starts.clear(); context.bus?.release(subscription); await pending;
       await (context.runWake ?? context.store.runWake)?.stopRunActors?.(); supervisors.delete(context.store); },
+    get countVerified() { return countKnown && queued === 0; },
     get timerCount() { return starts.size + Number(scan !== null); } };
   Object.defineProperty(supervisor, 'openCount', { get: () => openCount });
   supervisors.set(context.store, supervisor);

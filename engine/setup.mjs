@@ -1,4 +1,5 @@
-import { lstat, mkdir, readFile, readdir, rename } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, readFile, readdir, rename, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -15,6 +16,7 @@ import {
 import { configureOwnedService } from './service/install.mjs';
 import { assertLocalStaging, assertNoLinks, defaultMind, mindKeyFor, oneDriveRoots, MIND_DIRECTORY_NAME } from './service/paths.mjs';
 import { canonicalJson, CoreError } from './service/identity.mjs';
+import { linkDurableFile, listDurableDirectory, lstatDurableFile, readDurableFile, removeDurableFile } from './relan/durable-files.mjs'; import { runPrograms, withPrograms } from './setup-programs-session.mjs';
 import { protectLocalFile } from './service/security.mjs';
 import { copyLegacyTree, legacyTreeInventory } from './legacy-copy.mjs';
 import { ONEM1ND_LINE, formatVersionRecord, lineOfPackage, migrationApplies, parseVersionRecord } from './version-line.mjs';
@@ -44,15 +46,15 @@ import {
 } from './records.mjs';
 import { applyFolderIcon } from './folder-icon.mjs';
 import { applyShortcuts, removeOwnedShortcuts, shortcutPlan, windowsShortcutFolders } from './shortcuts.mjs';
-import { estimateStagedFiles, syncProgress } from './setup-progress.mjs';
+import { estimateStagedFiles, syncProgress, windowsCloudFiles } from './setup-progress.mjs';
 import { detectLanguage, LANGUAGES, option, relayLine, text } from './texts.mjs';
 
 const SETUP_PHASES = ['prepare', 'close-legacy', 'copy', 'migrate', 'configure', 'start', 'open', 'ready'];
 const SETUP_COPY = {
-  en: { joinTitle: 'Join this M1ND', join: 'Join', closeTitle: 'Close ONEM1ND 2.x first', close: 'Sessions closed, migrate',
-    offline: 'A session on an offline machine closes the next time that machine starts ONEM1ND.', review: 'Review changes in Settings' },
-  es: { joinTitle: 'Unirse a esta M1ND', join: 'Unirse', closeTitle: 'Cerrar ONEM1ND 2.x primero', close: 'Sesiones cerradas, migrar',
-    offline: 'Una sesión en una máquina desconectada se cierra la próxima vez que esa máquina inicia ONEM1ND.', review: 'Revisar cambios en Ajustes' },
+  en: { joinTitle: 'Join this M1ND', join: 'Join', closeTitle: 'Close ONEM1ND 2.x first', close: 'Migrate',
+    offline: 'A session on an offline device closes the next time that device starts ONEM1ND.', review: 'Review' },
+  es: { joinTitle: 'Unirse a esta M1ND', join: 'Unirse', closeTitle: 'Cerrar ONEM1ND 2.x primero', close: 'Migrar',
+    offline: 'Una sesión en un dispositivo desconectado se cierra la próxima vez que ese dispositivo inicia ONEM1ND.', review: 'Revisar' },
 };
 
 export async function createSetupSession(options = {}) {
@@ -67,15 +69,6 @@ export async function createSetupSession(options = {}) {
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   const hostname = String(options.hostname ?? os.hostname()).trim();
   if (!hostname) throw new Error('hostname is required');
-  const rebrandFile = path.join(kitPath, 'migrations', '3.0.0-onem1nd.mjs');
-  if (await lstat(rebrandFile).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) {
-    const { migrate } = await import(pathToFileURL(rebrandFile).href);
-    const result = await migrate({ ...options, kitPath, env, homeDir, hostname });
-    for (const move of result.relocatedPaths ?? []) {
-      if (options.mindPath && path.resolve(options.mindPath) === move.source) options = { ...options, mindPath: move.destination };
-      if (isWithin(move.source, kitPath)) kitPath = path.join(move.destination, path.relative(move.source, kitPath));
-    }
-  }
   const adapters = await loadAdapters({ kitPath });
   const presets = await computeMindPresets({ kitPath, homeDir, env });
   const defaultMindPath = options.mindPath
@@ -118,7 +111,7 @@ export async function createSetupSession(options = {}) {
     relayPlus: options.relayPlus,
     relayPlusControl: options.relayPlusControl ?? null,
     legacySourcePath: options.legacySourcePath ? path.resolve(options.legacySourcePath) : null,
-    legacyControl: options.legacyControl ?? null,
+    legacyControl: options.legacyControl ?? null, cloudFiles: options.cloudFiles ?? null, cloudInterval: options.cloudInterval ?? 1500, fetchFile: options.fetchFile ?? null, programOptions: options.programs ?? null,
     copyCheckpoint: options.copyCheckpoint ?? null,
     migrationFaultAfterMoves: options.migrationFaultAfterMoves ?? null,
   });
@@ -171,7 +164,7 @@ class SetupSession {
 
   async initialize() {
     if (this.oneScreenInstall && (await this.folderState()).kind === 'invalid') return;
-    const draft = this.resume ? await this.readLocal('setup-draft.json') : null;
+    const draft = await this.observeDraft(this.resume);
     if (draft) {
       if (draft.destinationPath !== this.mindPath || !draft.answers || !Number.isInteger(draft.step)) throw new CoreError(409, 'checkpoint_changed', 'The local setup draft does not match this M1ND.');
       this.answers = { ...this.answers, ...draft.answers, mindPath: this.mindPath };
@@ -183,11 +176,7 @@ class SetupSession {
     const { record } = await readMachineRecord(this.mindPath, this.hostname);
     this.machineRecord = record;
     this.existingMind = await this.inspectMind(this.mindPath);
-    if (!this.detectedLegacyPath) {
-      const found = await this.findInstalledMind();
-      if (/^2\./.test(found?.version ?? '')) this.detectedLegacyPath = found.path;
-    }
-    this.checkpoint = this.resume ? await this.readLocal('setup.json') : null;
+    this.checkpoint = await this.observeCheckpoint(this.resume);
     if (this.oneScreenInstall && !this.checkpoint && this.existingMind
       && (this.existingMind.line !== this.installVersion.line || this.existingMind.version !== this.installVersion.version)) {
       this.currentStep = 2;
@@ -202,7 +191,7 @@ class SetupSession {
       if (this.currentStep === 7) {
         if (this.checkpoint.completed.includes('configure')) this.answers.serviceOnly = true;
         this.result.completed = false;
-        if (this.checkpoint.error) this.result.service = { status: 'failed', phase: this.checkpoint.phase, code: this.checkpoint.error.code, error: this.checkpoint.error.message };
+        if (this.checkpoint.error) this.result.service = { status: 'failed', phase: this.checkpoint.phase, code: this.checkpoint.error.code, error: setupFailureHeadline(this.checkpoint) };
       } else if (this.serviceSetup) {
         if (record) await this.writeSetupMachineRecord({ ...record, setup: 7 });
         const service = await this.configureService();
@@ -269,13 +258,11 @@ class SetupSession {
     if (id === 'location') {
       base.fields = [field('mindPath', 'text', text(language, 'folder'), true)];
       base.values = { mindPath: this.mindPath };
-      base.relayPlus = { title: text(language, 'relayPlus'), badge: text(language, 'comingSoon'),
-        body: text(language, 'relayPlusCopy'), disabled: true };
+      base.relayPlusNotice = text(language, 'relayPlusNotice');
       if (this.oneScreenInstall) {
         base.folderState = await this.folderState();
-        base.blocked = base.folderState.blocked === true;
+        base.blocked = base.folderState.blocked === true; base.additionals = await additionalsView(this); base.relayNote = this.answers.originKind === 'relay-plus';
         if (base.folderState.kind === 'join') this.alertedMind = normalizePath(this.mindPath);
-        delete base.relayPlus;
       } else if (this.canAttach()) {
         const summary = await this.joinSummary();
         base.fields.push(field('attach', 'boolean', text(language, 'joinMind'), true));
@@ -305,11 +292,11 @@ class SetupSession {
       base.progress = this.setupProgress();
       await this.attachSyncProgress(base.progress, language);
       base.failure = this.checkpoint?.error ? { code: this.checkpoint.error.code,
-        headline: this.checkpoint.error.message, body: text(language, 'failureScope') } : null;
+        headline: setupFailureHeadline(this.checkpoint), body: text(language, 'failureScope'), card: failureCard(this, language) } : null;
       const preview = this.checkpoint?.completed.includes('configure') ? { conflicts: [] }
         : this.installing || this.checkpoint ? this.setupPreview ?? { conflicts: [] } : await this.preview();
       base.preview = { ...preview, conflicts: (preview.conflicts ?? []).map(conflict => ({
-        ...conflict, selection: this.answers.conflicts[conflict.path] ?? conflict.selection,
+        ...conflict, selection: this.answers.conflicts[conflict.path] ?? conflict.selection, headline: conflict.reason === text(language, 'reasonUnownedFile') ? text(language, 'wFileExists') : conflict.reason,
       })) };
       base.fields = (base.preview.conflicts ?? []).map((conflict, index) => field(
         `conflict.${index}`, 'select', conflict.path, true,
@@ -337,13 +324,13 @@ class SetupSession {
       if (id === 'service' || id === 'ready') {
         if (id === 'service') {
           base.title = text(language, 'installing');
-          base.description = text(language, 'installProgressDescription');
+          base.description = '';
         }
         if (id === 'ready') base.progress = this.setupProgress();
         if (base.preview?.conflicts?.length && !base.failure) base.action = text(language, 'install');
       }
     }
-    return base;
+    return withOpening(this, await withPrograms(this, base));
   }
 
   async useOneScreenInstall() {
@@ -371,18 +358,18 @@ class SetupSession {
       const mind = await this.inspectMind(candidate);
       const exists = await lstat(candidate).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
       if (mind && (mind.line !== this.installVersion.line || mind.version !== this.installVersion.version)) {
-        return { kind: 'older', blocked: true, title: text(language, 'folderOtherVersion'), body: text(language, 'folderIntakeHint') };
+        return { kind: 'older', blocked: true, title: text(language, 'folderOtherVersion'), body: text(language, 'folderIntakeHint'), card: { title: text(language, 'wRefused') } };
       }
       const kind = mind ? 'join' : exists ? 'empty' : 'missing';
       const key = mind ? 'folderWillJoin' : exists ? 'folderWillPopulate' : 'folderWillCreate';
-      return { kind, title: text(language, key), body: text(language, key + 'Hint') };
+      return { kind, title: text(language, key), body: text(language, key + 'Hint'), card: { title: text(language, mind ? 'wJoin' : exists ? 'wFilled' : 'wCreated') } };
     } catch (error) {
       if (!['EACCES', 'EPERM', 'ENOTDIR', 'unsafe_path', 'invalid_path'].includes(error.code) && !(error instanceof SetupValidationError)) throw error;
-      return { kind: 'invalid', blocked: true, title: text(language, 'folderUnavailable'), body: text(language, 'folderUnavailableHint') };
+      return { kind: 'invalid', blocked: true, title: text(language, 'folderUnavailable'), body: text(language, 'folderUnavailableHint'), card: { title: text(language, 'wInvalid'), detail: text(language, 'wInvalidDetail') } };
     }
   }
 
-  // Engine entry point only; the approved GUI continues to display its existing card.
+  // Engine entry point only. The wizard leaves activation to Settings.
   async selectRelayPlus() {
     if (!this.relayPlusControl) throw new CoreError(401, 'sign_in_required', 'Sign in through the local service before selecting Relay+.');
     const status = await this.relayPlusControl({ action: 'status' });
@@ -474,7 +461,7 @@ class SetupSession {
     if (this.currentStep === 8) return this.getStep();
     if (this.currentStep === 1) {
       this.currentStep = 2;
-    } else if (this.currentStep === 2) {
+    } else if (this.currentStep === 2) { await applyAdditionals(this, values);
       if (values.desktopShortcut !== undefined) {
         if (typeof values.desktopShortcut !== 'boolean') throw new SetupValidationError('desktopShortcut must be a boolean');
         this.desktopShortcut = values.desktopShortcut;
@@ -509,8 +496,8 @@ class SetupSession {
         await this.persistDraft();
         return this.getStep();
       }
-      this.answers.closeLegacy = values.closeLegacy === true;
-      await this.applySimpleDefaults();
+      this.answers.closeLegacy = values.closeLegacy === true; if (await holdForOpening(this, selected)) { await this.persistDraft(); return this.getStep(); }
+      await this.applySimpleDefaults(); await saveAdditionals(this);
       this.currentStep = 7;
       this.setupPreview = await this.preview();
     } else if (this.currentStep === 7) {
@@ -529,7 +516,7 @@ class SetupSession {
     return this.getStep();
   }
 
-  async back() {
+  async back() { if (this.opening) return cancelOpening(this);
     if (this.oneScreenInstall || this.currentStep >= 7 || this.installing) throw new CoreError(409, 'back_unavailable', text(this.answers.language, 'backUnavailable'));
     if (this.currentStep === 2) this.currentStep = 1;
     this.legacyConfirmation = false;
@@ -561,34 +548,103 @@ class SetupSession {
     return directory;
   }
 
-  async readLocal(name) {
+  async readLocalBytes(name) {
     const file = path.join(this.localDirectory(), name);
     await assertNoLinks(file);
-    return readFile(file, 'utf8').then(JSON.parse).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    return readFile(file).catch(async error => {
+      if (error.code !== 'ENOENT') throw error;
+      const present = await lstat(file).catch(cause => { if (cause.code === 'ENOENT') return null; throw cause; });
+      if (present) throw error;
+      return null;
+    });
   }
 
-  async writeLocal(name, value) {
+  parseLocal(name, bytes) {
+    if (bytes === null) return null;
+    const record = JSON.parse(bytes.toString('utf8'));
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      throw new CoreError(409, 'checkpoint_changed', 'The local setup record is invalid.');
+    }
+    if (name === 'setup-draft.json' && (record.destinationPath !== this.mindPath || !record.answers || typeof record.answers !== 'object'
+      || Array.isArray(record.answers) || !Number.isInteger(record.step))) {
+      throw new CoreError(409, 'checkpoint_changed', 'The local setup draft does not match this M1ND.');
+    }
+    if (name === 'setup.json') this.assertCheckpointShape(record);
+    return record;
+  }
+
+  async readLocal(name) {
+    return this.parseLocal(name, await this.readLocalBytes(name));
+  }
+
+  async withLocalSetupLock(operation) {
     const directory = this.localDirectory();
-    const file = path.join(directory, name);
     await assertLocalStaging(directory, { platform: process.platform, origin: this.mindPath,
       syncedRoots: oneDriveRoots({ platform: process.platform, env: this.env }), env: this.env });
     for (let ancestor = directory; ancestor !== path.dirname(ancestor); ancestor = path.dirname(ancestor)) {
       const mind = await this.inspectMind(ancestor);
       if (mind?.line === ONEM1ND_LINE || /^[23]\./.test(mind?.version ?? '')) throw new CoreError(422, 'invalid_path', 'Local setup storage cannot be inside an existing M1ND.');
     }
-    await assertNoLinks(file);
-    await atomicWriteFile(file, `${JSON.stringify(value, null, 2)}\n`, { root: directory });
-    if (this.serviceProtect !== false) await protectLocalFile(file, { aclRunner: this.aclRunner });
+    return withSetupWriter(directory, () => operation(async (name, value) => {
+      const file = path.join(directory, name);
+      await this.readLocal(name);
+      const content = `${JSON.stringify(value, null, 2)}\n`;
+      await atomicWriteFile(file, content, { root: directory });
+      if (this.serviceProtect !== false) await protectLocalFile(file, { aclRunner: this.aclRunner });
+      return hashContent(content);
+    }));
   }
 
-  async saveCheckpoint() {
-    this.checkpoint.updatedAt = new Date().toISOString();
-    await this.writeLocal('setup-proof.json', this.checkpointProof);
-    await this.writeLocal('setup.json', this.checkpoint);
+  async writeLocal(name, value) {
+    await this.withLocalSetupLock(write => write(name, value));
   }
 
-  async verifyCheckpoint() {
-    const checkpoint = this.checkpoint;
+  async observeDraft(resume) {
+    const bytes = await this.readLocalBytes('setup-draft.json');
+    this.draftRevision = localRevision(bytes);
+    return resume ? this.parseLocal('setup-draft.json', bytes) : null;
+  }
+
+  async observeCheckpoint(resume) {
+    const bytes = await this.readLocalBytes('setup.json');
+    const proof = await this.readLocalBytes('setup-proof.json');
+    this.checkpointRevision = localRevision(bytes);
+    this.proofRevision = localRevision(proof);
+    if (!resume) return null;
+    this.parseLocal('setup-proof.json', proof);
+    return this.parseLocal('setup.json', bytes);
+  }
+
+  async saveCheckpoint(phase, starting = false) {
+    return this.withLocalSetupLock(async write => {
+      const bytes = await this.readLocalBytes('setup.json');
+      const proofBytes = await this.readLocalBytes('setup-proof.json');
+      const current = this.parseLocal('setup.json', bytes);
+      const proof = this.parseLocal('setup-proof.json', proofBytes);
+      const checkpointRevision = localRevision(bytes);
+      const proofRevision = localRevision(proofBytes);
+      if (checkpointRevision !== this.checkpointRevision || proofRevision !== this.proofRevision) {
+        if (!phase || !current?.completed.includes(phase) || current.mode !== this.checkpoint.mode
+          || current.sourcePath !== this.checkpoint.sourcePath) {
+          throw new CoreError(409, 'checkpoint_changed', 'Another setup session changed the checkpoint.');
+        }
+        this.checkpoint = current;
+        this.checkpointProof = proof;
+        if (!this.checkpointProof) throw new CoreError(409, 'checkpoint_changed', 'The setup checkpoint has no verification record.');
+        this.checkpointRevision = checkpointRevision;
+        this.proofRevision = proofRevision;
+        return;
+      }
+      if (starting && !this.checkpoint.error) return;
+      if (starting) this.checkpoint.error = null;
+      const previousTime = current ? Date.parse(current.updatedAt) : 0;
+      this.checkpoint.updatedAt = new Date(Math.max(Date.now(), previousTime + 1)).toISOString();
+      this.proofRevision = await write('setup-proof.json', this.checkpointProof);
+      this.checkpointRevision = await write('setup.json', this.checkpoint);
+    });
+  }
+
+  assertCheckpointShape(checkpoint) {
     const fields = ['format', 'mode', 'sourcePath', 'destinationPath', 'phase', 'completed', 'error', 'updatedAt'];
     if (JSON.stringify(Object.keys(checkpoint).sort()) !== JSON.stringify(fields.sort())
       || checkpoint.format !== 'hivem1nd-setup-v1' || !['create', 'join', 'migrate'].includes(checkpoint.mode) // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
@@ -600,7 +656,21 @@ class SetupSession {
       || checkpoint.phase !== (SETUP_PHASES[checkpoint.completed.length] ?? 'ready')) {
       throw new CoreError(409, 'checkpoint_changed', 'The setup checkpoint is invalid.');
     }
-    this.checkpointProof = await this.readLocal('setup-proof.json');
+  }
+
+  async verifyCheckpoint() {
+    const bytes = await this.readLocalBytes('setup.json');
+    const checkpoint = this.parseLocal('setup.json', bytes);
+    if (!checkpoint) throw new CoreError(409, 'checkpoint_changed', 'The setup checkpoint is missing.');
+    const proof = await this.readLocalBytes('setup-proof.json');
+    this.checkpointProof = this.parseLocal('setup-proof.json', proof);
+    const current = await this.readLocalBytes('setup.json');
+    if (!current?.equals(bytes)) {
+      throw new CoreError(409, 'checkpoint_changed', 'Another setup session changed the checkpoint.');
+    }
+    this.checkpoint = checkpoint;
+    this.checkpointRevision = localRevision(bytes);
+    this.proofRevision = localRevision(proof);
     if (!this.checkpointProof) throw new CoreError(409, 'checkpoint_changed', 'The setup checkpoint has no verification record.');
     await assertNoLinks(this.mindPath);
     if (this.checkpointProof.pendingProgress) {
@@ -639,11 +709,15 @@ class SetupSession {
       await assertNoLinks(target);
       const input = await readFile(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
       const output = await readFile(target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+      const staged = move.stage ? await readDurableFile(quarantineStage(target, move.stage)) : null;
+      if (staged && (input || hashContent(staged) !== move.sha256)) {
+        throw new CoreError(409, 'checkpoint_changed', 'A pending migration move changed.');
+      }
       if (input && !output && hashContent(input) === move.sha256) {
         // The move was recorded before mutation and can be retried normally.
-      } else if (!input && output && hashContent(output) === move.sha256) {
+      } else if (!input && (output || staged) && (!output || hashContent(output) === move.sha256)) {
         this.checkpointProof.destination = (this.checkpointProof.destination ?? []).filter(entry => entry.path !== move.from);
-        this.checkpointProof.destination.push({ path: move.to, kind: 'file', sha256: move.sha256 });
+        if (output) this.checkpointProof.destination.push({ path: move.to, kind: 'file', sha256: move.sha256 });
       } else throw new CoreError(409, 'checkpoint_changed', 'A pending migration move could not be verified.');
     }
     if (this.checkpointProof.pendingPersonMove) {
@@ -697,9 +771,9 @@ class SetupSession {
   async phase(phase, operation) {
     if (this.checkpoint.completed.includes(phase)) return;
     if (this.checkpoint.phase !== phase) throw new CoreError(409, 'checkpoint_changed', 'Setup phases cannot be skipped.');
-    this.checkpoint.error = null;
+    await this.saveCheckpoint(phase, true);
+    if (this.checkpoint.completed.includes(phase)) return;
     this.phaseStartedAt = Date.now();
-    await this.saveCheckpoint();
     try { await operation(); }
     finally {
       this.checkpointProof.timings ??= {};
@@ -708,7 +782,7 @@ class SetupSession {
     }
     this.checkpoint.completed.push(phase);
     this.checkpoint.phase = SETUP_PHASES[this.checkpoint.completed.length] ?? 'ready';
-    await this.saveCheckpoint();
+    await this.saveCheckpoint(phase);
   }
 
   async destinationProof() {
@@ -806,22 +880,43 @@ class SetupSession {
     await assertNoLinks(from);
     await assertNoLinks(target);
     const relative = value => path.relative(this.mindPath, value).split(path.sep).join('/');
-    const pending = this.checkpointProof.pendingMove;
-    const input = await readFile(from).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-    const output = await readFile(target).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-    if (!input && output && pending?.from === relative(from) && pending.to === relative(target) && hashContent(output) === pending.sha256) {
-      if (pending.from === '.migration/migration-3.0.0.json') this.checkpointProof.legacyProgressPrepared = true;
-      delete this.checkpointProof.pendingMove;
-      await this.recordQuarantine(pending.from, pending.to, pending.sha256);
-      return;
+    const input = await readDurableFile(from);
+    const output = await readDurableFile(target);
+    const conflict = () => new CoreError(409, 'checkpoint_changed', 'Legacy Relay evidence could not be moved safely.');
+    let moved = this.checkpointProof.pendingMove;
+    if (moved && (moved.from !== relative(from) || moved.to !== relative(target))) throw conflict();
+    if (!moved || !moved.stage && input) {
+      if (!input || output || moved && hashContent(input) !== moved.sha256) throw conflict();
+      moved = { from: relative(from), to: relative(target), sha256: hashContent(input), stage: randomUUID() };
+      this.checkpointProof.pendingMove = moved;
+      await this.saveCheckpoint();
     }
-    if (!input || output) throw new CoreError(409, 'checkpoint_changed', 'Legacy Relay evidence could not be moved safely.');
-    this.checkpointProof.pendingMove = { from: relative(from), to: relative(target), sha256: hashContent(input) };
-    await this.saveCheckpoint();
-    await mkdir(path.dirname(target), { recursive: true });
-    await rename(from, target);
-    if (relative(from) === '.migration/migration-3.0.0.json') this.checkpointProof.legacyProgressPrepared = true;
-    const moved = this.checkpointProof.pendingMove;
+    if (moved.stage) {
+      const stage = quarantineStage(target, moved.stage);
+      let captured = await readDurableFile(stage);
+      if (input) {
+        if (output || captured || hashContent(input) !== moved.sha256) throw conflict();
+        await ensureSafeDirectory(this.mindPath, path.dirname(target));
+        await rename(from, stage);
+        captured = await readDurableFile(stage);
+      }
+      if (captured) {
+        try {
+          if (hashContent(captured) !== moved.sha256) throw conflict();
+          if (output) {
+            const [source, destination] = await Promise.all([lstat(stage, { bigint: true }), lstat(target, { bigint: true })]);
+            if (!source.ino || source.ino !== destination.ino || source.dev !== destination.dev) throw conflict();
+          } else await linkDurableFile(stage, target);
+        } catch (error) {
+          // An unexpected source revision or an occupied destination leaves the captured file at its original name.
+          await linkDurableFile(stage, from);
+          await removeDurableFile(stage);
+          throw error;
+        }
+        await removeDurableFile(stage);
+      } else if (!output || hashContent(output) !== moved.sha256) throw conflict();
+    } else if (!output || hashContent(output) !== moved.sha256) throw conflict();
+    if (moved.from === '.migration/migration-3.0.0.json') this.checkpointProof.legacyProgressPrepared = true;
     delete this.checkpointProof.pendingMove;
     await this.recordQuarantine(moved.from, moved.to, moved.sha256);
   }
@@ -890,13 +985,8 @@ class SetupSession {
     await this.destinationProof();
   }
 
-  async writeSetupMachineRecord(record) {
-    if (this.checkpoint?.mode === 'join') {
-      const file = path.join(this.mindPath, 'user', 'machines', `${this.hostname}.md`);
-      const existing = await readTextIfPresent(file);
-      if (existing !== null && parseMachineRecord(existing).machine !== this.hostname) throw new SetupValidationError('The joining machine record is not owned by this machine.');
-      await atomicWriteFile(file, serializeMachineRecord(record), { root: this.mindPath });
-    } else await writeMachineRecord(this.mindPath, this.hostname, record);
+  async writeSetupMachineRecord(record, previous = this.machineRecord) {
+    await writeMachineRecord(this.mindPath, this.hostname, record, { previous, writeManaged: this.checkpoint?.mode !== 'join' });
     this.machineRecord = record;
   }
 
@@ -923,12 +1013,13 @@ class SetupSession {
         if (this.serviceSetup) {
           const service = await this.configureService({ configureOnly: true });
           if (service.status === 'failed') throw safeServiceFailure(service, this.answers.language, 'configure');
+          await this.markNetworkEntry();
           await this.saveServiceProof();
         }
       });
-      this.result = this.result ?? this.completionResult([], []);
+      this.result = this.result ?? this.completionResult([], []); const running = this.result.service && this.result.service.status !== 'failed' ? { service: this.result.service, viewerUrl: this.result.viewerUrl } : null;
       if (this.checkpointProof.outcome) this.result = { ...this.checkpointProof.outcome, ...this.completionResult(
-        this.checkpointProof.outcome.files, this.checkpointProof.outcome.warnings, this.checkpointProof.outcome) };
+        this.checkpointProof.outcome.files, this.checkpointProof.outcome.warnings, this.checkpointProof.outcome) }; if (running) Object.assign(this.result, running); // A retry after the programs step keeps the running service.
       await this.phase('start', async () => {
         if (!this.serviceSetup) return;
         const service = await this.configureService();
@@ -944,7 +1035,7 @@ class SetupSession {
         this.result.service = service;
         this.result.viewerUrl = service.viewerUrl ?? null;
       }
-      await this.phase('open', async () => {
+      if (await runPrograms(this, saveAdditionals)) return { ...this.result, completed: false }; await this.phase('open', async () => {
         if (this.openViewer && this.result.viewerUrl && !this.viewerOpened) {
           await this.openViewer(this.result.viewerUrl);
           this.viewerOpened = true;
@@ -967,7 +1058,7 @@ class SetupSession {
         ? error.code : 'setup_failed';
       const spanish = this.answers.language === 'es', target = typeof error?.path === 'string' ? error.path : null;
       const deniedMessage = spanish
-        ? `No se pudo completar la fase ${this.checkpoint.phase} de la instalación: se denegó el acceso a ${target ?? 'un archivo o una carpeta del destino'}. Revisar los permisos de esa carpeta.`
+        ? `No se pudo completar la fase de ${setupPhaseNameEs(this.checkpoint.phase)} de la instalación: se denegó el acceso a ${target ?? 'un archivo o una carpeta del destino'}. Revisar los permisos de esa carpeta.`
         : `Setup could not complete the ${this.checkpoint.phase} phase: access to ${target ?? 'a file or folder in the destination'} was denied. Check the permissions of that folder.`;
       // Known migration stops say what stopped them in the person's language; nothing was copied or closed.
       const open = (this.checkpointProof.sessions ?? []).filter(session => session.binding?.machine === this.hostname && session.status !== 'closed');
@@ -975,11 +1066,11 @@ class SetupSession {
         ? `La migración se detuvo: la M1ND anterior tiene un enlace o un elemento que no es un archivo en ${error.legacyPath}, y la migración no sigue enlaces. Quitarlo o moverlo fuera de la M1ND y reintentar. No se copió nada.`
         : `Migration stopped: the previous M1ND has a link or an entry that is not a file at ${error.legacyPath}, and migration does not follow links. Remove it or move it out of the M1ND, then retry. Nothing was copied.`)
         : error?.code === 'legacy_closure_required' ? (spanish
-          ? `La migración se detuvo: no se pudieron cerrar las sesiones de ONEM1ND 2.x de esta máquina (${open.length}). No se cerró ninguna y no se copió nada.`
-          : `Migration stopped: the ONEM1ND 2.x sessions on this machine (${open.length}) could not be closed. None was closed and nothing was copied.`)
+          ? `La migración se detuvo: no se pudieron cerrar las sesiones de ONEM1ND 2.x de este dispositivo (${open.length}). No se cerró ninguna y no se copió nada.`
+          : `Migration stopped: the ONEM1ND 2.x sessions on this device (${open.length}) could not be closed. None was closed and nothing was copied.`)
         : null;
       this.checkpoint.error = { code, message: error.safeSetupMessage ?? (denied ? deniedMessage : causeMessage ?? (spanish
-        ? `No se pudo completar la fase ${this.checkpoint.phase} de la instalación.` : `Setup could not complete the ${this.checkpoint.phase} phase.`)) };
+        ? `No se pudo completar la fase de ${setupPhaseNameEs(this.checkpoint.phase)} de la instalación.` : `Setup could not complete the ${this.checkpoint.phase} phase.`)) };
       await this.saveCheckpoint();
       this.currentStep = 7;
       await this.persistDraft(7);
@@ -1038,8 +1129,9 @@ class SetupSession {
     const record = this.buildMachineRecord(7);
     record.draft = { ...this.answers, mindPath: this.mindPath };
     record.managedFiles = managedFiles;
-    await this.writeSetupMachineRecord(record);
-    this.machineRecord = record;
+    const plannedMachine = plan.items.find(item => item.kind === 'machine' && applied.files.includes(item.path));
+    const previous = plannedMachine ? { ...parseMachineRecord(plannedMachine.content), managedFiles: this.machineRecord?.managedFiles ?? {} } : this.machineRecord;
+    await this.writeSetupMachineRecord(record, previous);
     const reportPath = await writeInstallReport({
       mindPath: this.answers.attach ? this.localDirectory() : this.mindPath,
       hostname: this.hostname,
@@ -1125,6 +1217,18 @@ class SetupSession {
     return service;
   }
 
+  // A machine installed from scratch has not yet chosen between creating a network and joining one, so the service must not
+  // make its own network key before the first open decides it (task 070, B13b). The service reads this record on start.
+  async markNetworkEntry() {
+    if (this.serviceDryRun !== false || this.checkpoint?.mode === 'join') return;
+    try {
+      const { markNetworkUndecided } = await import('./service/network-settings.mjs');
+      await markNetworkUndecided({ localDirectory: this.localDirectory() });
+    } catch {
+      // The service starts without the hold and reports its own network state; setup does not fail for it.
+    }
+  }
+
   unwrittenAssets(plan, applied) {
     const answered = new Set([
       ...applied.omitted.map((item) => item.path),
@@ -1184,7 +1288,7 @@ class SetupSession {
   async applySimpleDefaults() {
     await this.scanAgents();
     const content = await this.availableContent();
-    this.answers.included = content.map((item) => item.id);
+    const modules = this.answers.additionals?.modules; this.answers.included = content.filter((item) => item.type !== 'knowledge' || !modules || modules.includes(item.name)).map((item) => item.id);
     const discovered = await discoverHomeProjects(this.homeDir);
     this.answers.projectRoots = [];
     this.answers.projects = assignProjectsToRoots(discovered, []).map(project => ({ ...project, included: false }));
@@ -1247,8 +1351,16 @@ class SetupSession {
   }
 
   async persistDraft(step = this.currentStep) {
-    await this.writeLocal('setup-draft.json', { destinationPath: this.mindPath, step,
-      answers: { ...this.answers, legacySourcePath: this.legacySourcePath, mindPath: this.mindPath } });
+    await this.withLocalSetupLock(async write => {
+      const bytes = await this.readLocalBytes('setup-draft.json');
+      this.parseLocal('setup-draft.json', bytes);
+      if (localRevision(bytes) !== (this.draftRevision ?? null)) {
+        throw new CoreError(409, 'checkpoint_changed', 'Another setup session changed the draft.');
+      }
+      const draft = { destinationPath: this.mindPath, step,
+        answers: { ...this.answers, legacySourcePath: this.legacySourcePath, mindPath: this.mindPath } };
+      this.draftRevision = await write('setup-draft.json', draft);
+    });
   }
 
   buildMachineRecord(setup) {
@@ -1284,17 +1396,12 @@ class SetupSession {
     return { path: path.resolve(candidate), version: record.version, line: record.line };
   }
 
-  async findInstalledMind() {
-    for (const preset of this.presets) {
-      if (normalizePath(preset.path) === normalizePath(this.kitPath)) continue;
-      const found = await this.inspectMind(preset.path);
-      if (found) return found;
-    }
-    return null;
-  }
-
   async selectMind(selected) {
-    this.mindPath = selected;
+    if (this.mindPath !== selected) {
+      this.mindPath = selected;
+      await this.observeDraft(true);
+      await this.observeCheckpoint(true);
+    }
     this.answers.mindPath = selected;
     const { record } = await readMachineRecord(selected, this.hostname);
     this.machineRecord = record?.machine === this.hostname ? record : null;
@@ -1418,7 +1525,13 @@ class SetupSession {
     try {
       const mind = this.mindPath;
       const hasLauncher = async (root) => {
-        for (const file of [['gui', 'launch.vbs'], ['cli', 'index.mjs']]) if (!await lstat(path.join(root, ...file)).then(state => state.isFile(), () => false)) return false;
+        let missing = false;
+        for (const file of [['gui', 'launch.vbs'], ['cli', 'index.mjs']]) {
+          const state = await lstat(path.join(root, ...file)).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+          if (!state) missing = true;
+          else if (!state.isFile() || !state.size) throw new CoreError(409, 'configuration_changed', 'The shortcut launcher could not be verified.');
+        }
+        if (missing) return false;
         return true;
       };
       const kit = this.kitPath && await hasLauncher(this.kitPath) ? this.kitPath : await hasLauncher(mind) ? mind : null;
@@ -1447,7 +1560,12 @@ class SetupSession {
     const existing = await readTextIfPresent(file);
     if (existing !== null) return existing === content ? { file, hash: hashContent(content) } : null;
     await mkdir(path.dirname(file), { recursive: true });
-    await atomicWriteFile(file, content, { root: this.mindPath });
+    try {
+      await atomicWriteFile(file, content, { root: this.mindPath, overwrite: false });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (await readTextIfPresent(file) !== content) return null;
+    }
     return { file, hash: hashContent(content) };
   }
 
@@ -1506,13 +1624,93 @@ class SetupSession {
   }
 }
 
+const SETUP_OWNER = /^([1-9]\d{0,9})\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function departedSetupWriter(owner) {
+  const pid = Number(SETUP_OWNER.exec(owner)?.[1]);
+  if (!pid || pid > 0x7fffffff) return false;
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
+async function clearSetupReservation(directory, owner) {
+  await assertNoLinks(directory);
+  if (owner) {
+    const marker = path.join(directory, owner);
+    await assertNoLinks(marker);
+    await rmdir(marker).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+  try { await rmdir(directory); }
+  catch (error) {
+    // After the owner leaves, another writer may replace the empty directory.
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+  }
+}
+
+async function withSetupWriter(directory, operation) {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const lock = path.join(directory, 'setup.lockdir');
+  const owner = `${process.pid}.${randomUUID()}`;
+  const prefix = '.setup-writer-';
+  for (const entry of await listDurableDirectory(directory, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+    const prior = entry.name.slice(prefix.length);
+    if (departedSetupWriter(prior)) await clearSetupReservation(path.join(directory, entry.name), prior);
+  }
+  const candidate = path.join(directory, prefix + owner);
+  await mkdir(candidate, { mode: 0o700 });
+  let acquired = false;
+  try {
+    // Publish an already populated directory. Rename cannot displace another writer's nonempty directory.
+    await mkdir(path.join(candidate, owner), { mode: 0o700 });
+    const deadline = performance.now() + 5000;
+    for (;;) {
+      await assertNoLinks(lock);
+      try { await rename(candidate, lock); }
+      catch (error) {
+        const mine = await lstatDurableFile(path.join(lock, owner));
+        if (mine?.isDirectory() && !mine.isSymbolicLink() && !await lstatDurableFile(candidate)) {
+          acquired = true;
+          break;
+        }
+        if (!['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+        const state = await lstatDurableFile(lock);
+        if (state) {
+          if (!state.isDirectory() || state.isSymbolicLink()) throw new CoreError(422, 'unsafe_path', 'Invalid setup writer directory.');
+          const entries = await listDurableDirectory(lock, { withFileTypes: true });
+          if (!entries.length) await clearSetupReservation(lock);
+          else if (entries.length === 1 && entries[0].isDirectory() && departedSetupWriter(entries[0].name)) {
+            await clearSetupReservation(lock, entries[0].name);
+          }
+        }
+        if (performance.now() >= deadline) throw new CoreError(409, 'setup_busy', 'Another setup writer holds the local records.');
+        await new Promise(resolve => setTimeout(resolve, 25));
+        continue;
+      }
+      acquired = true;
+      break;
+    }
+    return await operation();
+  } finally {
+    await clearSetupReservation(acquired ? lock : candidate, owner);
+  }
+}
+
+function quarantineStage(target, id) {
+  if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+    throw new CoreError(409, 'checkpoint_changed', 'The pending migration stage is invalid.');
+  }
+  return path.join(path.dirname(target), `.quarantine-${id}.tmp`);
+}
+
 function safeServiceFailure(service, language, phase) {
   const match = /\bport[: ]+(\d{1,5})\b/i.exec(service.error ?? '');
   const port = Number.isInteger(service.port) ? service.port : match ? Number(match[1]) : null;
   const conflict = service.code === 'EADDRINUSE' && port > 0 && port <= 65535;
   const message = conflict ? (language === 'es' ? `El servicio no se inició: otro programa utiliza el puerto ${port}.`
     : `The service did not start: port ${port} is used by another program.`)
-    : language === 'es' ? `No se pudo completar la fase ${phase} del servicio.` : `The service could not complete the ${phase} phase.`;
+    : language === 'es' ? `No se pudo completar la fase de ${setupPhaseNameEs(phase)} del servicio.` : `The service could not complete the ${phase} phase.`;
   const error = new CoreError(503, conflict ? 'port_in_use' : service.code ?? 'service_unavailable', message);
   error.safeSetupMessage = message;
   return error;
@@ -1870,6 +2068,10 @@ async function validateDestinationType(destination) {
   }
 }
 
+function localRevision(bytes) {
+  return bytes === null ? null : hashContent(bytes);
+}
+
 function validateMindSelection(mindPath, kitPath) {
   const resolved = path.resolve(mindPath);
   if (normalizePath(resolved) === normalizePath(path.parse(resolved).root)) {
@@ -1934,4 +2136,156 @@ function localDate(now = new Date()) {
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
+}
+
+function setupPhaseNameEs(phase) {
+  return { prepare: 'preparación', 'close-legacy': 'cierre de sesiones', copy: 'copia', migrate: 'migración',
+    configure: 'configuración', start: 'inicio', open: 'apertura', ready: 'finalización' }[phase];
+}
+
+// Older checkpoints stored the internal phase id in Spanish failure messages.
+function setupFailureHeadline({ phase, error }) {
+  const prefix = `No se pudo completar la fase ${phase} `;
+  return error.message?.startsWith(prefix) ? `No se pudo completar la fase de ${setupPhaseNameEs(phase)} ${error.message.slice(prefix.length)}` : error.message;
+}
+
+// ---- The Additionals screen and the Opening screen (installer boards 1-2 and 1-3) ----
+// These sit after the last reviewed filesystem call site on purpose: test/durable-files-guard.test.mjs pins those sites by line number.
+// Nothing here calls the filesystem; the local record goes through writeLocal and the cloud count through an injectable runner.
+
+// The board lists the kit's own modules in this order; a module it does not know follows, by name.
+const KNOWLEDGE_ORDER = ['security', 'design', 'copy', 'product'];
+function knowledgeOrder(items) {
+  const rank = item => KNOWLEDGE_ORDER.includes(item.name) ? KNOWLEDGE_ORDER.indexOf(item.name) : KNOWLEDGE_ORDER.length;
+  return [...items].sort((left, right) => rank(left) - rank(right) || left.name.localeCompare(right.name));
+}
+
+// The knowledge modules start on; Ollama, Lyra and sharing start off; the shortcut keeps today's default where setup makes shortcuts.
+async function additionalsView(session) {
+  const content = await session.availableContent();
+  const chosen = session.answers.additionals ?? {};
+  const lyra = chosen.lyra === true;
+  return {
+    modules: knowledgeOrder(content.filter(item => item.type === 'knowledge')).map(item => ({ id: item.name, on: chosen.modules ? chosen.modules.includes(item.name) : true })),
+    ollama: lyra || chosen.ollama === true,
+    lyra,
+    shortcut: session.offersDesktopShortcut() ? session.desktopShortcut !== false : null,
+    share: chosen.share === true,
+  };
+}
+
+// Answers of the Additionals screen. Lyra includes Ollama, so choosing Lyra chooses Ollama too; nothing chosen is a valid answer.
+async function applyAdditionals(session, values) {
+  if (!['modules', 'lyra', 'ollama', 'share'].some(key => values[key] !== undefined)) return;
+  const next = { ...session.answers.additionals };
+  if (values.modules !== undefined) {
+    if (!Array.isArray(values.modules) || values.modules.some(item => typeof item !== 'string')) throw new SetupValidationError('modules must be a list of names');
+    const names = new Set((await session.availableContent()).filter(item => item.type === 'knowledge').map(item => item.name));
+    const unknown = values.modules.find(item => !names.has(item));
+    if (unknown !== undefined) throw new SetupValidationError(`Unknown knowledge module: ${unknown}`);
+    next.modules = [...new Set(values.modules)];
+  }
+  for (const key of ['lyra', 'ollama', 'share']) {
+    if (values[key] === undefined) continue;
+    if (typeof values[key] !== 'boolean') throw new SetupValidationError(`${key} must be a boolean`);
+    next[key] = values[key];
+  }
+  if (next.lyra === true) next.ollama = true;
+  session.answers.additionals = next;
+}
+
+// The three choices are kept for the service's first start in this computer's local folder, beside setup.json and setup-draft.json:
+// <cosmic folder>/onem1nd-service/<M1ND key>/<this computer>/additionals.json. Written when the folder is answered (status "recorded-only":
+// what was ticked) and again once the install has dealt with Lyra and Ollama (status "applied": `ollama` and `lyra` are then what holds on
+// this computer, true only for a program that was already here or was installed, and `programs` says what happened to each).
+async function saveAdditionals(session, outcome = null) {
+  await assertRecordUsable(session);
+  const chosen = session.answers.additionals ?? {};
+  const names = (await session.availableContent()).filter(item => item.type === 'knowledge').map(item => item.name);
+  await session.writeLocal('additionals.json', { format: 'onem1nd-additionals-v1', machine: session.hostname, status: outcome ? 'applied' : 'recorded-only',
+    knowledge: knowledgeOrder(names.map(name => ({ name }))).map(item => item.name).filter(name => !chosen.modules || chosen.modules.includes(name)),
+    ollama: outcome ? outcome.ollama : chosen.lyra === true || chosen.ollama === true, lyra: outcome ? outcome.lyra : chosen.lyra === true, share: chosen.share === true,
+    ...outcome ? { programs: outcome.programs } : {} });
+}
+
+// A record that is already there is replaced only when it is setup's own for this computer: the right format, booleans where the choices
+// are, and this computer's name. Anything else is left byte for byte and the person is told (the answer is refused, in setup's words).
+async function assertRecordUsable(session) {
+  let record = null, unreadable = false;
+  try { record = await session.readLocal('additionals.json'); } catch { unreadable = true; }
+  if (!unreadable && !record) return;
+  const flag = value => value === undefined || typeof value === 'boolean';
+  const other = record && record.machine !== undefined && (typeof record.machine !== 'string' || record.machine.toLowerCase() !== String(session.hostname).toLowerCase());
+  if (unreadable || record.format !== 'onem1nd-additionals-v1' || !flag(record.lyra) || !flag(record.ollama) || other) {
+    throw new SetupValidationError(text(session.answers.language, 'wRecordInvalid', { file: path.join(session.localDirectory(), 'additionals.json') }));
+  }
+}
+
+// The failure card of the installing screen: the board's two lines when the service did not start, the engine's own words otherwise.
+function failureCard(session, language) {
+  const { error, phase } = session.checkpoint;
+  if (phase !== 'start') return { title: setupFailureHeadline(session.checkpoint), detail: text(language, 'failureScope') };
+  return { title: error.code === 'port_in_use' ? setupFailureHeadline(session.checkpoint) : text(language, 'wServiceFailed'), detail: text(language, 'wServiceFailedDetail') };
+}
+
+// Files of the chosen folder that are not on this computer yet (kept online only by OneDrive or any other tool: Windows marks them with the
+// Offline attribute), counted against all of them. The runner is injectable; the default asks Windows through attrib.exe, on Windows only.
+async function cloudCount(session, folder) {
+  const run = session.cloudFiles ?? (process.platform === 'win32' ? windowsCloudFiles : null);
+  if (!run) return null;
+  const cached = session.cloudCache;
+  if (cached?.folder === folder && Date.now() - cached.at < session.cloudInterval) return cached.value;
+  const value = await run({ directory: folder, env: session.env }).catch(() => null);
+  session.cloudCache = { folder, at: Date.now(), value };
+  return value;
+}
+
+// Held at the end of the folder answer: with files still online only, the session shows the Opening screen instead of going on, and
+// starts bringing the files.
+async function holdForOpening(session, folder) {
+  if (session.openingResuming) return false;
+  const count = await cloudCount(session, folder);
+  if (!count || count.online <= 0) return false;
+  session.opening = { path: folder };
+  session.fetchTried = new Set();
+  void fetchOnlineFiles(session, folder);
+  return true;
+}
+
+// While the Opening screen shows, each file that is online only is read once, four at a time, which makes Windows bring it. A read that fails
+// is not repeated (the file stays counted and the screen keeps waiting; Cancel leaves). The default reads through the durable-file helper.
+const FETCH_AT_ONCE = 4;
+async function fetchOnlineFiles(session, folder) {
+  if (session.fetching) return;
+  session.fetching = true;
+  const fetchFile = session.fetchFile ?? (file => readDurableFile(file));
+  try {
+    while (session.opening?.path === folder) {
+      const next = (session.cloudCache?.value?.files ?? []).filter(file => !session.fetchTried.has(file)).slice(0, FETCH_AT_ONCE);
+      if (!next.length) break;
+      for (const file of next) session.fetchTried.add(file);
+      await Promise.all(next.map(file => Promise.resolve(fetchFile(file)).catch(() => {})));
+    }
+  } finally { session.fetching = false; }
+}
+
+// Every read of the step while opening counts again. When the last file is here the folder answer is made once more and the install goes on.
+async function withOpening(session, base) {
+  if (!session.opening) return base;
+  const { path: folder } = session.opening;
+  const count = await cloudCount(session, folder);
+  if (count && count.online > 0) { void fetchOnlineFiles(session, folder); return { ...base, opening: { done: count.total - count.online, total: count.total, path: folder }, back: true, busy: false }; }
+  session.opening = null;
+  session.openingResuming = true;
+  try { await session.answer({ mindPath: folder }); } finally { session.openingResuming = false; }
+  return session.getStep();
+}
+
+// Cancel: the opening stops and the session is on the folder screen again.
+async function cancelOpening(session) {
+  session.opening = null;
+  session.cloudCache = null;
+  session.fetchTried = null;
+  await session.persistDraft();
+  return session.getStep();
 }

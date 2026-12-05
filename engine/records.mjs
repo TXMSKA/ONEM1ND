@@ -1,8 +1,14 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises';
+import {
+  readDurableFile, writeDurableFile, lstatDurableFile, retryDurableOperation, listDurableDirectory,
+  withDurableFileLock, linkDurableFile, removeDurableFile,
+} from './relan/durable-files.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readlink, realpath, rename, rmdir, symlink, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const FENCE = '```json';
+const machineSnapshots = new WeakMap();
 
 export function parseFrontmatter(text) {
   const normalized = String(text).replace(/\r\n/g, '\n');
@@ -163,6 +169,10 @@ export function serializeMachineRecord(record) {
 export async function readManagedFiles(machineFilePath, fallback = {}) {
   const jsonPath = machineFilePath.replace(/\.md$/i, '') + '.managed.json';
   const text = await readTextIfPresent(jsonPath);
+  return parseManagedFiles(text, fallback);
+}
+
+function parseManagedFiles(text, fallback) {
   if (text === null) return fallback;
   try {
     const parsed = JSON.parse(text);
@@ -174,27 +184,19 @@ export async function readManagedFiles(machineFilePath, fallback = {}) {
 
 export async function readMachineRecord(mindPath, hostname) {
   const filePath = machineRecordPath(mindPath, hostname);
-  try {
-    const record = parseMachineRecord(await readFile(filePath, 'utf8'));
-    record.managedFiles = await readManagedFiles(filePath, record.managedFiles);
-    return { filePath, record };
-  } catch (error) {
-    if (error?.code === 'ENOENT') return { filePath, record: null };
-    throw error;
-  }
+  const text = await readTextIfPresent(filePath);
+  if (text === null) return { filePath, record: null };
+  const record = parseMachineRecord(text);
+  record.managedFiles = await readManagedFiles(filePath, record.managedFiles);
+  machineSnapshots.set(record, { filePath, record: structuredClone(record) });
+  return { filePath, record };
 }
 
 // The other machines of a mind record the kit copies they installed into it, so a file that
 // matches one of those records was written by an install and is not the user's own.
 export async function readPeerManagedFiles(mindPath, hostname) {
   const directory = path.dirname(machineManagedPath(mindPath, hostname));
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
+  const entries = await listDurableDirectory(directory, { withFileTypes: true });
   const own = hostname.toLowerCase();
   const peers = entries
     .filter((entry) => entry.isFile())
@@ -203,25 +205,66 @@ export async function readPeerManagedFiles(mindPath, hostname) {
   return Promise.all(peers.map((name) => readManagedFiles(path.join(directory, `${name}.md`))));
 }
 
-export async function writeMachineRecord(mindPath, hostname, record) {
+export function withMachineRecordLock(filePath, operation) {
+  return withDurableFileLock(`${filePath}.record-group`, operation);
+}
+
+function mergeChanges(previous, proposed, current, filePath) {
+  const merged = { ...current };
+  for (const key of new Set([...Object.keys(previous), ...Object.keys(proposed)])) {
+    if (isDeepStrictEqual(previous[key], proposed[key])) continue;
+    if (!isDeepStrictEqual(current[key], previous[key]) && !isDeepStrictEqual(current[key], proposed[key])) {
+      throw new Error(`Machine record changed during this operation: ${filePath} (${key})`);
+    }
+    if (Object.hasOwn(proposed, key)) merged[key] = proposed[key];
+    else delete merged[key];
+  }
+  return merged;
+}
+
+export async function writeMachineRecord(mindPath, hostname, record, { previous, writeManaged = true } = {}) {
   const filePath = machineRecordPath(mindPath, hostname);
-  const existing = await readTextIfPresent(filePath);
-  if (existing !== null) {
-    const parsed = parseMachineRecord(existing);
-    if (!parsed.machine || parsed.machine !== hostname) {
+  const snapshot = machineSnapshots.get(record);
+  if (previous === undefined && snapshot && path.relative(filePath, snapshot.filePath) === '') previous = snapshot.record;
+  return withMachineRecordLock(filePath, async () => {
+    const existing = await readTextIfPresent(filePath);
+    const current = existing === null ? null : parseMachineRecord(existing);
+    if (current && current.machine !== hostname) {
       throw new Error(`Refusing to replace an unrecognized machine record: ${filePath}`);
     }
-  }
-  // The map goes first: a run that stops between the two writes leaves a machine file that
-  // still holds the old section, and the map beside it wins when both exist.
-  const managedPath = machineManagedPath(mindPath, hostname);
-  const managed = record.managedFiles ?? {};
-  if (Object.keys(managed).length > 0 || await readTextIfPresent(managedPath) !== null) {
-    await atomicWriteFile(managedPath, `${JSON.stringify(managed, null, 2)}
-`, { root: mindPath });
-  }
-  await atomicWriteFile(filePath, serializeMachineRecord(record), { root: mindPath });
-  return filePath;
+    if (previous !== undefined && Boolean(previous) !== Boolean(current)) {
+      throw new Error(`Machine record changed during this operation: ${filePath}`);
+    }
+    const fields = parseMachineRecord(serializeMachineRecord(record));
+    const merged = previous
+      ? mergeChanges(parseMachineRecord(serializeMachineRecord(previous)), fields, current, filePath)
+      : fields;
+
+    // Move an inline ownership map before removing it from the machine file.
+    if (writeManaged) {
+      const managedPath = machineManagedPath(mindPath, hostname);
+      const text = await readTextIfPresent(managedPath);
+      const currentMap = parseManagedFiles(text, current?.managedFiles ?? {});
+      const managed = previous
+        ? mergeChanges(previous.managedFiles ?? {}, record.managedFiles ?? {}, currentMap, managedPath)
+        : record.managedFiles ?? {};
+      const json = `${JSON.stringify(managed, null, 2)}\n`;
+      if (text !== json && (text !== null || Object.keys(managed).length > 0)) {
+        await writeTextRevision(managedPath, text, json, mindPath);
+      }
+    }
+    const content = serializeMachineRecord(merged);
+    if (content !== existing) {
+      await writeTextRevision(filePath, existing, content, mindPath);
+    }
+    machineSnapshots.set(record, { filePath, record: { ...fields, managedFiles: { ...record.managedFiles } } });
+    return filePath;
+  });
+}
+
+export function writeTextRevision(filePath, previous, content, root) {
+  const options = previous === null ? { overwrite: false } : { expectedHash: hashContent(previous) };
+  return atomicWriteFile(filePath, content, { root, ...options });
 }
 
 export function machineRecordPath(mindPath, hostname) {
@@ -242,18 +285,23 @@ export function machineSettingsPath(mindPath, hostname) {
 
 // Removes the link itself, never what it points at, so a junction left by an older setup
 // can be replaced without touching the folder behind it.
-export async function removeSymbolicLink(root, target) {
+export async function removeSymbolicLink(root, target, expectedTarget) {
   const destination = path.resolve(target);
   assertWithin(path.resolve(root), destination);
-  const state = await lstatIfPresent(destination);
-  if (!state) return null;
+  const state = await lstatDurableFile(destination);
+  if (!state && expectedTarget === undefined) return null;
+  if (!state) throw staleFile(destination);
   if (!state.isSymbolicLink()) throw new Error(`Refusing to remove a path that is not a symbolic link: ${destination}`);
-  const linkTarget = await readlink(destination).catch(() => null);
+  const linkTarget = await readlink(destination);
+  if (expectedTarget !== undefined && linkTarget !== expectedTarget) throw staleFile(destination);
+  const retired = await detachEntry(destination);
+  if (!retired) throw staleFile(destination);
   try {
-    await unlink(destination);
+    if (await readlink(retired) !== linkTarget) throw staleFile(destination);
+    await unlinkLink(retired);
   } catch (error) {
-    if (error?.code !== 'EPERM' && error?.code !== 'EISDIR') throw error;
-    await rmdir(destination);
+    await restoreDetached(retired, destination);
+    throw error;
   }
   return { path: destination, target: linkTarget };
 }
@@ -263,54 +311,106 @@ export async function restoreSymbolicLink(link) {
   await symlink(link.target, link.path, process.platform === 'win32' ? 'junction' : undefined);
 }
 
-export async function atomicWriteFile(filePath, content, { root, overwrite = true } = {}) {
+function staleFile(file) {
+  return Object.assign(new Error(`File changed after preview: ${file}`), { code: 'ESTALE' });
+}
+
+async function matchesFileHash(file, expectedHash) {
+  let opened;
+  const bytes = await readDurableFile(file, {
+    regularOnly: true, validate(info) { opened = info; }, stableRead: () => staleFile(file),
+  });
+  if (!bytes || hashContent(bytes) !== expectedHash) return false;
+  const current = await lstatDurableFile(file);
+  return current?.isFile() && current.dev === opened.dev && current.ino === opened.ino &&
+    current.size === opened.size && current.mtimeMs === opened.mtimeMs && current.ctimeMs === opened.ctimeMs;
+}
+
+async function detachEntry(file) {
+  const retired = `${file}.${randomUUID()}.retired`;
+  return retryDurableOperation(async () => {
+    // A previous rename may have committed before its acknowledgement failed.
+    if (await lstatDurableFile(retired)) return retired;
+    try { await rename(file, retired); }
+    catch (error) {
+      if (error.code === 'ENOENT' && !await lstatDurableFile(retired) && !await lstatDurableFile(file)) return null;
+      throw error;
+    }
+    return retired;
+  });
+}
+
+async function unlinkLink(file) {
+  try { await unlink(file); }
+  catch (error) {
+    if (error.code !== 'EPERM' && error.code !== 'EISDIR') throw error;
+    await rmdir(file);
+  }
+}
+
+async function restoreDetached(retired, file) {
+  try {
+    const state = await lstatDurableFile(retired);
+    if (state?.isSymbolicLink()) {
+      await restoreSymbolicLink({ path: file, target: await readlink(retired) });
+      await unlinkLink(retired);
+    } else {
+      await linkDurableFile(retired, file);
+      await removeDurableFile(retired);
+    }
+  } catch (cause) {
+    throw new Error(`Could not restore ${file}. Check the captured entry at ${retired}.`, { cause });
+  }
+}
+
+export async function removeFileIfHash(file, expectedHash) {
+  return withDurableFileLock(file, async () => {
+    if (!await matchesFileHash(file, expectedHash)) return false;
+    // Retire the exact directory entry captured by rename. A later save at
+    // the original name is independent, even if a removal has to be retried.
+    const retired = await detachEntry(file);
+    if (!retired) return false;
+    try {
+      if (await matchesFileHash(retired, expectedHash)) {
+        await removeDurableFile(retired);
+        return true;
+      }
+    } catch (error) {
+      await restoreDetached(retired, file);
+      throw error;
+    }
+    await restoreDetached(retired, file);
+    return false;
+  });
+}
+
+export async function atomicWriteFile(filePath, content, { root, overwrite = true, prepare, expectedHash } = {}) {
   const destination = path.resolve(filePath);
   const selectedRoot = path.resolve(root ?? path.dirname(destination));
   assertWithin(selectedRoot, destination);
-  await ensureSafeDirectory(selectedRoot, path.dirname(destination));
+  await retryDurableOperation(() => ensureSafeDirectory(selectedRoot, path.dirname(destination)));
 
-  const current = await lstatIfPresent(destination);
+  const current = await lstatDurableFile(destination);
   if (current?.isSymbolicLink()) throw new Error(`Refusing to write through a symbolic link: ${destination}`);
   if (current && !current.isFile()) throw new Error(`Refusing to replace a non-file path: ${destination}`);
   if (current && !overwrite) throw Object.assign(new Error(`File already exists: ${destination}`), { code: 'EEXIST' });
 
-  const temporary = path.join(path.dirname(destination), `.${path.basename(destination)}.${randomBytes(8).toString('hex')}.tmp`);
-  const handle = await open(temporary, 'wx', 0o600);
-  try {
-    await handle.writeFile(content, 'utf8');
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-
-  if (!current) {
-    await rename(temporary, destination);
-    return;
-  }
-
-  const backup = `${temporary}.backup`;
-  await rename(destination, backup);
-  try {
-    await rename(temporary, destination);
-    await rm(backup, { force: true });
-  } catch (error) {
-    try {
-      await rename(backup, destination);
-    } catch {
-      // The original error is the actionable one; the backup remains beside the target.
+  const options = { exclusive: !overwrite, prepare };
+  if (expectedHash !== undefined) {
+    if (process.platform === 'win32' && overwrite) {
+      options.matchesReplacement = bytes => hashContent(bytes) === expectedHash;
+    } else {
+      options.beforeRename = async () => {
+        if (!await matchesFileHash(destination, expectedHash)) throw staleFile(destination);
+      };
     }
-    await rm(temporary, { force: true });
-    throw error;
   }
+  return withDurableFileLock(destination, () => writeDurableFile(destination, content, options));
 }
 
 export async function readTextIfPresent(filePath) {
-  try {
-    return await readFile(filePath, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
+  const bytes = await readDurableFile(filePath);
+  return bytes?.toString('utf8') ?? null;
 }
 
 export function assertWithin(root, target) {
@@ -324,7 +424,7 @@ export async function assertSafePath(root, target, { allowMissing = true } = {})
   const destination = path.resolve(target);
   assertWithin(selectedRoot, destination);
 
-  const rootState = await lstatIfPresent(selectedRoot);
+  const rootState = await lstatDurableFile(selectedRoot);
   if (!rootState) {
     if (allowMissing) return destination;
     throw new Error(`Path does not exist: ${selectedRoot}`);
@@ -337,7 +437,7 @@ export async function assertSafePath(root, target, { allowMissing = true } = {})
   let cursor = selectedRoot;
   for (const [index, segment] of segments.entries()) {
     cursor = path.join(cursor, segment);
-    const state = await lstatIfPresent(cursor);
+    const state = await lstatDurableFile(cursor);
     if (!state) {
       if (allowMissing) return destination;
       throw new Error(`Path does not exist: ${cursor}`);
@@ -361,7 +461,7 @@ export async function unsafeDestinationReason(root, target) {
     return error.message;
   }
 
-  const rootState = await lstatIfPresent(selectedRoot);
+  const rootState = await lstatDurableFile(selectedRoot);
   if (rootState?.isSymbolicLink()) return `Destination root is a symbolic link: ${selectedRoot}`;
   if (rootState && !rootState.isDirectory()) return `Destination root is not a directory: ${selectedRoot}`;
   if (!rootState) return null;
@@ -370,7 +470,7 @@ export async function unsafeDestinationReason(root, target) {
   let cursor = selectedRoot;
   for (const segment of relativeParent.split(path.sep).filter(Boolean)) {
     cursor = path.join(cursor, segment);
-    const state = await lstatIfPresent(cursor);
+    const state = await lstatDurableFile(cursor);
     if (!state) return null;
     if (state.isSymbolicLink()) return `Destination component is a symbolic link: ${cursor}`;
     if (!state.isDirectory()) return `Destination component is not a directory: ${cursor}`;
@@ -383,7 +483,7 @@ export async function ensureSafeDirectory(root, directory) {
   const destination = path.resolve(directory);
   assertWithin(selectedRoot, destination);
 
-  const rootState = await lstatIfPresent(selectedRoot);
+  const rootState = await lstatDurableFile(selectedRoot);
   if (rootState?.isSymbolicLink()) throw new Error(`Refusing to use a symbolic destination: ${selectedRoot}`);
   if (rootState && !rootState.isDirectory()) throw new Error(`Destination is not a directory: ${selectedRoot}`);
   if (!rootState) await mkdir(selectedRoot, { recursive: true });
@@ -393,7 +493,7 @@ export async function ensureSafeDirectory(root, directory) {
   let cursor = selectedRoot;
   for (const segment of relative.split(path.sep).filter(Boolean)) {
     cursor = path.join(cursor, segment);
-    const state = await lstatIfPresent(cursor);
+    const state = await lstatDurableFile(cursor);
     if (state?.isSymbolicLink()) throw new Error(`Refusing to use a symbolic destination: ${cursor}`);
     if (state && !state.isDirectory()) throw new Error(`Destination component is not a directory: ${cursor}`);
     if (!state) await mkdir(cursor);
@@ -417,15 +517,6 @@ function parseJsonSection(text, name, fallback) {
     return JSON.parse(match[1]);
   } catch {
     return fallback;
-  }
-}
-
-async function lstatIfPresent(filePath) {
-  try {
-    return await lstat(filePath);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
   }
 }
 

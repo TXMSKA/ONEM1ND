@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { lstat, mkdir, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import {
@@ -330,4 +331,101 @@ test('a path check remembers ancestors it already verified', async () => {
   assert.equal(seen.includes(drive), false);
   assert.equal(seen.includes(path.join(base, 'Web')), false);
   assert.ok(seen.includes(blog));
+});
+
+// Package F6: the check answers for the ancestors with one realpath of the folder; a link made after a passing check is still refused.
+test('a link made after a passing check is still refused, at the file and above it', async () => {
+  const base = path.join(await realpath(await import('node:os').then(os => os.tmpdir())), `onem1nd-later-links-${process.pid}-${Date.now()}`);
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  const folder = path.join(base, 'a', 'b');
+  const file = path.join(folder, 'note.txt');
+  await mkdir(folder, { recursive: true });
+  await writeFile(file, 'x');
+  const seen = [];
+  await assertNoLinks(file, { stat: async item => { seen.push(item); return lstat(item); } });
+  // The folder resolves to its own path, so only the file is looked at.
+  assert.deepEqual(seen, [file]);
+  // The folder becomes a link after the check.
+  await rename(folder, path.join(base, 'a', 'b-real'));
+  await symlink(path.join(base, 'a', 'b-real'), folder, kind);
+  await assert.rejects(assertNoLinks(file), { code: 'unsafe_path' });
+  // A link three folders above the file.
+  const deep = path.join(base, 'x', 'y', 'z', 'n.txt');
+  await mkdir(path.dirname(deep), { recursive: true });
+  await writeFile(deep, 'x');
+  await assertNoLinks(deep);
+  await rename(path.join(base, 'x'), path.join(base, 'x-real'));
+  await symlink(path.join(base, 'x-real'), path.join(base, 'x'), kind);
+  await assert.rejects(assertNoLinks(deep), { code: 'unsafe_path' });
+  // The last name itself, missing at the first check and a link at the second.
+  const leaf = path.join(base, 'leaf');
+  await mkdir(path.join(base, 'leaf-real'));
+  await assertNoLinks(leaf);
+  await symlink(path.join(base, 'leaf-real'), leaf, kind);
+  await assert.rejects(assertNoLinks(leaf), { code: 'unsafe_path' });
+});
+
+// Package G13: a folder that appears between the first realpath and the lstat that follows is not an error.
+async function withRealpath(replacement, run) {
+  const original = fsPromises.realpath;
+  fsPromises.realpath = replacement(original);
+  syncBuiltinESMExports();
+  try { return await run(); } finally { fsPromises.realpath = original; syncBuiltinESMExports(); }
+}
+
+test('a folder created while the link check runs is not reported as missing', async () => {
+  const base = path.join(await realpath(await import('node:os').then(os => os.tmpdir())), `onem1nd-appears-${process.pid}-${Date.now()}`);
+  const folder = path.join(base, 'user', 'relay');
+  const file = path.join(folder, 'settings-requests');
+  await mkdir(base, { recursive: true });
+  // The first realpath of the folder finds nothing; the folder is created right after it, before the lstat that asks if it is there.
+  let calls = 0;
+  await withRealpath(original => async (name, ...args) => {
+    if (name !== folder) return original(name, ...args);
+    calls++;
+    if (calls === 1) {
+      const error = Object.assign(new Error('no such file or directory'), { code: 'ENOENT' });
+      await mkdir(folder, { recursive: true });
+      throw error;
+    }
+    return original(name, ...args);
+  }, async () => assert.equal(await assertNoLinks(file), file));
+  assert.equal(calls, 2);
+  // A link in that folder's place is still refused when it appears in the same order (the retry sees the junction).
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  const other = path.join(base, 'other', 'relay');
+  const real = path.join(base, 'real');
+  await mkdir(real, { recursive: true });
+  calls = 0;
+  await withRealpath(original => async (name, ...args) => {
+    if (name !== path.dirname(path.join(other, 'x'))) return original(name, ...args);
+    calls++;
+    if (calls === 1) {
+      const error = Object.assign(new Error('no such file or directory'), { code: 'ENOENT' });
+      await mkdir(path.dirname(other), { recursive: true });
+      await symlink(real, other, kind);
+      throw error;
+    }
+    return original(name, ...args);
+  }, async () => assert.rejects(assertNoLinks(path.join(other, 'x')), { code: 'unsafe_path' }));
+  // An ENOENT that realpath repeats while the folder is there is thrown after the whole retry budget of the lookup.
+  const stuck = path.join(base, 'stuck');
+  await mkdir(stuck);
+  calls = 0;
+  await withRealpath(original => async (name, ...args) => {
+    if (name !== stuck) return original(name, ...args);
+    calls++;
+    throw Object.assign(new Error('no such file or directory'), { code: 'ENOENT' });
+  }, async () => assert.rejects(assertNoLinks(path.join(stuck, 'x')), { code: 'ENOENT' }));
+  assert.equal(calls, 4);
+  // A transient EPERM from realpath on a folder that is there, on a bare call, is retried and the call passes.
+  const busy = path.join(base, 'busy');
+  await mkdir(busy);
+  calls = 0;
+  await withRealpath(original => async (name, ...args) => {
+    if (name !== busy) return original(name, ...args);
+    if (++calls === 1) throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    return original(name, ...args);
+  }, async () => assert.equal(await assertNoLinks(path.join(busy, 'x')), path.join(busy, 'x')));
+  assert.equal(calls, 2);
 });

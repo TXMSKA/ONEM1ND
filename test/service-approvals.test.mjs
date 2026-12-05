@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answerApproval, approvalRevision, consumeAnswers, consumeRevocations, listGrants, normalizeAction, readApproval, recoverApprovals, requestApproval, revokeGrant } from '../engine/service/approvals.mjs';
+import { answerApproval, approvalRevision, consumeAnswers, consumeRevocations, listApprovals, listGrants, normalizeAction, readApproval, recoverApprovals, requestApproval, revokeGrant } from '../engine/service/approvals.mjs';
 import { openSync } from '../engine/sync/store.mjs';
 import { canonicalJson } from '../engine/service/identity.mjs';
 import { revisionOf } from '../engine/service/store.mjs';
@@ -12,6 +12,7 @@ import { dispatch } from '../engine/service/mcp.mjs';
 import { validateToolArguments } from '../engine/relay/mcp.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 import { readProjection } from '../engine/service/projection.mjs';
+import { durableFileFailure } from '../engine/relan/durable-files.mjs';
 
 const UNIT = 'project:shop:executor-shop';
 
@@ -162,7 +163,7 @@ test('remote answers stay queued until the owner chooses the earliest valid one'
   assert.equal(rejected.state, 'rejected');
 });
 
-test('expiry, delivery failure, and inexact always never become an allow', async (t) => {
+test('waiting, delivery failure, and inexact always never become an allow', async (t) => {
   const { fixture, context, master, delays } = await service(t);
   context.notify = async () => { throw new Error('adapter down'); };
   await assert.rejects(() => requestApproval(context, { action: 'process.run', pattern: pattern(), display: 'Build', alwaysAllowed: true }), (error) => error.code === 'delivery_failed');
@@ -179,24 +180,40 @@ test('expiry, delivery failure, and inexact always never become an allow', async
   const once = await answerApproval(master, inexact.approval.id, { decision: 'approve', expectedRevision: revision });
   assert.equal(once.grantId, null);
   assert.equal(once.allow, true);
-  const expiring = await requestApproval(context, { action: 'process.run', pattern: pattern(), display: 'Wait', alwaysAllowed: true });
-  assert.equal(delays.at(-1), 120000);
-  const restarted = [];
-  const recovered = { ...context, schedule: (_run, delay) => restarted.push(delay) };
-  fixture.clock.now += 30000;
-  await recoverApprovals(recovered);
-  assert.equal(restarted.length, 2);
-  assert.ok(restarted.every((delay) => delay === 90000));
-  const before = await requestBytes(fixture, expiring.approval.id);
-  fixture.clock.now = Date.parse(expiring.approval.expiresAt);
-  restarted.length = 0;
-  await recoverApprovals(recovered);
-  assert.deepEqual(restarted, []);
-  const after = await requestBytes(fixture, expiring.approval.id);
-  assert.equal(before.toString('utf8'), after.toString('utf8'));
-  const result = JSON.parse(await readFile(path.join(fixture.paths.mind, 'user', 'relay', 'approvals', expiring.approval.id, 'result.json'), 'utf8'));
-  assert.equal(result.state, 'expired');
-  assert.equal(result.grantId, null);
+  // A card for the person does not expire: nothing is armed, and a day later it still waits.
+  const before = delays.length;
+  const waiting = await requestApproval(context, { action: 'process.run', pattern: pattern(), display: 'Wait', alwaysAllowed: true });
+  assert.equal(waiting.approval.expiresAt, null);
+  assert.equal(delays.length, before);
+  const armed = [];
+  fixture.clock.now += 86400000;
+  await recoverApprovals({ ...context, schedule: (_run, delay) => armed.push(delay) });
+  assert.deepEqual(armed, []);
+  assert.equal((await readApproval(context, waiting.approval.id)).state, 'pending');
+  assert.equal(await readFile(path.join(fixture.paths.mind, 'user', 'relay', 'approvals', waiting.approval.id, 'result.json')).then(() => true, () => false), false);
+});
+
+test('143 malformed revocations block grant reads and writes without replacing the list', async t => {
+  const { fixture, master } = await service(t);
+  const file = path.join(fixture.paths.localDirectory, 'grant-tombstones.json');
+  const state = path.join(fixture.paths.mind, 'user', 'state', 'executor-shop.md');
+  const grant = { id: randomUUID(), action: 'process.run', pattern: pattern(), grantedAt: new Date(fixture.clock.now).toISOString(), grantedBy: 'root:master' };
+  const text = stateText(fixture.machine, [grant]);
+  await writeFile(state, text);
+  const expectedRevision = revisionOf(Buffer.from(text));
+  const format = 'hivem1nd-grant-tombstones-v1';
+  for (const contents of [JSON.stringify({ format, ids: 'invalid' }), '{', 'null', '{}',
+    JSON.stringify({ format, ids: [null] }), JSON.stringify({ format: 'unknown', ids: [] })]) {
+    await writeFile(file, contents);
+    await assert.rejects(listGrants(master, UNIT), durableFileFailure);
+    await assert.rejects(revokeGrant(master, UNIT, grant.id, { expectedRevision }), durableFileFailure);
+    assert.equal(await readFile(file, 'utf8'), contents);
+    assert.equal(await readFile(state, 'utf8'), text);
+  }
+  await writeFile(file, JSON.stringify({ format, ids: [] }));
+  assert.deepEqual((await listGrants(master, UNIT)).items.map(item => item.id), [grant.id]);
+  await writeFile(file, JSON.stringify({ format, ids: ['scoped-grant', grant.id] }));
+  assert.deepEqual((await listGrants(master, UNIT)).items, []);
 });
 
 test('revoked grants stay buried and a later grant gets a new id', async (t) => {
@@ -403,15 +420,15 @@ test('one approved session.open launches one child and replayed or synced answer
   assert.equal(world.creates(), 1);
 });
 
-test('denied expired offline and unbound session requests never open a child', async (t) => {
+test('denied, unanswered, offline and unbound session requests never open a child', async (t) => {
   const world = await childWorld(t);
   const { context, master, pattern, fixture } = world;
   const denied = await requestApproval(context, { action: 'session.open', pattern, display: 'Open another CLI' });
   await answerApproval(master, denied.approval.id, { decision: 'deny', expectedRevision: denied.approval.revision });
-  const expired = await requestApproval(context, { action: 'session.open', pattern, display: 'Open another CLI' });
-  fixture.clock.now += 120001;
+  const unanswered = await requestApproval(context, { action: 'session.open', pattern, display: 'Open another CLI' });
+  fixture.clock.now += 86400000;
   await recoverApprovals(master);
-  await assert.rejects(() => answerApproval(master, expired.approval.id, { decision: 'approve', expectedRevision: expired.approval.revision }), { code: 'approval_expired' });
+  assert.equal((await readApproval(context, unanswered.approval.id)).state, 'pending', 'the card waits and opens nothing meanwhile');
   await assert.rejects(() => requestApproval(context, { action: 'session.open', pattern: { ...pattern, machine: 'LAPTOP' }, display: 'Open another CLI' }), { code: 'machine_unavailable' });
   await assert.rejects(() => requestApproval({ ...context, principal: { ...context.principal, sessionId: 'foreign' } }, { action: 'session.open', pattern, display: 'Open another CLI' }), { code: 'invalid_binding' });
   assert.equal(world.creates(), 0);
@@ -582,4 +599,57 @@ test('the owner applies an answer and a revocation queued by another machine whe
   assert.equal(result.state, 'denied');
   const revoked = JSON.parse(await readFile(path.join(owner.fixture.paths.mind, 'user', 'relay', 'grant-revocation-results', `${pending.requestId}.json`), 'utf8'));
   assert.equal(revoked.state, 'revoked');
+});
+
+async function addApproval(fixture, unitId, display, action = 'plan.message.extend', pattern = undefined) {
+  const id = randomUUID(), directory = path.join(fixture.paths.mind, 'user', 'relay', 'approvals', id);
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, 'request.json'), JSON.stringify({ id, unitId, action, display, pattern }));
+  return id;
+}
+async function failure(action) { try { await action(); return 'accepted'; } catch (error) { return `${error.status} ${error.code}`; } }
+
+test('an approval page cursor is bound to its filters and to the approvals it paged', async t => {
+  const { fixture, master } = await service(t);
+  await addApproval(fixture, 'root:one', 'Extend the plan');
+  await addApproval(fixture, 'root:two', 'Run the build');
+  const first = await listApprovals(master, { limit: 1 });
+  assert.equal(first.total, 2);
+  assert.equal(typeof first.nextCursor, 'string');
+  assert.equal((await listApprovals(master, { limit: 1, cursor: first.nextCursor, state: 'pending' })).items.length, 1);
+  assert.equal(await failure(() => listApprovals(master, { limit: 1, cursor: first.nextCursor, unitId: 'root:one' })), '400 invalid_cursor');
+  assert.equal(await failure(() => listApprovals(master, { limit: 1, cursor: first.nextCursor, state: 'approved' })), '400 invalid_cursor');
+  assert.equal(await failure(() => listApprovals(master, { limit: 1, cursor: first.nextCursor, q: 'build' })), '400 invalid_cursor');
+  await addApproval(fixture, 'root:three', 'Another request');
+  assert.equal(await failure(() => listApprovals(master, { limit: 1, cursor: first.nextCursor })), '409 cursor_expired');
+});
+
+test('approval search matches display, action and unit, and finds nothing for an absent word', async t => {
+  const { fixture, master } = await service(t);
+  const build = await addApproval(fixture, 'root:one', 'Run the Build', 'process.run', pattern());
+  const extend = await addApproval(fixture, 'root:two', 'Allow more messages', 'plan.message.extend');
+  const ids = async query => (await listApprovals(master, query)).items.map(item => item.id).sort();
+  assert.deepEqual(await listApprovals(master, { q: 'absentword' }).then(page => [page.total, page.items.length]), [0, 0]);
+  assert.deepEqual(await ids({ q: 'RUN THE BUILD' }), [build]);
+  assert.deepEqual(await ids({ q: 'plan.message' }), [extend]);
+  assert.deepEqual(await ids({ q: 'root:two' }), [extend]);
+  assert.deepEqual(await ids({ q: '' }), [build, extend].sort());
+});
+
+test('a grant page cursor is bound to its filters and grants, and grant search matches action and pattern', async t => {
+  const { fixture, master } = await service(t);
+  const grant = (command, action = 'process.run') => ({ id: randomUUID(), action, pattern: { command, cwd: 'project:shop' }, grantedAt: '2026-10-10T11:00:00.000Z', grantedBy: 'root:master' });
+  const stateFile = path.join(fixture.paths.mind, 'user', 'state', 'executor-shop.md');
+  const grants = [grant('npm run build'), grant('npm test'), grant('git status')];
+  await writeFile(stateFile, stateText('DESKTOP', grants));
+  const first = await listGrants(master, UNIT, { limit: 1 });
+  assert.equal(first.total, 3);
+  assert.equal(typeof first.nextCursor, 'string');
+  assert.equal((await listGrants(master, UNIT, { limit: 1, cursor: first.nextCursor })).items.length, 1);
+  assert.equal(await failure(() => listGrants(master, UNIT, { limit: 1, cursor: first.nextCursor, q: 'npm' })), '400 invalid_cursor');
+  assert.deepEqual((await listGrants(master, UNIT, { q: 'absentword' })).total, 0);
+  assert.deepEqual((await listGrants(master, UNIT, { q: 'NPM' })).items.map(item => item.id).sort(), [grants[0].id, grants[1].id].sort());
+  assert.deepEqual((await listGrants(master, UNIT, { q: 'process.run' })).total, 3);
+  await writeFile(stateFile, stateText('DESKTOP', [...grants, grant('node --test')]));
+  assert.equal(await failure(() => listGrants(master, UNIT, { limit: 1, cursor: first.nextCursor })), '409 cursor_expired');
 });

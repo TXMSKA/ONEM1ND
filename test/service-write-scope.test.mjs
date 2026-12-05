@@ -48,10 +48,12 @@ async function world(t) {
 test('Git metadata never becomes ordinary file or native write authority', async t => {
   const { actor, repository } = await world(t);
   const file = path.join(repository, '.git', 'index'), before = await readFile(file);
-  await assert.rejects(readScopedFile(actor, { path: file }), { code: 'scope_unavailable' });
+  // Reading Git's own files asks the person, as with the program's tools; writing them stays refused.
+  await assert.rejects(readScopedFile(actor, { path: file }), { code: 'outside_scope' });
   await assert.rejects(writeScopedFile(actor, { path: file, text: 'unreviewed', expectedRevision: hashBytes(before) }), { code: 'scope_unavailable' });
   let permits = 0;
-  assert.equal(await requestNativeOperation(actor, { id: 'metadata-write', nativeSessionId: 'owned-thread', kind: 'write', paths: [file] },
+  // A native change of a guarded file asks; the card waits for the person (D24), so the wait is bounded here.
+  assert.equal(await requestNativeOperation({ ...actor, nativeApprovalTimeoutMs: 30 }, { id: 'metadata-write', nativeSessionId: 'owned-thread', kind: 'write', paths: [file] },
     { verified: true, authorize: async () => { permits += 1; return { authorized: true }; } }), false);
   assert.equal(permits, 0);
   assert.deepEqual(await readFile(file), before);
@@ -138,7 +140,9 @@ test('native indirect writes require exact person consent and a verified once-on
   for (const decision of ['approve', 'deny', 'expired']) await t.test(decision, async t => {
     const { actor, context, repository, fixture } = await world(t);
     const authorized = [], operation = { id: 'native-option-id', kind: 'process', command: 'node task-build.mjs', cwd: repository,
-      nativeSessionId: 'owned-thread', protocol: 'codex', payload: { itemId: 'native-item' } };
+      nativeSessionId: 'owned-thread', protocol: 'codex', escalation: true, payload: { itemId: 'native-item' } };
+    // Inside its folders a command runs without asking (D2); leaving Codex's sandbox asks, and the card does not expire (D24).
+    if (decision === 'expired') actor.nativeApprovalTimeoutMs = 30;
     actor.notify = async request => {
       const approval = await readApproval(context, request.id);
       assert.equal(approval.alwaysAllowed, false);

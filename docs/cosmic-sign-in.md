@@ -16,7 +16,7 @@
 
 `test/fixtures/cosmic-keys-vectors.json` is an exact copy of Quantum `docs/keys-vectors.json` at commit `f999f553ca3f5f205231e317872f8add7108f75c`. The git blob is `48e19a657da657322ffeb88ace52fc222545cdbc`.
 
-`test/fixtures/sign-in-board-output.json` records board `0e1a1d00-5c05-4a11-9e7a-20261108a001`. The terminal tests read that board when it is on this machine, and the fixture otherwise. `scripts/extract-sign-in-board.mjs` rewrites the fixture from the board file.
+`test/fixtures/sign-in-board-output.json` records board `0e1a1d00-5c05-4a11-9e7a-20261108a001`. The terminal tests read that board when it is on this device, and the fixture otherwise. `scripts/extract-sign-in-board.mjs` rewrites the fixture from the board file.
 
 ## Crypto
 
@@ -40,7 +40,7 @@ Every sign-in opts into the setup handoff: the authorization URL carries `keyHan
 
 ## Use Vault
 
-`engine/relay-plus/vault.mjs` follows Quantum `docs/keys.md`, Local Vault password provider, through the copied client in `engine/relay-plus/vault-client`. The choice shows while Vault is installed on this computer, locked included, and only for an account with a password envelope. Choosing it asks for the Vault password only when Vault is locked. An unlocked Vault without a saved Cosmic password for the signed-in email hides the choice for that account; that answer, a conflict, an unreachable Vault or a saved password that does not open the data all continue to the typed password. The Cosmic password stays in the service process and is never returned, logged or cached. Tests use a fake provider; the real Vault service was not run here.
+`engine/relay-plus/vault.mjs` follows Quantum `docs/keys.md`, Local Vault password provider, through the copied client in `engine/relay-plus/vault-client`. The choice shows while Vault is installed on this device, locked included, and only for an account with a password envelope. Choosing it asks for the Vault password only when Vault is locked. An unlocked Vault without a saved Cosmic password for the signed-in email hides the choice for that account; that answer, a conflict, an unreachable Vault or a saved password that does not open the data all continue to the typed password. The Cosmic password stays in the service process and is never returned, logged or cached. Tests use a fake provider; the real Vault service was not run here.
 
 ## Open gap
 

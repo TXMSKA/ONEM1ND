@@ -668,7 +668,7 @@ function canvasFixture() {
   const units = [unit('root:overseer', 'overseer', 'overseer', 'root'),
     { ...unit('root:lead', 'lead', 'overlord', 'root'), context: 'Planning the cart work', status: 'working', runsIn: { client: 'codex', account: 'team', model: 'local-test-model' } },
     { ...unit('root:worker', 'worker', 'executor', 'root'), status: 'waiting', unread: 2 }];
-  return { units, waiting: [{ id: 'approval', state: 'pending', kind: 'approval', approvalId: 'permission', unitId: 'root:worker' }],
+  return { units, groups: [{ id: 'shop-project', title: 'Shop', members: ['root:lead', 'root:worker'], link: { kind: 'none' } }], waiting: [{ id: 'approval', state: 'pending', kind: 'approval', approvalId: 'permission', unitId: 'root:worker' }],
     layoutRevision: 'canvas-r1', layout: { nodes: { 'root:lead': { x: 28, y: 150 }, 'root:worker': { x: 330, y: 64 } }, cards: {
       'repository:repo': { x: 612, y: 196 }, 'board:board': { x: 560, y: 400 }, 'note:note': { x: 36, y: 300 },
     }, frames: { empty: { x: 800, y: 400 } } },
@@ -679,25 +679,31 @@ function canvasFixture() {
       { id: 'workspace', from: 'agent:root:worker', to: 'repository:repo', kind: 'works-in', derived: true }] } };
 }
 
-test('the free canvas draws every kind, real runtime and activity, pending and unread separately, and no Overseer', () => {
+test('the free canvas draws the projects and their agents, real runtime and activity, pending and unread separately, and no Overseer', () => {
   const snapshot = canvasFixture(), original = structuredClone(snapshot), map = createMap({ snapshot }), host = createHost();
   const opened = []; map.onSelect = id => opened.push(id);
   renderMap(host.ownerDocument, host, map);
   assert.equal(host.getAttribute('data-canvas'), 'free');
   assert.equal(host.querySelectorAll('[data-kind="agent"]').length, 2);
-  for (const ref of ['agent:root:lead', 'agent:root:worker', 'repository:repo', 'board:board', 'note:note']) assert.ok(host.querySelector(`[data-card-ref="${ref}"]`));
+  for (const ref of ['agent:root:lead', 'agent:root:worker']) assert.ok(host.querySelector(`[data-card-ref="${ref}"]`));
+  // The Map shows projects, their agents and notes: no repository or board card, and no frame of the canvas.
+  assert.equal(host.querySelector('[data-card-ref="note:note"]').children[0].textContent, '<b>Plain text only</b>');
+  for (const ref of ['repository:repo', 'board:board']) assert.equal(host.querySelector(`[data-card-ref="${ref}"]`), null, ref);
+  assert.equal(host.querySelectorAll('[data-canvas-group]').length, 0);
+  assert.equal(host.querySelectorAll('[data-project-frame]').length, 1);
+  assert.equal(host.querySelector('[data-project-title="shop-project"]').children[0].textContent, 'Shop');
   assert.equal(host.querySelector('[data-unit-id="root:overseer"]'), null);
   const lead = host.querySelector('[data-card-ref="agent:root:lead"]');
   assert.equal(lead.style.width, '196px'); assert.equal(lead.style.height, '88px');
   assert.equal(lead.querySelector('[title="Planning the cart work"]').textContent, 'Planning the cart work');
-  assert.equal(lead.children[1].children[1].textContent, 'Overlord, Codex, team, local-test-model');
+  assert.equal(lead.children[1].children[1].textContent, 'OpenAI', 'the line under the name is the provider');
+  assert.equal(lead.children[1].children[1].getAttribute('title'), 'Overlord, OpenAI, team, local-test-model');
   const worker = host.querySelector('[data-card-ref="agent:root:worker"]');
   assert.equal(worker.querySelector('[data-badge="pending"]').textContent, '1');
-  assert.equal(worker.querySelector('[data-badge="unread"]').textContent, '2');
+  // B21b: the card's badge counts asks; unread messages are no longer a badge of their own.
+  assert.equal(worker.querySelector('[data-badge="unread"]'), null);
   assert.equal(worker.querySelector('[title="Waiting for permission"]').textContent, 'Waiting for permission');
   assert.equal(worker.querySelectorAll('[data-side="R"]').length, 1);
-  assert.equal(host.querySelector('[data-card-ref="note:note"]').children[0].textContent, '<b>Plain text only</b>');
-  assert.equal(host.querySelectorAll('[data-canvas-group]').length, 2);
   worker.listeners.get('click')[0]({}); assert.deepEqual(opened, ['root:worker']);
   assert.deepEqual(snapshot, original);
 });
@@ -729,11 +735,12 @@ test('the free canvas consumes the B01 store indexes and bilingual copy without 
   for (const item of snapshot.canvas.cards) store.indexes.canvasCards.set(item.id, item);
   for (const item of snapshot.canvas.groups) store.indexes.canvasGroups.set(item.id, item);
   for (const item of snapshot.canvas.connections) store.indexes.canvasConnections.set(item.id, item);
-  store.indexes.groups.set('repository-cluster', { id: 'repository-cluster', members: ['root:worker'] });
+  store.indexes.groups.set('repository-cluster', { id: 'repository-cluster', title: 'Shop', members: ['root:lead', 'root:worker'] });
   const map = createMap({ store }), host = createHost();
   renderMap(host.ownerDocument, host, map);
   assert.ok(host.querySelector('[title="Esperando permiso"]'));
-  assert.equal(map.canvasModel.frames.length, 2);
+  assert.equal(map.canvasModel.frames.length, 0, 'no frame of the canvas is drawn');
+  assert.equal(map.canvasModel.projects.length, 1);
   assert.equal(store.indexes.groups.size, 1);
   store.indexes.units.get('root:worker').unread = 0;
   store.view.waiting = [];
@@ -762,4 +769,146 @@ test('free canvas far/near hysteresis keeps names at a fixed size and transforms
     const center = { x: lead.box.x + lead.box.w / 2, y: lead.box.y + lead.box.h / 2 };
     assert.equal(hitNode(center, [{ ...lead, id: 'lead' }], zoom).id, 'lead');
   }
+});
+
+// ---- B10: the pure rules of the canvas gestures, and how the card layout is saved.
+import { CANVAS_ZOOM, boxesTouch, canvasFitView, canvasZoomAt, clampCanvasCoordinate, hitRing, ringPoints } from '../gui/app/map-geometry.mjs';
+import { buildCanvasModel, canvasBoxes, canvasConnectionKind, selectedAgentIds, selectedMemberRefs } from '../gui/app/canvas-model.mjs';
+import { flushLayout, queueLayoutPatch } from '../gui/app/map.mjs';
+
+test('Fit shows every box with a margin, never closer than 115% and never farther than 40%, and centres them', () => {
+  const rect = { width: 1024, height: 768 };
+  const view = canvasFitView([{ x: 100, y: 50, w: 400, h: 200 }, { x: 700, y: 400, w: 200, h: 100 }], rect);
+  assert.equal(view.zoom, 1.15, 'a small scene is not blown up past 115%');
+  assert.equal(Math.round((100 + 800 / 2) * view.zoom + view.x), 512, 'centred on the stage horizontally');
+  assert.equal(Math.round((50 + 450 / 2) * view.zoom + view.y), 384, 'centred vertically');
+  const wide = canvasFitView([{ x: 0, y: 0, w: 1900, h: 300 }], rect);
+  assert.equal(wide.zoom, (1024 - 96) / 1900);
+  assert.ok(wide.zoom > CANVAS_ZOOM.min);
+  assert.equal(canvasFitView([{ x: 0, y: 0, w: 4000, h: 300 }], rect).zoom, CANVAS_ZOOM.min, 'a scene wider than 40% can show is framed at 40%, not smaller');
+  assert.equal(canvasFitView([{ x: 0, y: 0, w: 90000, h: 90000 }], rect).zoom, CANVAS_ZOOM.min);
+  assert.deepEqual(canvasFitView([], rect), { x: 0, y: 0, zoom: 1 });
+  const loose = canvasFitView([{ x: 0, y: 0, w: 2000, h: 1000 }], { width: 1024, height: 768 }, { margin: 96 });
+  assert.equal(loose.zoom, (1024 - 192) / 2000);
+});
+
+test('zoom about a point keeps the world under it still and stays between 40% and 200%', () => {
+  const rect = { left: 16, top: 16, width: 900, height: 600 }, view = { x: 30, y: -40, zoom: 1.25 }, client = { x: 400, y: 300 };
+  const world = toWorld(client, rect, view);
+  for (const zoom of [0.4, 0.77, 1.9, 2]) {
+    const next = canvasZoomAt(view, rect, client, zoom), again = toWorld(client, rect, next);
+    assert.ok(Math.abs(again.x - world.x) < 1e-9 && Math.abs(again.y - world.y) < 1e-9, `${zoom}`);
+    assert.equal(next.zoom, zoom);
+  }
+  assert.equal(canvasZoomAt(view, rect, client, 9).zoom, 2);
+  assert.equal(canvasZoomAt(view, rect, client, 0.01).zoom, 0.4);
+  assert.equal(clampCanvasCoordinate(250000), 100000);
+  assert.equal(clampCanvasCoordinate(-250000), -100000);
+  assert.equal(clampCanvasCoordinate(12.5), 12.5);
+});
+
+test('a ring is found within eleven screen pixels of the middle of a side, at any zoom, and boxes touch only when they overlap', () => {
+  const box = { x: 100, y: 100, w: 196, h: 88 };
+  assert.deepEqual(ringPoints(box), { R: { x: 296, y: 144 }, L: { x: 100, y: 144 }, T: { x: 198, y: 100 }, B: { x: 198, y: 188 } });
+  assert.equal(hitRing({ x: 300, y: 146 }, box, 1), 'R');
+  assert.equal(hitRing({ x: 198, y: 96 }, box, 1), 'T');
+  assert.equal(hitRing({ x: 310, y: 144 }, box, 1), null);
+  assert.equal(hitRing({ x: 310, y: 144 }, box, 2), null, 'doubling the zoom halves the world distance covered, not the screen slop');
+  assert.equal(hitRing({ x: 301, y: 144 }, box, 2), 'R');
+  assert.equal(hitRing({ x: 300, y: 144 }, box, 0.5), 'R', 'zoomed out, the same screen slop reaches farther in the world');
+  assert.equal(boxesTouch(box, { x: 290, y: 150, w: 50, h: 50 }), true);
+  assert.equal(boxesTouch(box, { x: 296, y: 100, w: 50, h: 50 }), false, 'edges that only meet do not touch');
+});
+
+test('a connection is typed before any write: handoff, work in a repository, context from a board or a note, and the rest refused', () => {
+  const model = buildCanvasModel(canvasFixture());
+  const kind = (from, to) => canvasConnectionKind(model, from, to);
+  assert.deepEqual([kind('agent:root:worker', 'agent:root:lead').ok, kind('agent:root:worker', 'agent:root:lead').kind], [true, 'handoff']);
+  assert.equal(kind('agent:root:lead', 'agent:root:worker').ok, true, 'a handoff is not the lead it sits beside');
+  assert.equal(kind('agent:root:lead', 'note:note').kind, 'context');
+  const turned = kind('note:note', 'agent:root:worker');
+  assert.deepEqual([turned.ok, turned.from, turned.to, turned.kind], [true, 'agent:root:worker', 'note:note', 'context']);
+  // A repository and a board are not on the Map, so there is nothing to connect an agent to besides another agent or a note.
+  for (const other of ['repository:repo', 'board:board']) assert.deepEqual(kind('agent:root:lead', other), { ok: false, reason: 'missing' }, other);
+  for (const [from, to, reason] of [['agent:root:lead', 'agent:root:lead', 'same'], ['repository:repo', 'note:note', 'missing'], ['note:note', 'board:board', 'missing'],
+    ['board:board', 'repository:repo', 'missing'], ['agent:root:lead', 'agent:root:ghost', 'missing'], ['agent:root:lead', 'note:missing', 'missing']]) assert.deepEqual(kind(from, to), { ok: false, reason }, `${from} to ${to}`);
+  const taken = buildCanvasModel({ ...canvasFixture(), canvas: { ...canvasFixture().canvas, connections: [...canvasFixture().canvas.connections, { id: 'h', from: 'agent:root:lead', to: 'agent:root:worker', kind: 'handoff' }] } });
+  assert.deepEqual(canvasConnectionKind(taken, 'agent:root:lead', 'agent:root:worker'), { ok: false, reason: 'exists' });
+  assert.equal(canvasConnectionKind(taken, 'agent:root:worker', 'agent:root:lead').ok, true, 'the other direction is another handoff');
+});
+
+test('Fit, Message and Group read the cards that are drawn: boxes with frames, distinct agents, and members in model order', () => {
+  const model = buildCanvasModel(canvasFixture());
+  assert.equal(canvasBoxes(model).length, model.cards.length + model.projects.length + model.frames.length);
+  assert.deepEqual(selectedAgentIds(model, ['root:worker', 'agent:root:lead', 'root:worker', 'note:note', 'repository:repo']).sort(), ['root:lead', 'root:worker']);
+  assert.deepEqual(selectedMemberRefs(model, new Set(['note:note', 'root:worker', 'root:lead'])), ['agent:root:lead', 'agent:root:worker', 'note:note']);
+  assert.deepEqual(selectedMemberRefs(model, new Set(['root:ghost'])), []);
+});
+
+test('moved agents and moved cards are saved together, each under its own key, with the revision the canvas holds', async () => {
+  const calls = [], map = createMap({ snapshot: canvasFixture() });
+  map.persist = true;
+  map.transport = async operation => { calls.push(operation); return { data: { layout: { nodes: operation.body.nodes ?? {}, cards: operation.body.cards ?? {}, groups: {} }, revision: 'canvas-r2' } }; };
+  queueLayoutPatch(map, 'root:worker', { x: 340, y: 70 });
+  queueLayoutPatch(map, 'note:note', { x: 60, y: 320 });
+  queueLayoutPatch(map, 'repository:repo', { x: 640, y: 210 });
+  await flushLayout(map);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body, { expectedRevision: 'canvas-r1', nodes: { 'root:worker': { x: 340, y: 70 } }, cards: { 'note:note': { x: 60, y: 320 }, 'repository:repo': { x: 640, y: 210 } } });
+  assert.equal(map.authoritative.revision, 'canvas-r2');
+  assert.deepEqual(map.positions['note:note'], { x: 60, y: 320 });
+  assert.deepEqual(map.saved.cards['note:note'], { x: 60, y: 320 });
+  assert.equal(map.pending.size, 0);
+});
+
+test('a card save that was refused for an old revision is read again and sent once more against the new one', async () => {
+  const calls = [], map = createMap({ snapshot: canvasFixture() });
+  map.persist = true;
+  map.transport = async operation => {
+    calls.push(operation);
+    if (operation.method === 'GET') return { data: { layout: { nodes: {}, cards: { 'note:note': { x: 36, y: 300 } }, groups: {} }, revision: 'canvas-r5' } };
+    if (operation.body.expectedRevision === 'canvas-r1') throw Object.assign(new Error('The record changed.'), { code: 'revision_conflict' });
+    return { data: { layout: { nodes: {}, cards: operation.body.cards, groups: {} }, revision: 'canvas-r6' } };
+  };
+  queueLayoutPatch(map, 'note:note', { x: 80, y: 340 });
+  await flushLayout(map);
+  assert.deepEqual(calls.map(call => [call.method, call.body?.expectedRevision]), [['PATCH', 'canvas-r1'], ['GET', undefined], ['PATCH', 'canvas-r5']]);
+  assert.deepEqual(calls[2].body.cards, { 'note:note': { x: 80, y: 340 } });
+  assert.equal(map.layoutConflict, null);
+  assert.equal(map.authoritative.revision, 'canvas-r6');
+});
+
+test('the zoom buttons and the wheel never leave 40% to 200% on the free canvas, while the old Map keeps its own range', () => {
+  const map = createMap({ snapshot: canvasFixture() }), rect = { left: 0, top: 0, width: 760, height: 700 };
+  for (let step = 0; step < 60; step += 1) wheelZoom(map, { clientX: 380, clientY: 350, deltaY: -1, preventDefault() {} }, rect);
+  assert.equal(map.view.zoom, 2);
+  for (let step = 0; step < 120; step += 1) wheelZoom(map, { clientX: 380, clientY: 350, deltaY: 1, preventDefault() {} }, rect);
+  assert.equal(map.view.zoom, 0.4);
+  const old = createMap({ units: [unit('a', 'a', 'executor', 'project', 'shop')], saved: { nodes: { a: { x: 0, y: 0 } }, groups: {} } });
+  for (let step = 0; step < 60; step += 1) wheelZoom(old, { clientX: 380, clientY: 350, deltaY: -1, preventDefault() {} }, rect);
+  assert.equal(old.view.zoom, 2.5);
+});
+
+test('Fit on the free canvas frames the cards and frames drawn, with a margin, in the stage it is given', () => {
+  const map = createMap({ snapshot: canvasFixture() }), host = createHost();
+  renderMap(host.ownerDocument, host, map);
+  const view = fitMap(map, { left: 0, top: 0, width: 1024, height: 768 });
+  const all = canvasBoxes(map.canvasModel), x1 = Math.min(...all.map(item => item.x)), x2 = Math.max(...all.map(item => item.x + item.w));
+  const y1 = Math.min(...all.map(item => item.y)), y2 = Math.max(...all.map(item => item.y + item.h));
+  assert.ok(view.zoom > 0.6 && view.zoom <= 1.15, `Fit chose ${Math.round(view.zoom * 100)}%`);
+  assert.ok(x1 * view.zoom + view.x >= 47.5 && y1 * view.zoom + view.y >= 47.5 && x2 * view.zoom + view.x <= 976.5 && y2 * view.zoom + view.y <= 720.5);
+  assert.ok(Math.abs((x1 + x2) / 2 * view.zoom + view.x - 512) < 0.5 && Math.abs((y1 + y2) / 2 * view.zoom + view.y - 384) < 0.5);
+  assert.equal(map.autoFit, true);
+});
+
+test('Fit gives the same view whatever view it starts from, so the width of far names never shrinks it', () => {
+  const map = createMap({ snapshot: canvasFixture() }), host = createHost(), rect = { left: 0, top: 0, width: 420, height: 700 };
+  renderMap(host.ownerDocument, host, map);
+  const first = { ...fitMap(map, rect) };
+  for (const start of [{ x: 0, y: 0, zoom: 0.4 }, { x: 90, y: -30, zoom: 1.7 }, { x: 0, y: 0, zoom: 0.24 }]) {
+    map.view = { ...start };
+    renderMap(host.ownerDocument, host, map);
+    assert.deepEqual(fitMap(map, rect), first, `from ${JSON.stringify(start)}`);
+  }
+  assert.ok(first.zoom >= CANVAS_ZOOM.min, 'never below the smallest zoom');
 });

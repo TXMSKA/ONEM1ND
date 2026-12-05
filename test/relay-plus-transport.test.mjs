@@ -179,12 +179,12 @@ test('aggregate feed applies before persisting, shares one hold and honours Retr
   let wake;
   const waiting = new Promise(resolve => { wake = resolve; });
   const feed = createRelayPlusFeed({ client, loadCursor: async () => 'saved', applyPage: async () => order.push('apply'),
-    saveCursor: async cursor => order.push(cursor), wait: async ms => { order.push(ms); wake(); } });
+    saveCursor: async cursor => { order.push(cursor); wake(); }, wait: async ms => { order.push(ms); } });
   const running = feed.start();
   assert.equal(feed.start(), running);
   await waiting;
   await feed.stop();
-  assert.deepEqual(order, ['apply', 'next', 2000]);
+  assert.deepEqual(order, [2000, 'apply', 'next']);
   assert.ok(calls <= 2);
 });
 

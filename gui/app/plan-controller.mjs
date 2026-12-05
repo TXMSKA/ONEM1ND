@@ -30,7 +30,9 @@ export async function loadChatPlans(controller, clusterId) {
 // A task that exists is sent by its id; a new one by title and body, and the service creates its file with the plan.
 export function planTaskItem(task) {
   const { title, assignment } = task;
-  return task.id ? { id: task.id, title, assignment } : { title, ...(task.body ? { body: task.body } : {}), assignment };
+  // The protocols the planner matched and the person ticked (7-7a) go back with the task: an edit that left them out would clear the ticks (an empty list is the same as none: it is not sent).
+  const protocols = Array.isArray(task.protocols) && task.protocols.length ? { protocols: task.protocols.map(({ name, on }) => ({ name, on: on === true })) } : {};
+  return task.id ? { id: task.id, title, assignment, ...protocols } : { title, ...(task.body ? { body: task.body } : {}), assignment, ...protocols };
 }
 
 export const PLAN_TASK_LIMIT = 50;

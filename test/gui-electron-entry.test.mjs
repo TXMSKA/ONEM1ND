@@ -12,28 +12,20 @@ test('Electron preferences remain one immutable object shared by the host and em
   assert.equal(Object.isFrozen(secureWebPreferences), true);
 });
 
-test('desktop startup returns before readiness and only the explicit upgrade call can run a migration', { timeout: 1000 }, async () => {
+test('desktop startup returns before readiness and runs no migration', { timeout: 1000 }, async () => {
   const kitPath = path.resolve('.'), homeDir = path.resolve('.tools/test-temp/electron-home');
   const app = { isPackaged: false, getAppPath: () => kitPath, exit: () => assert.fail('Desktop startup must not exit.') };
   const argv = [process.execPath, path.join(kitPath, 'gui/electron-entry.cjs'), '--home-dir', homeDir];
-  let start, migrated = 0;
-  const relocation = { relocatedPaths: [] };
+  let start;
   await runElectronEntry({ app }, argv, {
-    startElectronApp(electron, received, dependencies) {
-      start = { electron, received, dependencies };
+    startElectronApp(electron, received, ...extra) {
+      start = { electron, received, extra };
       return new Promise(() => {});
-    },
-    async migrate(options) {
-      migrated++;
-      assert.deepEqual(options, { platform: process.platform, env: process.env, homeDir, kitPath, nodePath: process.execPath });
-      return relocation;
     },
   });
   assert.equal(start.electron.app, app);
   assert.deepEqual(start.received, argv.slice(2));
-  assert.equal(migrated, 0);
-  assert.equal(await start.dependencies.upgrade({ homeDir, kitPath }), relocation);
-  assert.equal(migrated, 1);
+  assert.deepEqual(start.extra, []);
 });
 
 test('the production entry preserves packaged and development CLI commands and exits with their result', async () => {
@@ -44,9 +36,8 @@ test('the production entry preserves packaged and development CLI commands and e
     const app = { isPackaged, getAppPath: () => kitPath, exit: code => exits.push(code) };
     const argv = [process.execPath, ...(!isPackaged ? [path.join(kitPath, 'gui/electron-entry.cjs')] : []), path.join(kitPath, 'cli/index.mjs'), ...args];
     await runElectronEntry({ app }, argv, {
-      async runCli(received, dependencies) { assert.deepEqual(received, args); assert.deepEqual(dependencies, { upgrade: true }); return 7; },
+      async runCli(received, dependencies) { assert.deepEqual(received, args); assert.equal(dependencies, undefined); return 7; },
       startElectronApp: () => assert.fail('A CLI request must not open the desktop.'),
-      migrate: () => assert.fail('The CLI owns its upgrade.'),
     });
     assert.deepEqual(exits, [7]);
   }

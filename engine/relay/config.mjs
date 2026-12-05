@@ -1,11 +1,12 @@
-import { existsSync } from 'node:fs';
-import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { existsSync, lstatSync } from 'node:fs';
+import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { CURSOR_STOP_LOOP_LIMIT } from './cursor-wake.mjs';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { assertNoLinks } from '../service/paths.mjs';
+import { linkDurableFile, lstatDurableFile, removeDurableFile, writeDurableFile } from '../relan/durable-files.mjs';
 import { protectLocalFile } from '../service/security.mjs';
 import { CoreError } from '../service/identity.mjs';
 import { parse as parseToml } from 'smol-toml';
@@ -409,9 +410,33 @@ function replaceOwnedTomlBlock(text, markerAt, headerAt, replacement) {
   return `${text.slice(0, start)}${replacement}${text.slice(end)}`;
 }
 
+function findOpenCodeConfig(root, requireComplete, excluded) {
+  // OpenCode prefers JSONC, then JSON, then legacy config.json when files exist.
+  return ['opencode.jsonc', 'opencode.json', 'config.json'].map(name => path.join(root, name)).find(candidate => {
+    if (candidate === excluded) return false;
+    if (!requireComplete) return existsSync(candidate);
+    try { lstatSync(candidate); return true; }
+    catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  });
+}
+
+function openCodeConfigOverride(homeDir, env) {
+  return homeDir === undefined && typeof env.OPENCODE_CONFIG === 'string' && env.OPENCODE_CONFIG.trim();
+}
+
+function openCodeConfigSelection(home, homeDir, env, requireComplete) {
+  if (openCodeConfigOverride(homeDir, env)) {
+    const mcp = path.resolve(env.OPENCODE_CONFIG);
+    return { mcp, mcpRoot: path.dirname(mcp) };
+  }
+  const mcpRoot = path.join(home, '.config', 'opencode');
+  const selected = findOpenCodeConfig(mcpRoot, requireComplete);
+  return { mcp: selected ?? path.join(mcpRoot, 'opencode.jsonc'), mcpRoot, selected };
+}
+
 // `accountHome` is the folder of one extra account of the client (its CODEX_HOME or CLAUDE_CONFIG_DIR), used even when the user home
 // is passed; without it the default account is addressed.
-export function clientConfigPaths({ client, homeDir, env = process.env, accountHome } = {}) {
+export function clientConfigPaths({ client, homeDir, env = process.env, accountHome, requireComplete = true } = {}) {
   if (!SUPPORTED.has(client)) throw new Error(`Unsupported Relay client: ${client}`);
   const explicitHome = homeDir !== undefined;
   const home = path.resolve(homeDir ?? os.homedir());
@@ -443,16 +468,8 @@ export function clientConfigPaths({ client, homeDir, env = process.env, accountH
     return { mcp: path.join(root, 'settings.json'), mcpRoot: root };
   }
   if (client === 'opencode') {
-    const customConfig = !explicitHome && typeof env.OPENCODE_CONFIG === 'string' && env.OPENCODE_CONFIG.trim();
-    if (customConfig) {
-      const mcp = path.resolve(env.OPENCODE_CONFIG);
-      return { mcp, mcpRoot: path.dirname(mcp) };
-    }
-    const root = path.join(home, '.config', 'opencode');
-    // OpenCode prefers JSONC, then JSON, then legacy config.json when files exist.
-    const candidates = ['opencode.jsonc', 'opencode.json', 'config.json'].map((name) => path.join(root, name));
-    const mcp = candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
-    return { mcp, mcpRoot: root };
+    const { mcp, mcpRoot } = openCodeConfigSelection(home, homeDir, env, requireComplete);
+    return { mcp, mcpRoot };
   }
   if (client === 'copilot') {
     // COPILOT_HOME overrides ~/.copilot; VS Code reads the same portable user file.
@@ -463,12 +480,14 @@ export function clientConfigPaths({ client, homeDir, env = process.env, accountH
   return { mcp: path.join(root, 'mcp.json'), hooks: path.join(root, 'hooks.json'), mcpRoot: root, hooksRoot: root };
 }
 
-async function readRegular(filePath) {
-  try {
-    const state = await lstat(filePath);
-    if (state.isSymbolicLink() || !state.isFile()) throw new Error(`Refusing unsafe configuration path: ${filePath}`);
-    return await readFile(filePath, 'utf8');
-  } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+async function readRegular(filePath, requireComplete = false) {
+  const state = await lstat(filePath).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  if (!state) return '';
+  if (state.isSymbolicLink() || !state.isFile()) throw new Error(`Refusing unsafe configuration path: ${filePath}`);
+  return readFile(filePath, 'utf8').catch(error => {
+    if (!requireComplete && error.code === 'ENOENT') return '';
+    throw error;
+  });
 }
 
 async function ensureSafeParents(filePath, root) {
@@ -487,26 +506,48 @@ async function ensureSafeParents(filePath, root) {
   }
 }
 
-export async function atomicConfigWrite(filePath, content, homeDir, backup = true, protectFile = protectLocalFile) {
+function checkConfigRevision(current, expected) {
+  if (current === null ? expected !== null : expected === null || !current.equals(Buffer.from(expected))) throw configurationChanged();
+}
+
+async function removeConfigRevision(file, expected) {
+  const current = await readConfigBytes(file, { allowEmpty: true });
+  checkConfigRevision(current, expected);
+  if (current !== null) await rm(file);
+}
+
+export async function atomicConfigWrite(filePath, content, homeDir, backup = true, protectFile = protectLocalFile, expected) {
   await assertNoLinks(filePath);
   await mkdir(homeDir, { recursive: true });
   const rootState = await lstat(homeDir);
   if (rootState.isSymbolicLink() || !rootState.isDirectory()) throw new Error(`Refusing unsafe configuration root: ${homeDir}`);
   await ensureSafeParents(filePath, homeDir);
-  const prior = await readRegular(filePath);
-  if (prior === content) return { changed: false, prior };
-  if (backup && await lstat(filePath).catch(error => { if (error.code === 'ENOENT') return null; throw error; })) {
+  const original = await readConfigBytes(filePath, { allowEmpty: true });
+  if (expected !== undefined) checkConfigRevision(original, expected);
+  const prior = original?.toString('utf8') ?? '';
+  if (original?.equals(Buffer.from(content))) return { changed: false, prior };
+  if (backup && original !== null) {
     const backupPath = `${filePath}.relay-backup`;
     try {
       const state = await lstat(backupPath);
       if (state.isSymbolicLink() || !state.isFile()) throw new Error(`Refusing unsafe Relay backup: ${backupPath}`);
-    } catch (error) { if (error.code === 'ENOENT') { await copyFile(filePath, backupPath); await protectFile(backupPath); } else throw error; }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      await writeDurableFile(backupPath, original, { exclusive: true, prepare: protectFile });
+    }
   }
   const temporary = `${filePath}.relay-${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, content, { flag: 'wx', encoding: 'utf8', mode: 0o600 });
     await protectFile(temporary);
-    await rename(temporary, filePath);
+    if (original === null) {
+      try { await linkDurableFile(temporary, filePath); }
+      catch (error) { if (error.code === 'EEXIST') throw configurationChanged(); throw error; }
+      await removeDurableFile(temporary).catch(() => {});
+    } else {
+      checkConfigRevision(await readConfigBytes(filePath, { allowEmpty: true }), original);
+      await rename(temporary, filePath);
+    }
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
@@ -518,28 +559,36 @@ function configurationChanged() {
   return new CoreError(409, 'configuration_changed', 'The client configuration changed; review the changes again.');
 }
 
-export async function readConfigBytes(file) {
-  await assertNoLinks(file);
+export async function readConfigBytes(file, { allowEmpty = false, requireStablePresence = false, requirePresent = false } = {}) {
+  let found = requirePresent;
+  const stat = requireStablePresence ? async entry => {
+    const state = await lstatDurableFile(entry);
+    if (entry === file && state) found = true;
+    return state;
+  } : undefined;
+  await assertNoLinks(file, { stat });
   const state = await lstat(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  if (!state && found) throw configurationChanged();
   if (!state) return null;
   if (!state.isFile() || state.size > 4_000_000) throw configurationChanged();
-  return readFile(file);
+  const bytes = await readFile(file);
+  if ((!allowEmpty && bytes.length === 0) || bytes.length !== state.size) throw configurationChanged();
+  return bytes;
 }
 
 // Every original is protected before the first destination changes. The caller's
 // local ownership record participates in the same rollback as the client files.
-export async function applyClientConfigChanges(changes, { protectFile = protectLocalFile, beforeWrite } = {}) {
+export async function applyClientConfigChanges(changes, { protectFile = protectLocalFile, beforeWrite, validate } = {}) {
   const snapshots = new Map();
   const createdDirectories = new Set();
   const backups = [];
   const written = [];
-  const hash = value => value === null ? null : createHash('sha256').update(value).digest('hex');
   for (const change of changes) {
     if (snapshots.has(change.path)) throw configurationChanged();
     const relative = path.relative(change.root, change.path);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw configurationChanged();
     const current = await readConfigBytes(change.path);
-    if (hash(current) !== hash(change.before)) throw configurationChanged();
+    checkConfigRevision(current, change.before);
     snapshots.set(change.path, current);
   }
   try {
@@ -548,32 +597,31 @@ export async function applyClientConfigChanges(changes, { protectFile = protectL
       await mkdir(path.dirname(change.path), { recursive: true });
       if (change.before === null || change.internal) continue;
       const first = `${change.path}.relay-backup`;
-      const previous = await readConfigBytes(first);
+      const previous = await readConfigBytes(first, { allowEmpty: true });
       const backup = previous === null ? first : `${first}.${randomUUID()}`;
-      await writeFile(backup, change.before, { flag: 'wx', mode: 0o600 });
-      backups.push(backup);
-      await protectFile(backup);
+      await writeDurableFile(backup, change.before, { exclusive: true, prepare: protectFile });
+      backups.push({ path: backup, bytes: change.before });
     }
     for (const [index, change] of changes.entries()) {
       await beforeWrite?.(change, index);
-      if (hash(await readConfigBytes(change.path)) !== hash(change.before)) throw configurationChanged();
-      if (change.after === null) await rm(change.path, { force: true });
-      else await atomicConfigWrite(change.path, change.after, change.root, false, protectFile);
+      if (validate) await validate(change);
+      if (change.after === null) await removeConfigRevision(change.path, change.before);
+      else await atomicConfigWrite(change.path, change.after, change.root, false, protectFile, change.before);
       written.push(change);
       if (change.internal && change.after !== null) await protectFile(change.path);
     }
-    return { keptCopies: changes.filter(change => !change.internal).length, backups };
+    if (validate) await validate();
+    return { keptCopies: changes.filter(change => !change.internal).length, backups: backups.map(backup => backup.path) };
   } catch (error) {
     const failures = [];
     for (const change of written.reverse()) {
       try {
-        if (hash(await readConfigBytes(change.path)) !== hash(change.after)) throw configurationChanged();
         const prior = snapshots.get(change.path);
-        if (prior === null) await rm(change.path, { force: true });
-        else await atomicConfigWrite(change.path, prior, change.root, false, protectFile);
+        if (prior === null) await removeConfigRevision(change.path, change.after);
+        else await atomicConfigWrite(change.path, prior, change.root, false, protectFile, change.after);
       } catch (caught) { failures.push(caught); }
     }
-    if (!failures.length) for (const backup of backups.reverse()) await rm(backup, { force: true }).catch(caught => failures.push(caught));
+    if (!failures.length) for (const backup of backups.reverse()) await removeConfigRevision(backup.path, backup.bytes).catch(caught => failures.push(caught));
     for (const directory of [...createdDirectories].sort((a, b) => b.length - a.length)) {
       await rmdir(directory).catch(caught => { if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(caught.code)) failures.push(caught); });
     }
@@ -653,7 +701,7 @@ export function restoreClientConfig({ client, kind, before, after, current }) {
 export async function configureRelayClient({ client, homeDir, env = process.env, kitPath, mindPath, unit, sessionId, nodePath, platform, protectFile = protectLocalFile, beforeWrite } = {}) {
   if (!SUPPORTED.has(client)) throw new Error(`Unsupported Relay client: ${client}`);
   if (homeDir !== undefined) homeDir = path.resolve(safeString(homeDir, 'homeDir'));
-  const targets = clientConfigPaths({ client, homeDir, env });
+  const targets = clientConfigPaths({ client, homeDir, env, requireComplete: true });
   const originals = { mcp: await readConfigBytes(targets.mcp), hooks: targets.hooks ? await readConfigBytes(targets.hooks) : null };
   const config = buildClientConfig({ client, existing: { mcp: originals.mcp?.toString('utf8') ?? '', hooks: originals.hooks?.toString('utf8') ?? '' }, kitPath, mindPath, unit, sessionId, nodePath, platform });
   const changes = [];
@@ -668,7 +716,10 @@ export async function configureRelayClient({ client, homeDir, env = process.env,
     const state = previous ? JSON.parse(previous) : { client, mindPath: path.resolve(mindPath), entries: [] };
     if (state.client !== client || client !== 'antigravity' && state.mindPath !== path.resolve(mindPath)) throw configurationChanged();
     if (client === 'antigravity') for (const entry of state.entries) entry.mindPath ??= state.mindPath;
-    if (previous && !await relayEntryPresent({ client, homeDir, env })) state.entries = state.entries.filter(entry => entry.kind !== 'mcp');
+    const priorMcp = originals.mcp?.toString('utf8') ?? '';
+    if (previous && !(client === 'antigravity' ? ownedAllowRules(priorMcp).length : parseRelayMcpEntry(client, priorMcp) !== undefined)) {
+      state.entries = state.entries.filter(entry => entry.kind !== 'mcp');
+    }
     state.entries.push(...changes.map(({ kind, before, after }) => ({ kind, before: before?.toString('base64') ?? null, after: after.toString('base64'),
       ...(client === 'antigravity' ? { mindPath: path.resolve(mindPath) } : {}) })));
     const applied = await applyClientConfigChanges([...changes, { path: statePath, root: targets.mcpRoot, before: previous, after: Buffer.from(`${JSON.stringify(state)}\n`), internal: true }], { protectFile, beforeWrite });
@@ -714,51 +765,80 @@ function refreshOwnedHooks(text, options) {
 export async function refreshRelayHooks({ client, homeDir, env = process.env, kitPath, mindPath, nodePath = process.execPath, platform = process.platform } = {}) {
   if (!SUPPORTED.has(client)) throw new Error(`Unsupported Relay client: ${client}`);
   if (homeDir !== undefined) homeDir = path.resolve(safeString(homeDir, 'homeDir'));
-  const targets = clientConfigPaths({ client, homeDir, env });
+  const targets = clientConfigPaths({ client, homeDir, env, requireComplete: true });
   if (!targets.hooks) return { client, changed: [] };
-  const existing = await readRegular(targets.hooks);
+  const original = await readConfigBytes(targets.hooks, { allowEmpty: true });
+  const existing = original?.toString('utf8') ?? '';
   const next = refreshOwnedHooks(existing, { client, kitPath: path.resolve(safeString(kitPath, 'kitPath')),
     mindPath: path.resolve(safeString(mindPath, 'mindPath')), nodePath: path.resolve(safeString(nodePath, 'nodePath')), platform });
   if (next === existing) return { client, changed: [] };
-  await atomicConfigWrite(targets.hooks, next, targets.hooksRoot);
+  await atomicConfigWrite(targets.hooks, next, targets.hooksRoot, true, protectLocalFile, original);
   return { client, changed: [targets.hooks] };
 }
 
 export async function unconfigureRelayClient({ client, homeDir, env = process.env, mindPath, protectFile = protectLocalFile, beforeWrite } = {}) {
   if (!SUPPORTED.has(client)) throw new Error(`Unsupported Relay client: ${client}`);
-  if (mindPath !== undefined && !await relayEntryPointsAt({ client, homeDir, env, mindPath })) return { client, paths: [], changed: [] };
-  const targets = clientConfigPaths({ client, homeDir, env });
+  const targets = client === 'opencode'
+    ? openCodeConfigSelection(path.resolve(homeDir ?? os.homedir()), homeDir, env, true)
+    : clientConfigPaths({ client, homeDir, env, requireComplete: true });
+  const mcpBytes = await readConfigBytes(targets.mcp, { requireStablePresence: true, requirePresent: Boolean(targets.selected) });
+  const mcpText = mcpBytes?.toString('utf8') ?? '';
+  const mind = mindPath === undefined ? undefined : path.resolve(mindPath);
+  if (mind !== undefined && !configTextPointsAt(client, mcpText, mind)) return { client, paths: [], changed: [] };
+  async function applyRemoval(changes, targetMind) {
+    const options = { protectFile, beforeWrite };
+    if (client === 'opencode' && !openCodeConfigOverride(homeDir, env)) {
+      const reviewedEntry = targetMind === undefined ? parseRelayMcpEntry(client, mcpText) : undefined;
+      targetMind ??= mindPathArgument(reviewedEntry?.command ?? []);
+      options.validate = async change => {
+        const writingMcp = change?.path === targets.mcp;
+        const excluded = writingMcp && change.after === null ? targets.mcp : undefined;
+        const effective = findOpenCodeConfig(targets.mcpRoot, true, excluded);
+        if (!effective || (writingMcp && effective === targets.mcp)) return;
+        const bytes = await readConfigBytes(effective, { requireStablePresence: true, requirePresent: true });
+        const text = bytes.toString('utf8');
+        const stillConfigured = targetMind === undefined ? reviewedEntry !== undefined && isDeepStrictEqual(parseRelayMcpEntry(client, text), reviewedEntry)
+          : configTextPointsAt(client, text, targetMind);
+        if (stillConfigured) throw configurationChanged();
+      };
+      await options.validate(changes.find(change => change.path === targets.mcp));
+    }
+    await applyClientConfigChanges(changes, options);
+  }
   const statePath = `${targets.mcp}.relay-owned.json`;
   const stateBytes = await readConfigBytes(statePath);
   if (stateBytes) {
     const state = JSON.parse(stateBytes);
     if (state.client !== client) throw configurationChanged();
-    if (client !== 'antigravity' && mindPath !== undefined && state.mindPath !== path.resolve(mindPath)) return { client, paths: [], changed: [] };
-    const entries = state.entries.filter(entry => client !== 'antigravity' || mindPath === undefined || (entry.mindPath ?? state.mindPath) === path.resolve(mindPath));
+    if (client !== 'antigravity' && mind !== undefined && state.mindPath !== mind) throw configurationChanged();
+    const entries = state.entries.filter(entry => client !== 'antigravity' || mind === undefined || (entry.mindPath ?? state.mindPath) === mind);
     const retained = state.entries.filter(entry => !entries.includes(entry));
     const changes = new Map();
     for (const entry of [...entries].reverse()) {
       if (!['mcp', 'hooks'].includes(entry.kind) || !targets[entry.kind]) throw configurationChanged();
       const file = targets[entry.kind];
-      const current = changes.has(file) ? changes.get(file).after : await readConfigBytes(file);
+      const current = changes.has(file) ? changes.get(file).after : entry.kind === 'mcp' ? mcpBytes : await readConfigBytes(file);
       const decode = value => value === null ? null : Buffer.from(value, 'base64');
       const after = restoreClientConfig({ client, kind: entry.kind, before: decode(entry.before), after: decode(entry.after), current });
       changes.set(file, { path: file, root: targets[`${entry.kind}Root`], before: changes.has(file) ? changes.get(file).before : current, after });
     }
     if (client === 'antigravity') {
-      const current = changes.has(targets.mcp) ? changes.get(targets.mcp).after : await readConfigBytes(targets.mcp);
+      const current = changes.has(targets.mcp) ? changes.get(targets.mcp).after : mcpBytes;
       if (current) {
         const after = Buffer.from(antigravityRemove(current.toString('utf8'), mindPath));
         if (!after.equals(current)) changes.set(targets.mcp, { path: targets.mcp, root: targets.mcpRoot,
           before: changes.has(targets.mcp) ? changes.get(targets.mcp).before : current, after });
       }
     }
+    if (mind !== undefined && (!changes.has(targets.mcp) || configTextPointsAt(client, changes.get(targets.mcp).after?.toString('utf8') ?? '', mind))) {
+      throw configurationChanged();
+    }
     const afterState = retained.length ? Buffer.from(`${JSON.stringify({ ...state, entries: retained })}\n`) : null;
-    await applyClientConfigChanges([...changes.values(), { path: statePath, root: targets.mcpRoot, before: stateBytes, after: afterState, internal: true }], { protectFile, beforeWrite });
+    await applyRemoval([...changes.values(), { path: statePath, root: targets.mcpRoot, before: stateBytes, after: afterState, internal: true }], mind ?? state.mindPath);
     return { client, paths: [targets.mcp, ...(targets.hooks ? [targets.hooks] : [])], changed: [...changes.keys()] };
   }
-  const mcpText = await readRegular(targets.mcp);
-  const hooksText = targets.hooks ? await readRegular(targets.hooks) : '';
+  const hooksBytes = targets.hooks ? await readConfigBytes(targets.hooks) : null;
+  const hooksText = hooksBytes?.toString('utf8') ?? '';
   let nextMcp = mcpText;
   let nextHooks = hooksText;
   if (client === 'codex') {
@@ -780,10 +860,12 @@ export async function unconfigureRelayClient({ client, homeDir, env = process.en
     nextMcp = removeJsonMcp(mcpText);
     nextHooks = removeJsonHooks(hooksText, client, mindPath);
   }
-  const changed = [];
-  if (nextMcp !== mcpText) { await atomicConfigWrite(targets.mcp, nextMcp, targets.mcpRoot); changed.push(targets.mcp); }
-  if (targets.hooks && nextHooks !== hooksText) { await atomicConfigWrite(targets.hooks, nextHooks, targets.hooksRoot); changed.push(targets.hooks); }
-  return { client, paths: [targets.mcp, ...(targets.hooks ? [targets.hooks] : [])], changed };
+  if (mind !== undefined && configTextPointsAt(client, nextMcp, mind)) throw configurationChanged();
+  const changes = [];
+  if (nextMcp !== mcpText) changes.push({ path: targets.mcp, root: targets.mcpRoot, before: mcpBytes, after: Buffer.from(nextMcp || '\n') });
+  if (targets.hooks && nextHooks !== hooksText) changes.push({ path: targets.hooks, root: targets.hooksRoot, before: hooksBytes, after: Buffer.from(nextHooks) });
+  if (changes.length) await applyRemoval(changes, mind);
+  return { client, paths: [targets.mcp, ...(targets.hooks ? [targets.hooks] : [])], changed: changes.map(change => change.path) };
 }
 
 function removeJsonMcp(text) {
@@ -811,12 +893,17 @@ function hookPointsAt(handler, mindPath) {
   return new RegExp(`${flag}\\s+(?:${forms.map(escapeRegex).join('|')})(?=\\s|$)`, process.platform === 'win32' ? 'i' : '').test(command);
 }
 
-function argumentsPointAt(items, mindPath) {
+function mindPathArgument(items) {
   const indexes = items.map((value, index) => value === '--mind-path' ? index : -1).filter(index => index >= 0);
   const value = indexes.length === 1 ? items[indexes[0] + 1] : null;
-  if (typeof value !== 'string' || !path.isAbsolute(value)) return false;
+  return typeof value === 'string' && path.isAbsolute(value) ? path.resolve(value) : undefined;
+}
+
+function argumentsPointAt(items, mindPath) {
+  const value = mindPathArgument(items);
+  if (value === undefined) return false;
   const same = (left, right) => process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
-  return same(path.resolve(value), path.resolve(mindPath));
+  return same(value, path.resolve(mindPath));
 }
 
 function removeJsonHooks(text, client, mindPath) {
@@ -849,7 +936,11 @@ function removeJsonHooks(text, client, mindPath) {
 // The onem1nd-relay MCP server of a client, or undefined when its config has none. Antigravity has no
 // MCP slot, so its entry is the allow rules and it is read apart.
 async function relayMcpEntry({ client, homeDir, env }) {
-  const configText = await readRegular(clientConfigPaths({ client, homeDir, env }).mcp);
+  const configText = await readRegular(clientConfigPaths({ client, homeDir, env, requireComplete: false }).mcp);
+  return parseRelayMcpEntry(client, configText);
+}
+
+function parseRelayMcpEntry(client, configText) {
   if (!configText.trim()) return undefined;
   if (client === 'codex') {
     let parsed;
@@ -866,6 +957,10 @@ async function relayMcpEntry({ client, homeDir, env }) {
 
 async function antigravityOwnedRules({ homeDir, env }) {
   const configText = await readRegular(clientConfigPaths({ client: 'antigravity', homeDir, env }).mcp);
+  return ownedAllowRules(configText);
+}
+
+function ownedAllowRules(configText) {
   return (configText.trim() ? antigravityAllowList(configText) ?? [] : [])
     .map((rule) => (typeof rule === 'string' ? ANTIGRAVITY_OWNED_RULE.exec(rule) : null))
     .filter((match) => match !== null && match[1].endsWith(ANTIGRAVITY_CLI_TOKEN_END));
@@ -888,10 +983,18 @@ export async function relayEntryPresent({ client, homeDir, env = process.env, mi
 export async function relayEntryPointsAt({ client, homeDir, env = process.env, mindPath } = {}) {
   if (!SUPPORTED.has(client)) throw new Error(`Unsupported Relay client: ${client}`);
   const mind = path.resolve(mindPath);
+  const { mcp, selected } = client === 'opencode'
+    ? openCodeConfigSelection(path.resolve(homeDir ?? os.homedir()), homeDir, env, true)
+    : clientConfigPaths({ client, homeDir, env, requireComplete: true });
+  const bytes = await readConfigBytes(mcp, { requirePresent: Boolean(selected) });
+  return configTextPointsAt(client, bytes?.toString('utf8') ?? '', mind);
+}
+
+function configTextPointsAt(client, text, mind) {
   if (client === 'antigravity') {
-    return (await antigravityOwnedRules({ homeDir, env })).some((match) => match[2] === antigravityPathPattern(mind));
+    return ownedAllowRules(text).some((match) => match[2] === antigravityPathPattern(mind));
   }
-  const entry = await relayMcpEntry({ client, homeDir, env });
+  const entry = parseRelayMcpEntry(client, text);
   const items = Array.isArray(entry?.args) ? entry.args : Array.isArray(entry?.command) ? entry.command : [];
   const cli = items.findIndex(item => typeof item === 'string' && path.isAbsolute(item) && /(?:^|[\\/])cli[\\/]index\.mjs$/i.test(item));
   return cli >= 0 && items[cli + 1] === 'relay' && items[cli + 2] === 'mcp' && argumentsPointAt(items, mind);
@@ -981,7 +1084,7 @@ export async function diagnoseRelayClients({ homeDir, env = process.env, executa
   const { access } = await import('node:fs/promises');
   const result = {};
   for (const client of SUPPORTED) {
-    const config = clientConfigPaths({ client, homeDir, env });
+    const config = clientConfigPaths({ client, homeDir, env, requireComplete: false });
     const command = executables[client] ?? (client === 'claude' ? 'claude' : client === 'codex' ? 'codex' : client === 'cursor' ? 'cursor' : client === 'copilot' ? 'copilot' : client === 'antigravity' ? 'agy' : 'opencode');
     let available = false;
     const pathValue = env.PATH ?? env.Path ?? '';

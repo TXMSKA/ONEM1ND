@@ -1,0 +1,355 @@
+/* ONEM1ND widget kit: the default look of a widget, in the app's own colours (look "modern", Salvia).
+   The host replaces these values with the person's look when the widget starts, so a widget that uses the variables
+   below always matches the app. Every class is optional; a widget can draw everything itself. */
+
+:root {
+  --ow-bg: #191c19;
+  --ow-panel: #222522;
+  --ow-card: #292c29;
+  --ow-card2: #313431;
+  --ow-line: rgba(230, 235, 230, 0.13);
+  --ow-line2: rgba(230, 235, 230, 0.24);
+  --ow-text: #e6ebe6;
+  --ow-body: #b3b9b3;
+  --ow-mute: #a7aea7;
+  --ow-accent: #7b956e;
+  --ow-accent-soft: rgba(123, 149, 110, 0.14);
+  --ow-action: #4f6b45;
+  --ow-action-text: #e6ebe6;
+  --ow-font: "Atkinson Hyperlegible", system-ui, -apple-system, "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+/* Transparent for an inline widget and for a widget with its own chrome; the panel colour for the default container,
+   which the host announces with data-ow-chrome="default" on the document element. */
+body {
+  background: transparent;
+  color: var(--ow-text);
+  font-family: var(--ow-font);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+html[data-ow-chrome="default"] body {
+  background: var(--ow-panel);
+}
+
+/* ---- buttons */
+.ow-button {
+  box-sizing: border-box;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--ow-accent);
+  border-radius: 9px;
+  background: var(--ow-action);
+  color: var(--ow-action-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.ow-button:hover {
+  filter: brightness(1.15);
+}
+
+.ow-button:active {
+  filter: brightness(0.95);
+}
+
+.ow-button:focus-visible {
+  outline: 2px solid var(--ow-accent);
+  outline-offset: 2px;
+}
+
+.ow-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+  filter: none;
+}
+
+.ow-button.quiet {
+  border-color: var(--ow-line2);
+  background: transparent;
+  color: var(--ow-text);
+}
+
+.ow-button.quiet:hover {
+  background: var(--ow-card2);
+  filter: none;
+}
+
+.ow-button svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---- slider: <input type="range" class="ow-slider">. The kit script keeps --ow-fill in step with the value. */
+.ow-slider {
+  --ow-fill: 50%;
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ow-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--ow-accent) var(--ow-fill), var(--ow-card2) var(--ow-fill));
+}
+
+.ow-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ow-text);
+}
+
+.ow-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--ow-accent) var(--ow-fill), var(--ow-card2) var(--ow-fill));
+}
+
+.ow-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ow-text);
+}
+
+.ow-slider:hover::-webkit-slider-thumb {
+  background: #fff;
+}
+
+.ow-slider:focus-visible {
+  outline: 2px solid var(--ow-accent);
+  outline-offset: 3px;
+  border-radius: 8px;
+}
+
+/* ---- toggle: <input type="checkbox" class="ow-toggle"> */
+.ow-toggle {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  display: block;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--ow-card2);
+  cursor: pointer;
+}
+
+.ow-toggle::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ow-text);
+}
+
+.ow-toggle:checked {
+  background: var(--ow-action);
+}
+
+.ow-toggle:checked::after {
+  left: auto;
+  right: 3px;
+}
+
+.ow-toggle:hover {
+  filter: brightness(1.15);
+}
+
+.ow-toggle:focus-visible {
+  outline: 2px solid var(--ow-accent);
+  outline-offset: 2px;
+}
+
+/* ---- segmented choice: <div class="ow-seg"><button class="on">A</button><button>B</button></div> */
+.ow-seg {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--ow-line);
+  border-radius: 9px;
+  background: var(--ow-bg);
+}
+
+.ow-seg > * {
+  box-sizing: border-box;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ow-body);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.ow-seg svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ow-seg > *:hover {
+  color: var(--ow-text);
+}
+
+.ow-seg > .on,
+.ow-seg > [aria-pressed="true"],
+.ow-seg > [aria-selected="true"],
+.ow-seg > [aria-checked="true"] {
+  background: var(--ow-card2);
+  color: var(--ow-text);
+}
+
+.ow-seg > *:focus-visible {
+  outline: 2px solid var(--ow-accent);
+  outline-offset: 1px;
+}
+
+/* ---- text input: <input class="ow-input">, also <textarea> and <select> */
+.ow-input {
+  box-sizing: border-box;
+  height: 32px;
+  display: block;
+  width: 100%;
+  padding: 0 10px;
+  border: 1px solid var(--ow-line2);
+  border-radius: 9px;
+  background: var(--ow-card);
+  color: var(--ow-text);
+  font: inherit;
+  font-size: 13px;
+}
+
+textarea.ow-input {
+  height: auto;
+  min-height: 64px;
+  padding: 8px 10px;
+  resize: vertical;
+}
+
+.ow-input::placeholder {
+  color: var(--ow-mute);
+}
+
+.ow-input:hover {
+  border-color: var(--ow-accent);
+}
+
+.ow-input:focus-visible {
+  outline: 2px solid var(--ow-accent);
+  outline-offset: 1px;
+}
+
+/* ---- a choice card: <button class="ow-option on">, or a div; the chosen one carries "on" */
+.ow-option {
+  display: grid;
+  gap: 8px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--ow-line);
+  border-radius: 10px;
+  background: var(--ow-card);
+  color: var(--ow-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ow-option:hover {
+  border-color: var(--ow-line2);
+  background: var(--ow-card2);
+}
+
+.ow-option.on,
+.ow-option[aria-pressed="true"],
+.ow-option[aria-checked="true"] {
+  padding: 7px;
+  border: 2px solid var(--ow-accent);
+  background: var(--ow-accent-soft);
+}
+
+.ow-option:focus-visible {
+  outline: 2px solid var(--ow-accent);
+  outline-offset: 2px;
+}
+
+/* ---- layout helpers */
+.ow-row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ow-field {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.ow-label {
+  color: var(--ow-body);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+/* ---- loading placeholder: <div class="ow-loading"><i></i><i></i><i></i></div> */
+.ow-loading {
+  display: grid;
+  gap: 8px;
+}
+
+.ow-loading > i {
+  display: block;
+  height: 12px;
+  border-radius: 6px;
+  background: var(--ow-card2);
+}

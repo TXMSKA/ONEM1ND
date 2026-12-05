@@ -225,3 +225,18 @@ test('interrupted writes recover every resource, receipt and sync transaction ex
     });
   }
 });
+
+test('the Overseer started from the first-open choice opens its one direct conversation, never launches and is never created twice', async t => {
+  const { context, launches, fixture } = await world(t);
+  const input = { unit: 'overseer', role: 'overseer', scope: { kind: 'root' }, machine: fixture.machine, runsIn: CHOICE, fresh: true, expectedRevision: null };
+  const created = (await createUnit(context, input)).unit;
+  assert.equal(created.id, 'root:overseer'); assert.deepEqual(created.runsIn, CHOICE);
+  const chat = (await createChat(context, { members: [created.id] })).chat;
+  assert.equal((await createChat(context, { members: [created.id] })).chat.id, chat.id, 'The conversation of the Overseer is made once and reused.');
+  await assert.rejects(createUnit(context, input));
+  await assert.rejects(createUnit(context, { ...input, runsIn: { ...CHOICE, model: 'not-a-model' } }));
+  const view = await readProjection(context);
+  assert.equal(view.units.filter(unit => unit.role === 'overseer').length, 1);
+  assert.equal(view.chats.filter(item => item.members.includes('root:overseer')).length, 1);
+  assert.equal(launches(), 0);
+});

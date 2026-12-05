@@ -11,7 +11,6 @@ export const ADD_COPY = Object.freeze({
   'tool-server': ['Tool server', 'Servidor de herramientas'],
   docsDescription: ['Documentation', 'Documentación'], repositoryDescription: ['Git repository', 'Repositorio Git'],
   repositoryScope: ['A repository becomes a cluster. Its first agent can be added after acceptance.', 'El repositorio se convierte en un clúster. Se puede agregar el primer agente después de la confirmación.'],
-  toolDescription: ['Available after 3.0', 'Disponible después de 3.0'],
   cancel: ['Cancel', 'Cancelar'], back: ['Back', 'Volver'], continue: ['Continue', 'Continuar'],
   inspect: ['Reading the source', 'Leyendo el origen'], adding: ['Adding', 'Agregando'],
   addName: ['Add {name}', 'Agregar {name}'], addMany: ['Add {count} items', 'Agregar {count} elementos'],
@@ -35,7 +34,7 @@ export const ADD_COPY = Object.freeze({
   originOne: ['from {source}, 1 unit', 'de {source}, 1 unidad'], originMany: ['from {source}, {count} units', 'de {source}, {count} unidades'],
   addedOne: ['{name} added for 1 unit', '{name} agregado para 1 unidad'], addedMany: ['{name} added for {count} units', '{name} agregado para {count} unidades'],
   remove: ['Remove', 'Quitar'], undo: ['Undo', 'Deshacer'], retry: ['Retry', 'Reintentar'],
-  checkUpdates: ['Check for updates', 'Comprobar actualizaciones'],
+  checkUpdates: ['Check updates', 'Comprobar actualizaciones'],
   removeTitle: ['Remove {name}?', '¿Quitar {name}?'],
   removeContent: ['Its added content and access are removed. Kit content and source files stay. Undo is available for 10 s.', 'Se quitan el contenido agregado y su acceso. Se conservan el contenido del kit y los archivos de origen. Deshacer está disponible durante 10 s.'],
   projectOrigin: ['Cluster from {source}', 'Clúster de {source}'],
@@ -58,8 +57,8 @@ export const ADD_COPY = Object.freeze({
   error_destination_changed: ['Existing content changed. It was not replaced.', 'Cambió el contenido existente. No se reemplazó.'],
   error_name_conflict: ['The name is already used by existing content. Nothing was replaced.', 'El nombre ya corresponde a contenido existente. No se reemplazó nada.'],
   error_revision_conflict: ['Content or project registration changed. Review the check again.', 'Cambió el contenido o registro de proyectos. Revisar la comprobación de nuevo.'],
-  error_machine_unavailable: ['The selected machine is offline. Its files were not changed.', 'La máquina seleccionada está desconectada. No se modificaron sus archivos.'],
-  error_runtime_unavailable: ['A required runtime is unavailable on the selected machine.', 'No está disponible un entorno de ejecución requerido en la máquina seleccionada.'],
+  error_machine_unavailable: ['The selected device is offline. Its files were not changed.', 'El dispositivo seleccionado está desconectado. No se modificaron sus archivos.'],
+  error_runtime_unavailable: ['A required runtime is unavailable on the selected device.', 'No está disponible un entorno de ejecución requerido en el dispositivo seleccionado.'],
   error_scope_unavailable: ['The selected client cannot provide content only to the selected units.', 'El cliente seleccionado no puede ofrecer el contenido solo a las unidades seleccionadas.'],
   error_addition_not_found: ['The addition is no longer available.', 'El elemento agregado ya no está disponible.'],
   error_preview_not_found: ['The source check is no longer available.', 'La comprobación de origen ya no está disponible.'],
@@ -116,11 +115,11 @@ export function renderAdd(document, model, actions) {
       source: model.preview.sourceDisplay, kind: t(model.preview.pin.kind), pin: displayPin(model.preview.pin) }) }));
     const found = element(document, 'div', { class: 'add-found', 'data-add-found': 'true' });
     for (const item of model.preview?.candidates ?? []) {
-      const description = ['skill', 'tool-server'].includes(item.kind) ? item.description : t(item.kind === 'docs' ? 'docsDescription'
-        : item.kind === 'repository' ? 'repositoryDescription' : 'toolDescription');
+      const description = ['skill', 'tool-server'].includes(item.kind) ? item.description : item.kind === 'docs' ? t('docsDescription')
+        : item.kind === 'repository' ? t('repositoryDescription') : null;
       const row = choice(document, item.title, model.selected.includes(item.id), model.busy || !item.supported,
         checked => actions.onSelect?.(item.id, checked), t(item.kind), description);
-      if (!item.supported) row.children[0].setAttribute('aria-label', item.title + ', ' + t('toolDescription'));
+      if (!item.supported) row.children[0].setAttribute('aria-label', item.title);
       row.setAttribute('data-candidate-id', item.id); found.append(row);
     }
     dialog.append(found);

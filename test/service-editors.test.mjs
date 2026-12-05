@@ -12,6 +12,7 @@ import { addNode, answerProposal, createAsset, createBoard, commentRecipients, c
 import { createFolder, duplicateEditor, importBoard, listFolders, moveEditor, patchEditorLibrary, patchFolder, readLegacyExport, removeEditor, removeFolder } from '../engine/service/editors.mjs';
 import { listHistory, restoreHistory, resolveConflict, setCommentStatus } from '../engine/service/editors.mjs';
 import { replaceTextMatches, undoTextReplace } from '../engine/service/editors.mjs';
+import { listComments, listProposals } from '../engine/service/editors.mjs';
 import { legacyModuleUrls } from './legacy-module-urls.mjs';
 import { undoChange } from '../engine/service/store.mjs';
 import { atomicWrite, commitTransaction, recoverTransactions, withReceipt } from '../engine/service/store.mjs';
@@ -1915,4 +1916,46 @@ test('History restores an earlier board version even after an edit added a known
   assert.equal(editor.document.pages[0].start, framed.screens[0].id);
   const restored = await restoreHistory(context, editor.id, initial.id, { expectedRevision: editor.revision, expectedCommentsRevision: editor.commentsRevision });
   assert.equal(Object.hasOwn(restored.document.pages[0], 'start'), false);
+});
+
+test('comment and proposal lists follow the List contract: validated cursor and limit, totals, bound cursors', async (t) => {
+  const { context } = await shop(t);
+  const editor = await createText(context, { project: 'shop', path: 'docs/paged.json', document: release() });
+  let revision = (await readComments(context, editor.id)).commentsRevision;
+  for (const text of ['First note', 'Second note', 'Third note']) {
+    const comment = await createComment(context, editor.id, { text, sendToAgent: false, expectedRevision: editor.revision, expectedCommentsRevision: revision,
+      anchor: { k: 'Intro.Welcome', lang: 'en', start: 0, end: 7, quote: 'Welcome' } });
+    const proposed = await replaceRange(context, editor.id, { k: 'Intro.Welcome', lang: 'en', start: 3, end: 10, expectedText: 'Welcome', replacement: `Hello ${text}`,
+      expectedRevision: editor.revision, expectedCommentsRevision: comment.commentsRevision, threadId: comment.thread.id, mode: 'propose' });
+    revision = proposed.proposal.commentsRevision;
+  }
+  const code = async (action) => { try { await action(); return 'accepted'; } catch (error) { return `${error.status} ${error.code}`; } };
+  for (const [name, list] of [['comments', listComments], ['proposals', listProposals]]) {
+    const first = await list(context, editor.id, { limit: 2 });
+    assert.equal(first.total, 3, name);
+    assert.equal(first.items.length, 2, name);
+    assert.equal(typeof first.nextCursor, 'string', name);
+    assert.deepEqual(first.issues, [], name);
+    const second = await list(context, editor.id, { limit: 2, cursor: first.nextCursor });
+    assert.equal(second.items.length, 1, name);
+    assert.equal(second.nextCursor, null, name);
+    assert.equal(new Set([...first.items, ...second.items].map((item) => item.id)).size, 3, name);
+    const whole = await list(context, editor.id, {});
+    assert.equal(whole.total, 3, name);
+    assert.equal(whole.nextCursor, null, name);
+    assert.equal(await code(() => list(context, editor.id, { cursor: '!' })), '400 invalid_cursor', name);
+    assert.equal(await code(() => list(context, editor.id, { cursor: '' })), '400 invalid_cursor', name);
+    assert.equal(await code(() => list(context, editor.id, { limit: '0' })), '422 invalid_query', name);
+    assert.equal(await code(() => list(context, editor.id, { limit: 201 })), '422 invalid_query', name);
+    assert.equal(await code(() => list(context, editor.id, { cursor: '!', limit: '0' })), '422 invalid_query', name);
+    const other = name === 'comments' ? { status: 'open' } : { state: 'accepted' };
+    assert.equal(await code(() => list(context, editor.id, { limit: 2, cursor: first.nextCursor, ...other })), '400 invalid_cursor', name);
+  }
+  assert.equal((await listComments(context, editor.id, {})).commentsRevision, revision);
+  const staleComments = (await listComments(context, editor.id, { limit: 1 })).nextCursor;
+  const staleProposals = (await listProposals(context, editor.id, { limit: 1 })).nextCursor;
+  await createComment(context, editor.id, { text: 'Fourth note', sendToAgent: false, expectedRevision: editor.revision, expectedCommentsRevision: revision,
+    anchor: { k: 'Intro.Welcome', lang: 'en', start: 0, end: 7, quote: 'Welcome' } });
+  assert.equal(await code(() => listComments(context, editor.id, { limit: 1, cursor: staleComments })), '409 cursor_expired');
+  assert.equal(await code(() => listProposals(context, editor.id, { limit: 1, cursor: staleProposals })), '409 cursor_expired');
 });

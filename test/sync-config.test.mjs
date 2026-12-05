@@ -77,3 +77,45 @@ test('saved Relay+ encryption survives configuration and waits for the account k
   assert.deepEqual(JSON.parse(await readFile(fixture.paths.configFile, 'utf8')), config);
   await assert.rejects(readFile(path.join(config.origin.path, 'machines', fixture.machine, 'head.json')), { code: 'ENOENT' });
 });
+
+test('a chosen folder is kept beside the local mirror, validated and carried through an existing configuration', async t => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const medium = { kind: 'folder', path: path.join(fixture.root, 'chosen') };
+  const config = bootstrapConfig({ ...configOf(fixture, 'relan'), medium });
+  assert.deepEqual(config.medium, medium);
+  assert.deepEqual(bootstrapConfig(config), config);
+  assert.equal(Object.hasOwn(bootstrapConfig(configOf(fixture, 'relan')), 'medium'), false);
+  for (const bad of [true, null, [], { kind: 'onedrive', path: medium.path }, { kind: 'folder' }, { kind: 'folder', path: 'relative' },
+    { kind: 'folder', path: medium.path, extra: 1 }, { kind: 'folder', path: `${medium.path}\nx` }]) {
+    assert.throws(() => bootstrapConfig({ ...configOf(fixture, 'relan'), medium: bad }), { code: 'invalid_body' }, JSON.stringify(bad));
+  }
+  assert.throws(() => bootstrapConfig({ ...configOf(fixture, 'relan'), medium: { kind: 'folder', path: path.dirname(fixture.paths.staging) } }), { code: 'invalid_path' });
+  await mkdir(fixture.paths.localDirectory, { recursive: true, mode: 0o700 });
+  await writeFile(fixture.paths.configFile, JSON.stringify(config), { mode: 0o600 });
+  const options = { platform: fixture.platform, mindPath: fixture.paths.mind, cosmicPath: fixture.paths.cosmic,
+    hostname: fixture.machine, aclRunner: fixture.store.aclRunner };
+  assert.deepEqual((await configureOwnedService(options)).state.configBody.medium, medium);
+  assert.equal((await configureOwnedService({ ...options, resumeSetup: true })).state.configBody.medium.path, medium.path);
+});
+
+test('a service on any legacy origin kind starts with the member network and keeps its configuration file', async t => {
+  for (const kind of ['folder', 'onedrive', 'relan', 'relay-plus']) {
+    const fixture = await makeCoreFixture();
+    let handle;
+    try {
+      const config = bootstrapConfig({ ...configOf(fixture, kind), origin: { kind, path: path.join(fixture.paths.cosmic, 'onem1nd-origin', fixture.paths.mindKey) } });
+      await mkdir(fixture.paths.localDirectory, { recursive: true, mode: 0o700 });
+      await writeFile(fixture.paths.configFile, JSON.stringify(config), { mode: 0o600 });
+      handle = await runConfiguredService({ platform: fixture.platform, mindPath: fixture.paths.mind, cosmicPath: fixture.paths.cosmic,
+        hostname: fixture.machine, store: fixture.store, env: fixture.env, aclRunner: fixture.store.aclRunner, now: Date.now,
+        userKey: randomUUID(), guardPort: 0, projects: [], clients: [], relan: { addresses: () => [] } });
+      assert.ok(handle.runtime.relan, `${kind} carries the member network`);
+      assert.equal(handle.runtime.paths.origin, config.origin.path);
+      assert.deepEqual(JSON.parse(await readFile(fixture.paths.configFile, 'utf8')), config);
+    } finally {
+      if (handle) await stopService(handle, { force: true });
+      await dispose(fixture);
+    }
+  }
+});

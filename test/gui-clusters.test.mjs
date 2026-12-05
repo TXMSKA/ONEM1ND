@@ -28,7 +28,7 @@ test('accepted repositories select their existing nested identity and retain the
   assert.equal(acceptedRepositoryCluster([parent, repo], { projectId: 'shop' }), repo);
   assert.equal(acceptedRepositoryCluster([{ ...repo, deleted: true }], { projectId: 'shop' }), null);
   const view = renderAgentForm(document, { language: 'en', kind: 'agent', cluster: repo, clients, role: 'executor', choice: initialRunsIn(clients, { client: 'codex', model: 'observed', effort: 'xhigh', mode: null }) }, {});
-  assert.match(copy(view), /Codex, Observed, Extra high/);
+  assert.match(copy(view), /OpenAI, Observed, Extra high/);
   assert.equal(nodes(view).find(node => node.attributes?.['data-action'] === 'choose-executor').getAttribute('aria-pressed'), 'true');
 });
 
@@ -54,7 +54,7 @@ test('Runs in shows only connected capabilities, unknown quota and explicitly di
   const localChoice = { client: 'lyra', model: 'small', effort: null, mode: 'normal' };
   const local = renderRunsInPicker(document, { language: 'es', clients, choice: localChoice }, {});
   assert.match(copy(local), /sin cuota/);
-  assert.match(copy(local), /de ahora en adelante/);
+  assert.match(copy(local), /Predeterminado/);
   assert.equal(nodes(local).find(node => node.attributes?.['data-action'] === 'runs-mode-thinking').disabled, true);
   nodes(local).find(node => node.attributes?.['data-action'] === 'runs-mode-thinking').listeners.click();
   assert.equal(selected, undefined, 'a disabled option cannot call the selection callback');
@@ -63,12 +63,12 @@ test('Runs in shows only connected capabilities, unknown quota and explicitly di
 });
 
 test('Runs in labels keep agent, model and effort readable instead of exposing picker ids', () => {
-  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, clients), 'Codex, Observed, High');
-  assert.equal(runsInLabel({ client: 'codex', model: 'alternate-model', effort: 'xhigh' }, clients), 'Codex, Alternate Model, Extra high');
-  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'xhigh' }, clients, 'es'), 'Codex, Observed, Muy alto');
-  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, [{ id: 'codex', title: 'codex', models: [{ id: 'observed', title: 'observed', efforts: ['high'] }] }]), 'Codex, Observed, High');
-  assert.equal(runsInLabel({ client: 'claude', model: 'observed', effort: null, mode: null }, [{ id: 'claude', title: 'claude', models: [{ id: 'observed', title: 'observed', efforts: [] }] }]), 'Claude Code, Observed');
-  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, clients, 'es'), 'Codex, Observed, Alto');
+  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, clients), 'OpenAI, Observed, High');
+  assert.equal(runsInLabel({ client: 'codex', model: 'alternate-model', effort: 'xhigh' }, clients), 'OpenAI, Alternate Model, Extra high');
+  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'xhigh' }, clients, 'es'), 'OpenAI, Observed, Muy alto');
+  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, [{ id: 'codex', title: 'codex', models: [{ id: 'observed', title: 'observed', efforts: ['high'] }] }]), 'OpenAI, Observed, High');
+  assert.equal(runsInLabel({ client: 'claude', model: 'observed', effort: null, mode: null }, [{ id: 'claude', title: 'claude', models: [{ id: 'observed', title: 'observed', efforts: [] }] }]), 'Claude, Observed');
+  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, clients, 'es'), 'OpenAI, Observed, Alto');
   assert.equal(readableIdentity('root:master', 'Persona'), 'Persona');
   assert.equal(readableIdentity('project:shop:executor-shop', 'Persona'), 'Executor shop');
 });
@@ -84,7 +84,7 @@ test('R5 plan cards show readable identities and Runs in copy in English and Spa
     const visible = nodes(card).map(node => node.textContent).join(' ');
     assert.doesNotMatch(visible, /root:master|project:shop:executor-shop/);
     assert.match(visible, /Executor shop/);
-    assert.match(visible, /Codex, Observed, (?:High|Alto)/);
+    assert.match(visible, /OpenAI, Observed, (?:High|Alto)/);
   }
 });
 
@@ -102,7 +102,7 @@ test('Overseer and New agent forms contain only their choices, fresh is checked 
 });
 
 test('with no agent connected the Runs in field is closed, says so and leads to connecting one', () => {
-  for (const [language, sentence] of [['en', /No agent is connected on this machine\./], ['es', /No hay ningún agente conectado en esta máquina\./]]) {
+  for (const [language, sentence] of [['en', /No agent is connected on this device\./], ['es', /No hay ningún agente conectado en este dispositivo\./]]) {
     let connected = 0, opened = 0;
     const view = renderAgentForm(document, { language, kind: 'overseer', agentKind: 'external', cluster: null, clients: [], choice: null, fresh: true },
       { onConnect: () => connected++, onPicker: () => opened++ });
@@ -232,9 +232,9 @@ test('a model id reads as a name with its version dotted, and the runs-in line s
   assert.equal(readable('alternate-model'), 'Alternate Model');
   const claude = [{ id: 'claude', title: 'claude', models: [{ id: 'claude-opus-5-5', title: 'claude-opus-5-5', efforts: ['medium'] }] }];
   const choice = { client: 'claude', model: 'claude-opus-5-5', effort: 'medium', mode: null };
-  assert.equal(runsInLabel(choice, claude), 'Claude Code, Claude Opus 5.5, Medium');
-  assert.equal(runsInLabel(choice, claude, 'en', { brief: true }), 'Claude Code, Opus 5.5, Medium');
-  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, clients, 'en', { brief: true }), 'Codex, Observed, High');
+  assert.equal(runsInLabel(choice, claude), 'Claude, Claude Opus 5.5, Medium');
+  assert.equal(runsInLabel(choice, claude, 'en', { brief: true }), 'Claude, Opus 5.5, Medium');
+  assert.equal(runsInLabel({ client: 'codex', model: 'observed', effort: 'high' }, clients, 'en', { brief: true }), 'OpenAI, Observed, High');
 });
 
 const classOf = node => String(node.className ?? '').split(/\s+/);
@@ -270,13 +270,13 @@ test('a folder cluster Details holds its kind, path and repositories, and offers
   assert.equal(find(details, node => node.tagName === 'CODE').textContent, 'C:\\Users\\dev\\Unity');
   assert.match(copy(details), /No agents yet\. An Overlord here plans for the 2 repositories; an Executor works in one\./);
   const newAgent = action(details, 'new-agent-card'), choose = action(details, 'choose-planner');
-  assert.equal(newAgent.textContent, 'New agent'); assert.ok(classOf(newAgent).includes('primary')); assert.equal(choose.textContent, 'Choose who plans');
+  assert.equal(newAgent.textContent, 'New agent'); assert.ok(classOf(newAgent).includes('primary')); assert.equal(choose.textContent, 'Choose');
   newAgent.listeners.click(); choose.listeners.click();
   assert.deepEqual([created, planned], [1, 1]);
   assert.equal(nodes(details).some(node => node.attributes?.['data-chat'] || classOf(node).includes('transcript')), false, 'Details never shows the conversation');
   const es = renderClusterDetails(document, { language: 'es', cluster: folder, children: repos, units: [] }, {});
   assert.match(copy(es), /Todavía no hay agentes\. Un Overlord planifica para los 2 repositorios; un Executor trabaja en uno\./);
-  assert.equal(find(es, node => node.attributes?.['data-folder-missing']).children[1].textContent, 'No está en esta máquina');
+  assert.equal(find(es, node => node.attributes?.['data-folder-missing']).children[1].textContent, 'No está en este dispositivo');
 });
 
 test('a cluster with agents lists them, and one with a lead no longer asks who plans', () => {
@@ -294,7 +294,7 @@ test('a cluster with agents lists them, and one with a lead no longer asks who p
 });
 
 test('an unlinked cluster offers Link a folder in Details, in both languages', () => {
-  for (const [language, linkText, kindText] of [['en', 'Link a folder', 'Not linked'], ['es', 'Vincular una carpeta', 'Sin vínculo']]) {
+  for (const [language, linkText, kindText] of [['en', 'Folder', 'Not linked'], ['es', 'Carpeta', 'Sin vínculo']]) {
     let linked = 0;
     const details = renderClusterDetails(document, { language, cluster: cluster('Ideas'), units: [] }, { onLink: () => { linked += 1; } });
     assert.match(copy(details), language === 'en' ? /cannot write|nowhere to write/ : /escribir/);
@@ -318,10 +318,10 @@ test('inspector uses safe Git facts and an unlinked scope; six looks share bound
 
 const supervised = (id, title) => ({ id, title, connected: true, scopeEnforced: false, boundary: 'supervised', models: [{ id: 'observed', title: 'Observed', efforts: ['high'], modes: [] }], quota: { known: false, remainingPercent: null } });
 const NATIVE_COPY = {
-  en: ['ONEM1ND cannot confine this agent on Windows. By default it asks you before every file change and command.',
-    "Work automatically: it changes files and runs commands without asking, and can write outside its cluster's folder. You can turn this off in Settings, Permissions."],
-  es: ['ONEM1ND no puede confinar a este agente en Windows. De forma predeterminada, consulta antes de cada cambio de archivos y de cada comando.',
-    'Trabajar de forma automática: modifica archivos y ejecuta comandos sin consultar, y puede escribir fuera de la carpeta de su clúster. Se puede desactivar en Ajustes, Permisos.'],
+  en: ['ONEM1ND cannot confine this agent on Windows. Inside its folders it works without asking; outside them, in the M1ND or with Git it asks.',
+    'Ask first: it asks before every file change and command, inside its folders too.'],
+  es: ['ONEM1ND no puede confinar a este agente en Windows. Dentro de sus carpetas trabaja sin consultar; fuera de ellas, en la M1ND o con Git consulta.',
+    'Preguntar antes: consulta antes de cada cambio de archivos y de cada comando, también dentro de sus carpetas.'],
 };
 
 test('Claude Code and Cursor are selectable and a client with no boundary stays disabled', () => {
@@ -340,7 +340,7 @@ test('Claude Code and Cursor are selectable and a client with no boundary stays 
   assert.equal(initialRunsIn([mixed[2]]).client, 'claude');
 });
 
-test('a supervised choice shows the warning banner with the unchecked Work automatically box; confined clients show none', () => {
+test('a supervised choice shows the warning banner with the unchecked Ask first box; confined clients show none', () => {
   const mixed = [...clients.slice(0, 2), supervised('claude', 'Claude Code'), supervised('cursor', 'Cursor')];
   for (const language of ['en', 'es']) {
     for (const id of ['claude', 'cursor']) {
@@ -353,7 +353,7 @@ test('a supervised choice shows the warning banner with the unchecked Work autom
       const box = nodes(banner).find(node => node.attributes?.['data-work-automatically']);
       assert.equal(box.checked, false, 'unchecked by default means supervised');
       box.checked = true; box.listeners.change(); assert.deepEqual(choices, [true]);
-      assert.equal(nodes(view).some(node => node.attributes?.role === 'dialog' || /Work automatically\?|¿Trabajar/.test(node.textContent ?? '')), false, 'no confirmation dialog');
+      assert.equal(nodes(view).some(node => node.attributes?.role === 'dialog' || /Ask first\?|¿Preguntar/.test(node.textContent ?? '')), false, 'no confirmation dialog');
       const order = nodes(view);
       assert.equal(order.indexOf(banner) > order.indexOf(order.find(node => node.attributes?.['data-action'] === 'runs-effort-high')), true, 'the banner is below the choices');
     }
@@ -399,21 +399,21 @@ test('the Runs in picker shows readable names for catalog ids and never prints n
   const picker = renderRunsInPicker(document, { language: 'en', clients: catalog, choice: { client: 'codex', model: 'observed', effort: 'high', mode: null } }, { onChoice() {}, onClose() {} });
   const text = copy(picker);
   assert.equal(/null/.test(text), false, text);
-  assert.match(text, /Codex/); assert.match(text, /Observed/); assert.match(text, /Alternate/);
+  assert.match(text, /OpenAI/); assert.match(text, /Observed/); assert.match(text, /Alternate/);
   assert.doesNotMatch(text, /observed/);
 });
 
 // The roles of the New agent picker: id, English label, Spanish label.
 const PICKER = [['executor', 'Executor', 'Executor'], ['overlord', 'Overlord', 'Overlord'], ['ux-designer', 'UX designer', 'Diseñador UX'],
-  ['ui-designer', 'UI designer', 'Diseñador UI'], ['writer', 'Writer', 'Redactor'], ['game-designer', 'Game designer', 'Game designer'],
-  ['security-consultant', 'Security consultant', 'Consultor de ciberseguridad'], ['qa', 'QA', 'QA'], ['code-reviewer', 'Code reviewer', 'Revisor de código'],
-  ['product-manager', 'Product manager', 'Product manager'], ['helper', 'Helper', 'Ayudante'], ['custom', 'Custom', 'Personalizado']];
+  ['ui-designer', 'UI designer', 'Diseñador UI'], ['writer', 'Writer', 'Redactor'], ['game-designer', 'Game designer', 'Diseñador de videojuegos'],
+  ['security-consultant', 'Security consultant', 'Consultor de ciberseguridad'], ['qa', 'QA', 'Control de calidad'], ['code-reviewer', 'Code reviewer', 'Revisor de código'],
+  ['product-manager', 'Product manager', 'Responsable de producto'], ['helper', 'Helper', 'Ayudante'], ['custom', 'Custom', 'Personalizado']];
 const agentModel = (extra = {}) => ({ language: 'en', kind: 'agent', cluster: cluster('Ideas'), clients, role: 'executor', choice: initialRunsIn(clients), fresh: true,
   roleName: '', roleDescription: '', roleProblems: {}, ...extra });
 const startField = (view, name) => nodes(view).find(node => node.attributes?.['data-start-field'] === name);
 const roleButtons = view => nodes(view).filter(node => node.attributes?.['data-action']?.startsWith('choose-'));
 
-test('the New agent picker offers every preset and Custom, each with a line under its name, in both languages', () => {
+test('the New agent picker offers every preset and Custom, each named and with no line under it, in both languages', () => {
   assert.deepEqual(AGENT_ROLES, PICKER.map(row => row[0]));
   for (const language of ['en', 'es']) {
     const picks = [];
@@ -423,7 +423,7 @@ test('the New agent picker offers every preset and Custom, each with a line unde
     PICKER.forEach(([id, en, es], index) => {
       const label = nodes(options[index]).find(node => node.tagName === 'STRONG'), hint = nodes(options[index]).find(node => node.tagName === 'SMALL');
       assert.equal(label.textContent, language === 'es' ? es : en, id);
-      assert.ok(hint.textContent.length > 12 && hint.textContent !== label.textContent, id);
+      assert.equal(hint, undefined, id);
     });
     assert.deepEqual(options.filter(node => node.getAttribute('aria-pressed') === 'true').map(node => node.getAttribute('data-action')), ['choose-qa']);
     options.at(-1).listeners.click();
@@ -500,7 +500,7 @@ test('every role has an icon, a custom unit is named by its roleName, and an unk
   assert.ok(added.every(id => icons.get(id) !== 'executor'));
   const custom = { ...unit('c', 'custom', 'shop'), role: 'custom', roleName: 'Release captain', roleDescription: 'Cuts the release.' };
   assert.equal(unitRoleName(custom, 'en'), 'Release captain'); assert.equal(unitRoleName({ ...custom, roleName: null }, 'es'), 'Personalizado');
-  assert.equal(unitRoleName({ role: 'qa' }, 'es'), 'QA'); assert.equal(unitRoleName({ role: 'code-reviewer' }, 'en'), 'Code reviewer');
+  assert.equal(unitRoleName({ role: 'qa' }, 'es'), 'Control de calidad'); assert.equal(unitRoleName({ role: 'code-reviewer' }, 'en'), 'Code reviewer');
   // Executor and Overlord are told apart by their icon alone.
   assert.equal(unitRoleName({ role: 'executor' }, 'en'), ''); assert.equal(unitRoleName({ role: 'overlord' }, 'en'), '');
   for (const role of ['something-new', 'constructor', '__proto__', 'toString', '', null, undefined, 7, {}]) {
@@ -628,8 +628,8 @@ test('the picker hides the Account choice with one account and shows it, with th
   assert.equal(nodes(onWork).find(node => node.attributes?.['data-action'] === 'runs-account-work').getAttribute('aria-pressed'), 'true');
   nodes(onWork).find(node => node.attributes?.['data-action'] === 'runs-account-default').listeners.click();
   assert.deepEqual(picked[1], { client: 'claude', model: 'base-model', effort: 'high', mode: null });
-  assert.equal(runsInLabel(picked[0], two, 'en'), 'Claude Code (Work), Work only, High');
-  assert.equal(runsInLabel(picked[1], two, 'en'), 'Claude Code, Base, High');
+  assert.equal(runsInLabel(picked[0], two, 'en'), 'Claude (Work), Work only, High');
+  assert.equal(runsInLabel(picked[1], two, 'en'), 'Claude, Base, High');
   const spanish = renderRunsInPicker(document, { language: 'es', clients: two, choice }, {});
   assert.match(copy(spanish), /Cuenta/); assert.match(copy(spanish), /Cuenta predeterminada/);
 });
@@ -638,11 +638,11 @@ test('the first-start question shows the suggested label, editable, with Skip an
   const offer = { client: 'claude', label: 'alt', home: 'C:/Users/x/.claude-alt' };
   const labels = [];
   const view = renderAccountOffer(document, { language: 'en', offer, folder: '.claude-alt', label: 'alt' }, { onLabel: value => labels.push(value), onSkip() {}, onConfirm() {} });
-  assert.match(copy(view), /Another Claude Code account was found/); assert.match(copy(view), /\.claude-alt/);
+  assert.match(copy(view), /Another Claude account was found/); assert.match(copy(view), /\.claude-alt/);
   const names = nodes(view);
   assert.equal(names.find(node => node.attributes?.['data-start-field'] === 'label').value, 'alt');
   assert.ok(names.some(node => node.attributes?.['data-action'] === 'skip-account') && names.some(node => node.attributes?.['data-action'] === 'confirm-account'));
-  assert.match(copy(renderAccountOffer(document, { language: 'es', offer, folder: '.claude-alt', label: 'alt' }, {})), /Se encontró otra cuenta de Claude Code/);
+  assert.match(copy(renderAccountOffer(document, { language: 'es', offer, folder: '.claude-alt', label: 'alt' }, {})), /Se encontró otra cuenta de Claude/);
 });
 
 test('a taken account label shows its own message inline, in English and Spanish, in the first-start offer and the add dialog', async () => {

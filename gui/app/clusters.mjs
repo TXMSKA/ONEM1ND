@@ -1,6 +1,6 @@
 import { element, icon, labelDialog, progressMark } from './components.mjs';
 import { displayName as shownName, pathFolder } from './hierarchy.mjs';
-import { AGENT_ROLES, ROLE_DESCRIPTION_MAX, ROLE_NAME_MAX, roleHint, roleLabel, startText } from './start-copy.mjs';
+import { AGENT_ROLES, ROLE_DESCRIPTION_MAX, ROLE_NAME_MAX, roleLabel, startText } from './start-copy.mjs';
 
 export function connectedChoices(clients = []) {
   return clients.filter(client => client.connected === true);
@@ -37,7 +37,7 @@ export function validRunsIn(choice, clients) {
   const model = client?.models.find(item => item.id === choice?.model);
   return Boolean(launchable(client) && model && (client.id === 'lyra'
     ? choice.effort === null && model.modes.includes(choice.mode)
-    : choice.mode === null && model.efforts.includes(choice.effort)));
+    : choice.mode === null && (model.efforts.includes(choice.effort) || choice.effort === 'auto' && model.efforts.length > 0)));
 }
 
 export function initialRunsIn(clients, preferred = null, kind = null) {
@@ -60,7 +60,8 @@ export function accountChoice(client, choice, accountId) {
   return { ...rest, model: model.id, effort: client.id === 'lyra' ? null : effort, ...(accountId === 'default' ? {} : { account: accountId }) };
 }
 
-const CLIENT_KEYS = { codex: 'clientCodex', claude: 'clientClaude', cursor: 'clientCursor', lyra: 'clientLyra' };
+// One table of provider names: the header, the chip, the card and the pickers all read it through `clientLabel`.
+const CLIENT_KEYS = { claude: 'clientClaude', codex: 'clientCodex', cursor: 'clientCursor', lyra: 'clientLyra' };
 const EFFORT_KEYS = ['low', 'medium', 'high', 'max', 'xhigh', 'fast', 'normal', 'thinking'];
 
 // Two short numbers joined by a separator are one version: "claude-opus-5-5" reads "Claude Opus 5.5".
@@ -83,8 +84,9 @@ export function clientLabel(id, language = 'en') {
 export function catalogLabel(title, id, language = 'en') {
   const name = typeof title === 'string' ? title.trim() : '';
   const key = typeof id === 'string' ? id.trim() : '';
-  if (name && key && name.localeCompare(key, undefined, { sensitivity: 'accent' }) !== 0) return name;
+  // A known provider has one name, whatever title the service sends.
   if (CLIENT_KEYS[key]) return clientLabel(key, language);
+  if (name && key && name.localeCompare(key, undefined, { sensitivity: 'accent' }) !== 0) return name;
   return readable(key || name);
 }
 
@@ -123,6 +125,8 @@ export function filterRepositories(offer, query = '') {
 
 export function clusterLead(cluster, units = []) {
   const members = units.filter(unit => !unit.removed && unit.role !== 'master' && cluster.members.includes(unit.id));
+  const chosen = cluster.leaderId ? members.find(unit => unit.id === cluster.leaderId) : null; // set by the person (7-3d) or by the Overseer (6-09a)
+  if (chosen) return chosen;
   const leads = members.filter(unit => unit.role === 'overlord' && !members.some(other => other.id === unit.leadId));
   if (leads.length === 1) return leads[0];
   return members.length === 1 ? members[0] : null;
@@ -159,9 +163,12 @@ export function customRoleProblems(name, description) {
 export function renderRepositoryOffer(document, model, actions) {
   const t = (key, values) => startText(model.language, key, values);
   const count = repositorySelection(model.offer).size;
+  const folderCount = model.offer.groups.length;
+  const folders = t(folderCount === 1 ? 'offerFolderOne' : 'offerFolders', { count: folderCount });
+  const location = t(count === 1 ? 'repoLocation' : 'reposLocation', { folders });
   const root = element(document, 'section', { class: 'discovery-view' },
-    element(document, 'h2', { text: t('reposFound', { count }) }),
-    element(document, 'p', { class: 'start-hint', text: t('reposHint', { count: model.offer.groups.length }) }));
+    element(document, 'h2', { text: t(count === 1 ? 'repoFoundOne' : 'reposFound', { count }) }),
+    element(document, 'p', { class: 'start-hint', text: [location, t('reposHint')].join(' ') }));
   const search = element(document, 'input', { type: 'search', class: 'start-filter', 'data-start-field': 'filter',
     'aria-label': t('filter'), placeholder: t('filter'), oninput: () => actions.onFilter(search.value) });
   search.value = model.query ?? '';
@@ -219,7 +226,7 @@ export function renderRunsInPicker(document, model, actions) {
     const client = shown.id === picked?.id ? current : shown;
     const quota = client.id === 'lyra' ? t('localQuota') : client.quota?.known && Number.isFinite(client.quota.remainingPercent)
       ? t('quota', { label: client.quota.period ?? client.title, percent: client.quota.remainingPercent }) : t('quotaUnknown');
-    return option(`runs-client-${client.id}`, displayName(client.title, client.id, id => clientLabel(id, model.language)), launchable(client) ? quota : t('scopeUnavailable'), current?.id === client.id,
+    return option(`runs-client-${client.id}`, CLIENT_KEYS[client.id] ? clientLabel(client.id, model.language) : displayName(client.title, client.id, id => clientLabel(id, model.language)), launchable(client) ? quota : t('scopeUnavailable'), current?.id === client.id,
       () => actions.onChoice(initialRunsIn([shown])), !launchable(client) || !initialRunsIn([shown]));
   })));
   // The Account choice sits next to the agent, and only for a client with two or more accounts.
@@ -247,12 +254,13 @@ export function renderRunsInPicker(document, model, actions) {
     const supported = (local ? selectedModel?.modes : selectedModel?.efforts)?.includes(value);
     const label = effortLabel(value, model.language);
     return option(`runs-${local ? 'mode' : 'effort'}-${value}`, label,
-      !supported ? t('unavailable') : local ? t(`${value}Hint`) : '', (local ? model.choice?.mode : model.choice?.effort) === value,
+      !supported ? t('unavailable') : '', (local ? model.choice?.mode : model.choice?.effort) === value,
       () => actions.onChoice({ ...model.choice, [local ? 'mode' : 'effort']: value }), !supported);
   })));
   const warning = supervisedClient(current) ? element(document, 'section', { class: 'runs-in-warning', role: 'note', 'data-native-warning': current.id },
     icon(document, 'alert'), element(document, 'p', { text: t('supervisedWarning') }),
-    typeof model.automatic === 'boolean' ? tick(document, t('workAutomatically'), model.automatic === true, value => actions.onAutomatic?.(value), { 'data-work-automatically': 'true' }) : null) : null;
+    typeof model.automatic === 'boolean' ? element(document, 'p', { text: t('workAutomatically') }) : null,
+    typeof model.automatic === 'boolean' ? tick(document, t('automaticLabel'), model.automatic === true, value => actions.onAutomatic?.(value), { 'data-work-automatically': 'true' }) : null) : null;
   root.append(columns);
   if (warning) root.append(warning);
   root.append(element(document, 'footer', { class: 'runs-in-footer' },
@@ -261,13 +269,13 @@ export function renderRunsInPicker(document, model, actions) {
   return root;
 }
 
-// Every role a person can pick for a new agent, each with a line saying what it does.
+// Every role a person can pick for a new agent, named.
 function roleOptions(document, model, actions) {
   return element(document, 'div', { class: 'start-roles', role: 'group', 'aria-label': startText(model.language, 'role') }, AGENT_ROLES.map(id => {
     const node = button(document, '', `choose-${id}`, () => actions.onRole(id));
     node.className = 'role-option'; node.setAttribute('aria-pressed', String(id === model.role));
     // DOM append writes a null child as the text "null", so only real children are passed.
-    node.append(...[element(document, 'span', {}, element(document, 'strong', { text: roleLabel(model.language, id) }), element(document, 'small', { text: roleHint(model.language, id) })),
+    node.append(...[element(document, 'span', {}, element(document, 'strong', { text: roleLabel(model.language, id) })),
       id === model.role ? element(document, 'span', { 'aria-hidden': 'true', text: '✓' }) : null].filter(Boolean));
     return node;
   }));
@@ -319,7 +327,7 @@ export function renderAgentForm(document, model, actions) {
       element(document, 'div', { class: 'overseer-kinds' }, ...['external', 'local'].map(kind => {
         const node = button(document, '', `overseer-${kind}`, () => actions.onKind(kind));
         node.className = 'overseer-kind'; node.setAttribute('aria-pressed', String(model.agentKind === kind));
-        node.append(icon(document, kind === 'local' ? 'genesis' : 'executor'), element(document, 'strong', { text: t(kind) }), element(document, 'small', { text: t(`${kind}Hint`) }));
+        node.append(icon(document, kind === 'local' ? 'genesis' : 'executor'), element(document, 'strong', { text: t(kind) }));
         return node;
       })));
   } else if (!service) {
@@ -332,8 +340,7 @@ export function renderAgentForm(document, model, actions) {
   runs.disabled = none;
   root.append(element(document, 'label', { class: 'start-runs-field' }, element(document, 'span', { text: t('runsIn') }), runs));
   if (none && actions.onConnect) root.append(button(document, t('connectAgent'), 'connect-agent', actions.onConnect));
-  if (overseer) root.append(tick(document, t('fresh'), model.fresh, actions.onFresh, { 'data-start-fresh': 'true' }),
-    element(document, 'p', { class: 'start-hint', text: t('freshHint') }));
+  if (overseer) root.append(tick(document, t('fresh'), model.fresh, actions.onFresh, { 'data-start-fresh': 'true' }));
   else if (!service && model.cluster) root.append(element(document, 'p', { class: 'start-hint', text: t(model.cluster.link.kind === 'repository' ? 'agentScope' : model.cluster.link.kind === 'folder' ? 'folderScope' : 'unlinkedScope', { name: shownName(model.cluster.title) }) }));
   const create = button(document, t('create'), 'create-agent', actions.onCreate, true);
   create.disabled = !validRunsIn(model.choice, model.clients);
@@ -355,23 +362,30 @@ export function renderAccountOffer(document, model, actions) {
   return root;
 }
 
+// New project (board 6-02b, 6-02c): a name and a folder. The folder is what makes the project, so Create waits for it. Browse is drawn
+// when the app can open a folder picker (`actions.onBrowse`); `model.folderEmpty` says the chosen folder holds nothing yet.
 export function renderClusterForm(document, model, actions) {
   const t = (key, values) => startText(model.language, key, values);
-  const root = element(document, 'section', { class: 'new-cluster-view' }, element(document, 'h2', { text: t('newCluster') }),
-    element(document, 'p', { class: 'start-hint', text: t('newClusterHint') }));
+  const root = element(document, 'section', { class: 'new-cluster-view' }, element(document, 'h2', { text: t('newCluster') }));
   const name = element(document, 'input', { name: 'title', 'data-start-field': 'title', maxlength: 240, oninput: () => actions.onName(name.value) });
   name.value = model.title;
-  root.append(element(document, 'label', { class: 'field' }, t('name'), name),
-    element(document, 'span', { class: 'field-label', text: t('linkedTo') }),
-    options(document, ['repository', 'folder', 'none'].map(id => ({ id, label: t(id === 'none' ? 'nothing' : id) })), model.linkKind, actions.onLinkKind));
-  if (model.linkKind === 'none') root.append(element(document, 'p', { class: 'start-hint', text: t('unlinkedHint') }));
-  else {
-    const path = element(document, 'input', { name: 'path', 'data-start-field': 'path', oninput: () => actions.onPath(path.value) });
-    path.value = model.path;
-    root.append(element(document, 'label', { class: 'field' }, t(model.linkKind), path));
-  }
-  root.append(element(document, 'footer', { class: 'dialog-actions' }, button(document, t('cancel'), 'cancel-cluster', actions.onCancel),
-    button(document, t('create'), 'create-cluster', actions.onCreate, true)));
+  root.append(element(document, 'label', { class: 'field' }, element(document, 'span', { class: 'field-label', text: t('name') }), name));
+  const create = button(document, t('create'), 'create-cluster', actions.onCreate, true);
+  const path = element(document, 'input', { name: 'path', 'data-start-field': 'path', placeholder: t('noFolderYet'),
+    oninput: () => {
+      actions.onPath(path.value);
+      create.disabled = !path.value.trim();
+      // A folder written here is the project's link; with none written the project has no link.
+      const kind = path.value.trim() ? 'folder' : 'none';
+      if (model.linkKind !== kind) actions.onLinkKind(kind);
+    } });
+  path.value = model.path;
+  const row = element(document, 'div', { class: 'start-path' }, icon(document, 'folder'), path);
+  if (actions.onBrowse) row.append(button(document, t('browse'), 'browse-folder', actions.onBrowse));
+  root.append(element(document, 'div', { class: 'field start-folder-field' }, element(document, 'span', { class: 'field-label', text: t('folder') }), row,
+    model.path.trim() && model.folderEmpty === true ? element(document, 'p', { class: 'start-hint', text: t('folderEmpty') }) : null));
+  create.disabled = !model.path.trim();
+  root.append(element(document, 'footer', { class: 'dialog-actions' }, button(document, t('cancel'), 'cancel-cluster', actions.onCancel), create));
   return root;
 }
 

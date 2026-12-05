@@ -1,9 +1,12 @@
+import { acceptedPolicy, recordPaths } from '../relay/record-auth.mjs';
+import { openStandaloneIdentity, standaloneDirectories } from '../relay/standalone.mjs';
+import { readDurableFile } from '../relan/durable-files.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { createConnection } from 'node:net';
 import { lstat, readFile } from 'node:fs/promises';
 import os from 'node:os';
-import { localCosmic, mindKeyFor } from './paths.mjs';
+import { defaultMind, mindKeyFor, servicePaths } from './paths.mjs';
 import path from 'node:path';
 import { CoreError, parseUnitId } from './identity.mjs';
 import { ONEM1ND_LINE, parseVersionRecord } from '../version-line.mjs';
@@ -160,7 +163,7 @@ export async function closeAttachedServices() {
 
 export async function openRelayOperations(options = {}) {
   const { createRelay } = await import('../relay/store.mjs');
-  const direct = () => createRelay(Object.fromEntries(Object.entries(options).filter(([key]) => ['mindPath', 'hostname', 'sessionId', 'client', 'scopeLock', 'pinnedRegistration', 'proveBinding', 'commitFile', 'nativeSessionId', 'sessionLive'].includes(key))));
+  const direct = (extra = {}) => createRelay({ ...Object.fromEntries(Object.entries(options).filter(([key]) => ['mindPath', 'hostname', 'sessionId', 'client', 'scopeLock', 'pinnedRegistration', 'proveBinding', 'commitFile', 'nativeSessionId', 'sessionLive'].includes(key))), ...extra });
   if (options.pinnedRegistration || options.internal === true) return direct();
   const env = options.env ?? process.env;
   if (env.HIVEM1ND_SERVICE_BRIDGE || env.HIVEM1ND_SERVICE_GRANT) return nativeOperations(options, env); // Compatibility: wire identifiers keep existing native sessions and paired machines connected.
@@ -169,20 +172,27 @@ export async function openRelayOperations(options = {}) {
     throw new CoreError(503, 'native_login_unverified', 'This 3.0 command needs its verified native service binding.');
   }
   // Existing 2.x minds retain their offline transport until their explicit service migration.
-  return direct();
+  const location = { platform: options.platform ?? process.platform, env, home: options.home ?? options.homeDir ?? os.homedir() };
+  const paths = servicePaths({ ...location, cosmicPath: options.cosmicPath ?? path.dirname(defaultMind(location)),
+    mindPath: options.mindPath, machine: options.hostname ?? os.hostname() });
+  return direct({ localDirectory: paths.localDirectory, aclRunner: options.aclRunner,
+    prepareWriter: () => openStandaloneIdentity(paths, options.aclRunner) });
 }
 
 export async function serviceMind(options) {
-  const version = await readFile(path.join(options.mindPath, 'user', 'VERSION'), 'utf8').catch(() => '');
+  const version = (await readDurableFile(path.join(options.mindPath, 'user', 'VERSION')))?.toString('utf8') ?? '';
   if (parseVersionRecord(version).line === ONEM1ND_LINE || Number(/^\s*(\d+)\./.exec(version)?.[1]) >= 3) return true;
   try {
-    const cosmic = options.cosmicPath ?? localCosmic({ platform: options.platform ?? process.platform, env: options.env ?? process.env, home: options.home ?? options.homeDir ?? os.homedir() });
+    const location = { platform: options.platform ?? process.platform, env: options.env ?? process.env, home: options.home ?? options.homeDir ?? os.homedir() };
+    const cosmic = options.cosmicPath ?? path.dirname(defaultMind(location));
     const root = path.join(cosmic, 'onem1nd-service');
     const key = mindKeyFor(options.mindPath, options.platform ?? process.platform);
-    if ((await lstat(path.join(root, key)).catch(() => null))?.isDirectory()) return true;
-    const active = JSON.parse(await readFile(path.join(root, 'active.json'), 'utf8').catch(() => 'null'));
+    const installation = path.join(root, key);
+    const exists = (await lstat(installation).catch(error => { if (error.code !== 'ENOENT') throw error; }))?.isDirectory();
+    if (exists && !await standaloneDirectories(installation)) return true;
+    const active = JSON.parse(await readFile(path.join(root, 'active.json'), 'utf8').catch(error => { if (error.code === 'ENOENT') return 'null'; throw error; }));
     return Boolean(active?.mindPath && path.resolve(active.mindPath) === path.resolve(options.mindPath));
-  } catch { return false; }
+  } catch { return true; }
 }
 
 export async function relayPolicy(options, input) {
@@ -212,9 +222,10 @@ function nativeOperations(options, env) {
 }
 
 // The wake policy of a chat is the file its worker writes the liveness note into; null when it cannot be read.
-async function sessionWakePolicy(mindPath, session) {
+async function sessionWakePolicy(options, session) {
   const key = createHash('sha256').update(JSON.stringify([session.unitId, session.nativeSessionId, session.client, session.machine])).digest('hex');
-  try { return JSON.parse(await readFile(path.join(mindPath, 'user', 'relay', 'wake', 'policies', `${key}.json`), 'utf8')); } catch { return null; }
+  const bytes = await readDurableFile(path.join(options.mindPath, 'user', 'relay', 'wake', 'policies', `${key}.json`));
+  try { return acceptedPolicy(recordPaths(options.mindPath, options.hostname, options.paths?.localDirectory), key, JSON.parse(bytes)); } catch { return null; }
 }
 
 function personOperations(options) {
@@ -247,7 +258,7 @@ function personOperations(options) {
         const sessions = (await call(viewer, 'GET', '/view')).sessions.filter((session) => session.unitId === unitId && session.state !== 'stopped'
           && session.wake?.enabled === true && !session.wake.pausedReason && (session.wake.deadlineAt === null || Date.parse(session.wake.deadlineAt) > now));
         // The view says a consent is on; whether a worker is behind it, and the day's cap is not spent, only its policy file tells.
-        for (const session of sessions) if (!options.mindPath || wakeCanRun(await sessionWakePolicy(options.mindPath, session), now)) return true;
+        for (const session of sessions) if (!options.mindPath || wakeCanRun(await sessionWakePolicy(options, session), now)) return true;
         return false;
       });
     },

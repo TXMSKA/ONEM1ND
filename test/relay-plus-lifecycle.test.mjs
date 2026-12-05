@@ -556,25 +556,26 @@ test('cancelling a replacement sign-in preserves the previous session and its wo
   await until(() => f.state.changes === 1);
   const reads = () => f.state.requests.filter(item => item.route === '/v1/datasets/hivem1nd/objects').length;
   const before = reads();
-  await f.runtime.control({ action: 'cancel-sign-in' });
+  assert.equal((await f.runtime.control({ action: 'cancel-sign-in' })).state, 'sign-in-inactive');
   f.runtime.wake();
   await until(() => reads() > before, 'Cancelling an inactive sign-in must not invalidate the active transport.');
   const pending = await f.runtime.control({ action: 'sign-in' });
   assert.equal(pending.state, 'sign-in-pending');
-  await f.runtime.control({ action: 'cancel-sign-in' });
+  assert.equal((await f.runtime.control({ action: 'cancel-sign-in', attemptId: pending.attemptId })).state, 'sign-in-cancelled');
   await until(() => f.state.changes === 2, 'The previous signed-in session must resume its feed after cancellation.');
   assert.equal(f.runtime.ready(), true);
   assert.equal((await f.runtime.control({ action: 'status' })).sync.state, 'ready');
   assert.equal(f.state.writes, 0);
 });
 
-test('cancellation wins before a queued sign-in creates its listener', async t => {
+test('an unbound cancellation leaves a queued sign-in running', async t => {
   const f = await fixture(t);
-  const beginning = f.runtime.control({ action: 'sign-in' }).catch(error => ({ code: error.code }));
+  const beginning = f.runtime.control({ action: 'sign-in' });
   const cancelled = f.runtime.control({ action: 'cancel-sign-in' });
-  const [result] = await Promise.all([beginning, cancelled]);
-  assert.equal(result.code, 'operation_cancelled');
-  assert.equal((await f.runtime.control({ action: 'status' })).signInPending, false);
+  const [result, inactive] = await Promise.all([beginning, cancelled]);
+  assert.equal(inactive.state, 'sign-in-inactive');
+  assert.equal(result.state, 'sign-in-pending');
+  assert.equal((await f.runtime.control({ action: 'status' })).signInPending, true);
 });
 
 test('a late failed status refresh cannot replace the signed-out state', async t => {

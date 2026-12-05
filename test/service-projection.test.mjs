@@ -182,6 +182,41 @@ test('message pages are chronological and cursors fail on filter or snapshot cha
   assert.throws(() => paginate(messages, { cursor: 'not a cursor', snapshot: 'snap' }), (error) => error.code === 'invalid_cursor');
 });
 
+test('a message page before a boundary continues through older messages', () => {
+  const messages = [
+    { id: 'a', timestamp: '2026-10-10T12:00:00.000Z' },
+    { id: 'b', timestamp: '2026-10-10T12:01:00.000Z' },
+    { id: 'c', timestamp: '2026-10-10T12:02:00.000Z' },
+    { id: 'd', timestamp: '2026-10-10T12:03:00.000Z' },
+  ];
+  const options = { limit: 1, snapshot: 'snap', filters: { q: 'chat' } };
+  const before = paginateMessages(messages, { ...options, before: 'd', filters: { ...options.filters, before: 'd' } });
+  assert.deepEqual(before.items.map((item) => item.id), ['c']);
+  assert.ok(before.nextCursor);
+  const older = paginateMessages(messages, { ...options, cursor: before.nextCursor });
+  assert.deepEqual(older.items.map((item) => item.id), ['b']);
+  assert.ok(older.nextCursor);
+  const oldest = paginateMessages(messages, { ...options, cursor: older.nextCursor });
+  assert.deepEqual(oldest.items.map((item) => item.id), ['a']);
+  assert.equal(oldest.nextCursor, null);
+  assert.deepEqual([before.total, older.total, oldest.total], [4, 4, 4]);
+  for (const boundary of ['d', '']) {
+    assert.throws(() => paginateMessages(messages, { ...options, cursor: before.nextCursor, before: boundary }), { status: 400, code: 'invalid_cursor' });
+  }
+});
+
+test('QA 099 rejects an empty message boundary on the first page', () => {
+  assert.throws(() => paginateMessages([], { before: '' }), { status: 400, code: 'invalid_query' });
+});
+
+for (const [name, page] of [['ordinary', paginate], ['message', paginateMessages]]) {
+  test(`QA 114 rejects an empty ${name} cursor`, () => {
+    const items = [{ id: 'first' }];
+    assert.deepEqual(page(items).items, items);
+    assert.throws(() => page(items, { cursor: '' }), { status: 400, code: 'invalid_cursor' });
+  });
+}
+
 test('a view larger than 16 MB asks for the lists', async (t) => {
   const fixture = await mind(t);
   await writeFile(path.join(fixture.paths.mind, 'user', 'state', 'huge.md'), stateFile({
@@ -872,6 +907,66 @@ test('collection filters accept typed queries and hide closed tasks by default',
   await assert.rejects(() => readCollection(context, 'tasks', { q: 'x'.repeat(201) }), { code: 'invalid_query' });
 });
 
+test('QA 086 validates the search length on an empty collection', async (t) => {
+  const fixture = await mind(t);
+  const context = { paths: fixture.paths, now: () => NOW };
+  assert.deepEqual((await readCollection(context, 'tasks', { q: 'x'.repeat(200) })).items, []);
+  await assert.rejects(() => readCollection(context, 'tasks', { q: 'x'.repeat(201) }), { status: 422, code: 'invalid_query' });
+});
+
+test('QA 100 validates task status before filtering empty and populated lists', async (t) => {
+  const fixture = await mind(t);
+  const context = { paths: fixture.paths, now: () => NOW };
+  const query = { status: 'open,invalid' };
+  assert.deepEqual((await readCollection(context, 'tasks', { status: 'open' })).items, []);
+  await assert.rejects(() => readCollection(context, 'tasks', query), { status: 422, code: 'invalid_query' });
+
+  const tasks = path.join(fixture.paths.mind, 'user', 'tasks');
+  await mkdir(tasks, { recursive: true });
+  await writeFile(path.join(tasks, '010.md'), stateFile({ id: 'root:010', title: 'Open work', status: 'open' }));
+  assert.equal((await readCollection(context, 'tasks', { status: 'open' })).total, 1);
+  await assert.rejects(() => readCollection(context, 'tasks', { ...query, q: 'no match' }), { status: 422, code: 'invalid_query' });
+});
+
+test('QA 100 validates boolean filters on empty collections', async (t) => {
+  const fixture = await mind(t);
+  const context = { paths: fixture.paths, now: () => NOW };
+  const cases = [
+    ['chats', 'listed'], ['chats', 'pinned'], ['chats', 'archived'], ['units', 'archived'], ['mailboxes', 'archived'],
+  ];
+  for (const [collection, flag] of cases) {
+    await t.test(`${collection} ${flag}`, async () => {
+      await assert.rejects(() => readCollection(context, collection, { [flag]: 'invalid' }), { status: 422, code: 'invalid_query' });
+    });
+  }
+});
+
+for (const [collection, valid, invalid] of [['tasks', 'open,closed', 'working'], ['units', 'working', 'closed']]) {
+  test(`QA 115 validates ${collection} status against its own enum`, async (t) => {
+    const fixture = await mind(t);
+    const context = { paths: fixture.paths, now: () => NOW };
+    assert.deepEqual((await readCollection(context, collection, { status: valid })).items, []);
+    await assert.rejects(() => readCollection(context, collection, { status: invalid }), { status: 422, code: 'invalid_query' });
+  });
+}
+
+for (const flag of ['listed', 'pinned', 'archived']) {
+  test(`QA 116 rejects an empty chat ${flag} filter`, async (t) => {
+    const fixture = await mind(t);
+    const context = { paths: fixture.paths, now: () => NOW };
+    assert.deepEqual((await readCollection(context, 'chats')).items, []);
+    await assert.rejects(() => readCollection(context, 'chats', { [flag]: '' }), { status: 422, code: 'invalid_query' });
+  });
+}
+
+test('QA 118 bounds Unicode searches by code points', async (t) => {
+  const fixture = await mind(t);
+  const context = { paths: fixture.paths, now: () => NOW };
+  const q = '\u{1F680}'.repeat(200);
+  await assert.rejects(() => readCollection(context, 'tasks', { q: `${q}\u0301` }), { status: 422, code: 'invalid_query' });
+  assert.deepEqual((await readCollection(context, 'tasks', { q })).items, []);
+});
+
 test('machine clients are the probed availability records without executable paths', async (t) => {
   const fixture = await mind(t);
   const bin = path.join(fixture.root, 'bin');
@@ -1020,22 +1115,27 @@ async function countCalls(names, matches, action) {
   return calls;
 }
 
-// Runs `action` with every readFile held back by `delay(file)` milliseconds; returns how many reads were in flight at most.
+// Delay each descriptor read to vary completion order and measure concurrent reads.
 async function peakReads(delay, action) {
   const fs = (await import('node:fs')).default;
-  const original = fs.promises.readFile;
+  const open = fs.promises.open;
   let active = 0, peak = 0;
-  fs.promises.readFile = async function (target, ...rest) {
-    active += 1;
-    peak = Math.max(peak, active);
-    try {
-      await new Promise((resolve) => setTimeout(resolve, delay(String(target))));
-      return await original.call(this, target, ...rest);
-    } finally { active -= 1; }
+  fs.promises.open = async function (target, ...rest) {
+    const handle = await open.call(this, target, ...rest);
+    const read = handle.readFile.bind(handle);
+    handle.readFile = async (...args) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise(resolve => setTimeout(resolve, delay(String(target))));
+        return await read(...args);
+      } finally { active -= 1; }
+    };
+    return handle;
   };
   syncBuiltinESMExports();
   try { await action(); } finally {
-    fs.promises.readFile = original;
+    fs.promises.open = open;
     syncBuiltinESMExports();
   }
   return peak;
@@ -1059,12 +1159,12 @@ test('the view reads only the delivery receipts that exist, not one file per mes
   await writeFile(path.join(root, 'user', 'relay', 'fanout', `${ids[2]}.json`), '{ not json');
   let view;
   const fanout = path.join('relay', 'fanout');
-  const calls = await countCalls(['readFile', 'readdir'], (target) => target.includes(fanout), async () => { view = await readProjection(context); });
+  const calls = await countCalls(['open', 'readdir'], (target) => target.includes(fanout), async () => { view = await readProjection(context); });
   const stateOf = (id) => view.messages.find((message) => message.id === id).delivery.state;
   assert.deepEqual(ids.map(stateOf), ['delivered', 'delivered', 'stored', 'stored', 'stored']);
   assert.deepEqual(view.issues.filter((issue) => issue.path.includes('fanout')), [{ path: `user/relay/fanout/${ids[2]}.json`, code: 'corrupt_resource', message: 'The delivery receipt could not be projected.' }]);
   assert.ok(calls.readdir.length <= 2, `the fanout folder was listed ${calls.readdir.length} times`);
-  assert.equal(calls.readFile.length, 3, `${calls.readFile.length} delivery receipts were read for 5 messages, 3 of which have one`);
+  assert.deepEqual(calls.open.map(file => path.basename(file)).sort(), ids.slice(0, 3).map(id => id + '.json').sort());
 });
 
 test('files are read in parallel and the view does not depend on which read finishes first', async (t) => {
@@ -1135,14 +1235,14 @@ test('the clusters a unit leads are found with one projection, not one per membe
   const wide = await cluster('Wide', [units[0], units[1], units[2]]);
   const alone = await cluster('Alone', [units[2]], wide);
   const other = await cluster('Other', [units[3]]);
-  const layout = path.join('user', 'gui', 'layout.json');
+  const settings = path.join('user', 'gui', 'settings.json');
   let ids;
-  const calls = await countCalls(['readFile'], (target) => target.endsWith(layout), async () => { ids = await leadClusterIds(context, units[2]); });
+  const calls = await countCalls(['open'], (target) => target.endsWith(settings), async () => { ids = await leadClusterIds(context, units[2]); });
   // Wide has three units and no Overlord, so nobody leads it; the nested cluster has only gamma.
   assert.deepEqual(ids, [alone]);
   assert.deepEqual(await leadClusterIds(context, units[3]), [other]);
   assert.deepEqual(await leadClusterIds(context, units[0]), []);
-  assert.equal(calls.readFile.length, 1, `the view was built ${calls.readFile.length} times for the members of three clusters`);
+  assert.equal(calls.open.length, 1, `the view was built ${calls.open.length} times for the members of three clusters`);
 });
 
 test('a cluster frame is saved in the layout with its place and its collapsed flag, and a cluster id that is not a UUID is refused', async (t) => {

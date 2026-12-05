@@ -21,6 +21,7 @@ export function createStore() {
     liveCursor: null,
     capabilities: [],
     view: null,
+    readAt: null,
     layout: null,
     settings: null,
     viewer: null,
@@ -93,8 +94,7 @@ export async function loadSnapshot(store, api) {
   if (store.pending.get("view") !== ticket) return { stale: true };
   store.pending.clear();
   store.mode = "snapshot";
-  store.view = response.data;
-  indexView(store, response.data);
+  commit(store, "view", response.data, response.meta);
   store.snapshotCursor = response.meta.eventCursor;
   store.cursor = response.meta.eventCursor;
   store.snapshotReady = true;
@@ -110,7 +110,7 @@ export async function loadResource(store, api, path, key) {
   const response = await request(api, "GET", path);
   if (store.pending.get(key) !== ticket) return { stale: true };
   store.pending.delete(key);
-  commit(store, key, response.data);
+  commit(store, key, response.data, response.meta);
   return { stale: false, data: response.data };
 }
 
@@ -137,7 +137,7 @@ export async function applyEvent(store, api, event) {
     const unit = store.indexes.units.get(data.unitId); if (unit) unit.unread = data.count;
     return { applied: true };
   }
-  if (['plan.changed', 'run.changed', 'run.log', 'message.read', 'message.created'].includes(event.name)) {
+  if (['plan.changed', 'run.changed', 'run.log', 'message.read', 'message.created', 'check.changed'].includes(event.name)) {
     if (data.runId) for (const view of store.sessionViews.values()) {
       if (view.session.runId === data.runId) view.workStale = true;
     }
@@ -162,7 +162,8 @@ export async function applyEvent(store, api, event) {
   const resource = resourceOf(event);
   if (!resource) return { ignored: true };
   const current = currentRevision(store, resource);
-  if (current && resource.revision && current === resource.revision) return { duplicate: true };
+  // A unit's revision follows its state file; its session state (live) changes without it, as when a session stops (B21c).
+  if (current && resource.revision && current === resource.revision && !resource.liveChanged?.(store)) return { duplicate: true };
   if (resource.conflict && store.drafts.has(resource.resourceId)) {
     store.conflicts.set(resource.resourceId, { revision: resource.revision });
   }
@@ -247,8 +248,7 @@ async function refreshView(store, api) {
   if (store.mode === "paged" || store.deferViewRefresh) return;
   try {
     const response = await request(api, "GET", "/view");
-    store.view = response.data;
-    indexView(store, response.data);
+    commit(store, "view", response.data, response.meta);
   } catch (error) {
     if (error?.status !== 413 || error.code !== "view_too_large") throw error;
     store.mode = "paged";
@@ -321,7 +321,7 @@ function indexView(store, data) {
   for (const task of data?.tasks ?? []) store.indexes.tasks.set(task.id, task);
 }
 
-function commit(store, key, data) {
+function commit(store, key, data, meta) {
   if (key === 'canvas') {
     indexCanvas(store, data);
     if (store.view) store.view.canvas = data;
@@ -329,6 +329,7 @@ function commit(store, key, data) {
   }
   if (key === "view") {
     store.view = data;
+    store.readAt = meta.readAt;
     indexView(store, data);
     return;
   }
@@ -367,7 +368,8 @@ function resourceOf(event) {
     } };
   }
   if (event.name === "unit.changed" && data.unit?.id) {
-    return { key: `unit:${data.unit.id}`, id: data.unit.id, revision: data.unit.revision ?? null, path: `/units/${encodeURIComponent(data.unit.id)}`, apply: (store) => store.indexes.units.set(data.unit.id, data.unit) };
+    return { key: `unit:${data.unit.id}`, id: data.unit.id, revision: data.unit.revision ?? null, path: `/units/${encodeURIComponent(data.unit.id)}`, apply: (store) => store.indexes.units.set(data.unit.id, data.unit),
+      liveChanged: (store) => data.unit.live !== undefined && JSON.stringify(store.indexes.units.get(data.unit.id)?.live ?? null) !== JSON.stringify(data.unit.live) };
   }
   if (event.name === "chat.changed" && data.chat?.id) {
     return { key: `chat:${data.chat.id}`, id: data.chat.id, revision: data.chat.revision ?? null, path: `/chats/${encodeURIComponent(data.chat.id)}`, apply: (store) => store.indexes.chats.set(data.chat.id, data.chat) };

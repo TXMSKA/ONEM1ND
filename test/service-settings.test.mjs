@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import test from 'node:test';
@@ -261,7 +261,12 @@ test('Apply writes only the selected subset, protects the kept original, and ret
   const configured = JSON.parse(await readFile(world.paths.mcp));
   assert.equal(configured.token === world.secret, true);
   assert.equal(configured.mcpServers.other.env.CREDENTIAL === world.secret, true);
-  assert.ok(world.fixture.store.aclRunner.calls.some(item => item.op === 'protect' && item.target === `${world.paths.mcp}.relay-backup`));
+  const backup = world.paths.mcp + '.relay-backup';
+  if (process.platform === 'win32') {
+    const protectedStages = world.fixture.store.aclRunner.calls.filter(item => item.op === 'protect'
+      && item.target.startsWith(backup + '.') && /^\.\d+\.[a-f0-9-]{36}\.tmp$/.test(item.target.slice(backup.length)));
+    assert.equal(protectedStages.length, 1);
+  } else assert.equal((await stat(backup)).mode & 0o777, 0o600);
   assert.equal((await readMachineSettings(world.domain, world.fixture.machine, 'agents')).items.find(item => item.id === 'cursor').cli.state, 'changes-needed');
   const beforeRetry = await legacyTreeInventory(world.fixture.root);
   const restarted = createSettingsOwner({ ...world.owner, clientPreviews: undefined });

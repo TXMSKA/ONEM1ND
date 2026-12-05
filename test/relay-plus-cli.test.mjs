@@ -32,7 +32,8 @@ function loadFrames() {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/sign-in-board-output.json', import.meta.url), 'utf8'));
   assert.equal(fixture.boardId, BOARD_ID);
   assert.ok(fixture.frames?.length, 'sign-in board fixture has no frames');
-  return fixture.frames;
+  // The frozen copy also stores each frame's id and page; the frames compared are the same three fields the board branch reads.
+  return fixture.frames.map(({ title, lang, output }) => ({ title, lang, output }));
 }
 
 const frames = loadFrames();
@@ -45,7 +46,7 @@ function appOutput(title) {
   const lines = frame.output.split('\n');
   if (/^PS .+> /.test(lines[0] ?? '')) lines.shift();
   if (/^PS .+> ?$/.test(lines.at(-1) ?? '')) lines.pop();
-  return lines.join('\n');
+  return lines.join('\n').replaceAll(/\bcomputer\b/g, 'device');
 }
 
 function capture() {
@@ -290,9 +291,9 @@ test('sign-in started and cancelled frames match the board', async () => {
     await runSignInTerminal({
       language, input, output, now: () => NOW, pause: async () => {},
       open: async () => { throw new Error('browser opened after cancel'); },
-      call: async (action) => {
-        if (action === 'cancel-sign-in') { cancelled = true; return { state: 'sign-in-cancelled' }; }
-        return { state: 'sign-in-pending', url: AUTHORIZATION_URL };
+      call: async (action, fields) => {
+        if (action === 'cancel-sign-in') { cancelled = fields?.attemptId === 'terminal-attempt'; return { state: 'sign-in-cancelled' }; }
+        return { state: 'sign-in-pending', url: AUTHORIZATION_URL, attemptId: 'terminal-attempt' };
       },
     });
     assert.equal(output.read(), appOutput(title), title);
@@ -309,12 +310,51 @@ test('choices renumber, invalid numbers return, and an empty password goes back'
   });
   const text = output.read();
   assert.match(text, / {2}1 {2}Cosmic password\n {2}2 {2}Forgot password\?/);
-  assert.equal(text.includes('Approve from a connected computer'), false);
+  assert.equal(text.includes('Approve from a connected device'), false);
   assert.match(text, /Choice: 9/);
   assert.equal(text.includes('invalid'), false);
   assert.equal(text.includes('did not open'), false);
   const prompts = text.split('Choice: ').length - 1;
   assert.ok(prompts >= 3);
+});
+
+test('129 a terminal status read failure preserves the committed sign-in', async () => {
+  const output = capture();
+  const calls = [];
+  let signedIn = false;
+  await runSignInTerminal({
+    output, input: scripted([], { end: false }),
+    async open() { signedIn = true; },
+    async call(action) {
+      calls.push(action);
+      if (action === 'sign-in') return { state: 'sign-in-pending', attemptId: 'terminal-attempt', url: AUTHORIZATION_URL };
+      if (action === 'status') throw new Error('Lost the local status response');
+      if (action === 'cancel-sign-in') { signedIn = false; return { state: 'signed-out' }; }
+      throw new Error('Unexpected terminal action');
+    },
+  });
+  assert.deepEqual(calls, ['sign-in', 'status']);
+  assert.equal(signedIn, true);
+});
+
+test('129 a passive abort does not cancel a JSON sign-in', async () => {
+  const events = [];
+  const controller = new AbortController();
+  const relayPlusClient = {
+    async connectService() { return { async release() { events.push('release'); } }; },
+    async request(_service, { body: { action } }) {
+      events.push(action);
+      if (action === 'sign-in') return { status: 200, json: { data: { state: 'sign-in-pending', attemptId: 'machine-attempt' } } };
+      if (action === 'status') {
+        controller.abort();
+        return { status: 200, json: { data: { signInPending: true } } };
+      }
+      return { status: 200, json: { data: { state: 'signed-out' } } };
+    },
+  };
+  assert.equal(await runCli(['sign-in', '--json'], { relayPlusClient, input: Readable.from([]),
+    stdout: sink(), stderr: sink(), signal: controller.signal }), 130);
+  assert.deepEqual(events, ['sign-in', 'status', 'release']);
 });
 
 test('hidden input restores raw mode for EOF, backspace and Ctrl+C', async () => {
@@ -461,8 +501,8 @@ test('Use Vault unlocks a locked Vault, opens the data and never echoes either p
     return signed(methods);
   });
   assert.deepEqual(calls.filter(([action]) => action === 'vault').map(([, fields]) => fields), [undefined, { vaultPassword: SECRET }]);
-  assert.match(result.output, /\n  2  Vault \(found on this computer\)\n/);
-  assert.match(result.output, /Choice: 2\nVault password: \nYour data is open on this computer\.\n/);
+  assert.match(result.output, /\n  2  Vault \(found on this device\)\n/);
+  assert.match(result.output, /Choice: 2\nVault password: \nYour data is open on this device\.\n/);
   assert.equal(result.output.includes(SECRET), false);
 });
 
@@ -476,7 +516,7 @@ test('Use Vault without a saved password hides Vault and moves to typing the pas
       if (action === 'unlock') return { state: 'ready' };
       return signed(methods);
     });
-    assert.ok(result.output.includes(`Choice: 2\n${line}\nCosmic password: \nYour data is open on this computer.\n`), answer);
+    assert.ok(result.output.includes(`Choice: 2\n${line}\nCosmic password: \nYour data is open on this device.\n`), answer);
     assert.equal(result.output.includes(SECRET), false);
   }
 });
@@ -536,8 +576,9 @@ test('JSON pending ownership cancels on SIGINT before releasing and emits one li
       async connectService() { return { async release() { events.push('release'); } }; },
       async request(_service, spec) {
         events.push(spec.body.action);
+        if (spec.body.action === 'cancel-sign-in') assert.deepEqual(spec.body, { action: 'cancel-sign-in', attemptId: 'machine-attempt' });
         if (spec.body.action === 'status') return { status: 200, json: { data: { signInPending: true } } };
-        return { status: 200, json: { data: { state: action === 'sign-in' ? 'sign-in-pending' : 'approval-pending' } } };
+        return { status: 200, json: { data: action === 'sign-in' ? { state: 'sign-in-pending', attemptId: 'machine-attempt' } : { state: 'approval-pending' } } };
       },
     };
     const args = action === 'sign-in' ? ['sign-in', '--json'] : ['relay-plus', action, '--json'];
@@ -547,6 +588,26 @@ test('JSON pending ownership cancels on SIGINT before releasing and emits one li
     assert.deepEqual(events.slice(-2), [cancel, 'release']);
     assert.equal(output.read().trim().split('\n').length, 1);
   }
+});
+
+test('128 explicit CLI cancel forwards its attempt ID and reports an inactive cancel without one', async () => {
+  const calls = [];
+  const relayPlusClient = {
+    async connectService() { return { async release() {} }; },
+    async request(_service, { body }) {
+      calls.push(body);
+      return { status: 200, json: { data: { state: body.attemptId ? 'sign-in-cancelled' : 'sign-in-inactive' } } };
+    },
+  };
+  const args = ['relay-plus', 'cancel-sign-in', '--json'];
+  for (const [flags, state] of [[[], 'sign-in-inactive'], [['--attempt-id', 'terminal-attempt'], 'sign-in-cancelled']]) {
+    const stdout = sink(), stderr = sink();
+    assert.equal(await runCli([...args, ...flags], { relayPlusClient, input: Readable.from([]), stdout, stderr }), 0, stderr.read());
+    assert.deepEqual(JSON.parse(stdout.read()), { state });
+  }
+  assert.deepEqual(calls, [{ action: 'cancel-sign-in' }, { action: 'cancel-sign-in', attemptId: 'terminal-attempt' }]);
+  assert.throws(() => parseArgs([...args, '--attempt-id']));
+  assert.throws(() => parseArgs(['relay-plus', 'sign-out', '--attempt-id', 'terminal-attempt']));
 });
 
 test('rejected secret arguments never appear in usage errors', async () => {

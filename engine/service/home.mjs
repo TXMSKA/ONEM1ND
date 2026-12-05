@@ -1,14 +1,8 @@
-import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { CoreError } from './identity.mjs';
-import { checkLimits } from './security.mjs';
-import { encodeQr } from './qr.mjs';
 
-const ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const LIFETIME_MS = 43200000;
-const PAIRING_ATTEMPT_LIMIT = 5;
-const PAIRING_LOCK_MS = 600000;
 const POLL_MS = 15000;
 const HOME_CLOSE_MS = 1000;
 
@@ -33,33 +27,19 @@ export async function openHome(context, input = {}) {
   }
   const openedAt = new Date(context.now()).toISOString();
   const expiresAt = new Date(context.now() + LIFETIME_MS).toISOString();
-  const key = randomBytes(32).toString('base64url');
-  let code = '';
-  for (let index = 0; index < 6; index += 1) code += ALPHABET[randomInt(ALPHABET.length)];
-  const links = opened.map((listener) => `http://${listener.address}:${listener.port}/#home=${key}`);
-  try {
-    for (const link of links) encodeQr(link);
-  } catch (error) {
-    await closeAll(opened);
-    throw error;
-  }
   const grant = {
     enabled: true,
-    key,
-    code,
     openedAt,
     expiresAt,
     listeners: opened,
     tokens: new Set(),
     phoneCount: 0,
     addresses: opened.map((listener) => ({ origin: `http://${listener.address}:${listener.port}` })),
-    pairing: new Map(),
   };
   context.grant = grant;
-  context.bucket = { peers: new Map(), grantFailures: [] };
   arm(context, grant);
   emit(context, 'opened');
-  return grantView(context, true);
+  return status(context);
 }
 
 export async function closeHome(context, options = {}) {
@@ -80,52 +60,6 @@ export async function closeHome(context, options = {}) {
     grant.listeners = [];
   }
   return status(context);
-}
-
-export async function exchange(context, input, peer) {
-  const grant = context.grant;
-  const bucket = context.bucket ?? { peers: new Map(), grantFailures: [] };
-  context.bucket = bucket;
-  const now = context.now();
-  const peerId = peer ?? 'unknown';
-  if (!grant?.enabled || now >= Date.parse(grant?.expiresAt ?? 0)) {
-    if (grant?.enabled) await closeHome(context, { reason: 'expired' });
-    throw new CoreError(410, 'home_expired', 'Home access is not active.');
-  }
-  if (!interfacesMatch(context, grant)) {
-    await closeHome(context, { reason: 'closed' });
-    throw new CoreError(410, 'home_expired', 'Home access is not active.');
-  }
-  const presented = presentedSecret(input);
-  grant.pairing ??= new Map();
-  let attempts = grant.pairing.get(peerId) ?? { failures: 0, lockedUntil: null };
-  if (attempts.lockedUntil && now < Date.parse(attempts.lockedUntil)) throw pairingLocked(attempts.lockedUntil);
-  if (attempts.lockedUntil) attempts = { failures: 0, lockedUntil: null };
-  grant.pairing.set(peerId, attempts);
-  assertHomeWindow(bucket, peerId, now);
-  const isCode = Object.hasOwn(input, 'code');
-  const expected = isCode ? grant.code : grant.key;
-  if (!safeEqual(expected, presented)) {
-    checkLimits(bucket, { homeFailure: true, peer: peerId }, now);
-    if (isCode) {
-      attempts.failures += 1;
-      if (attempts.failures >= PAIRING_ATTEMPT_LIMIT) {
-        attempts.lockedUntil = new Date(now + PAIRING_LOCK_MS).toISOString();
-        throw pairingLocked(attempts.lockedUntil);
-      }
-      throw new CoreError(401, 'invalid_home_key', 'The home code does not match.', { triesLeft: PAIRING_ATTEMPT_LIMIT - attempts.failures });
-    }
-    throw new CoreError(401, 'invalid_home_key', 'The home key is not valid.');
-  }
-  attempts.failures = 0;
-  const issued = context.credentials.issue({ audience: 'phone', expiresAt: grant.expiresAt });
-  grant.tokens.add(issued.token);
-  notifyPhoneCount(context);
-  return { token: issued.token, audience: 'phone', expiresAt: grant.expiresAt, capabilities: issued.capabilities };
-}
-
-function pairingLocked(lockedUntil) {
-  return new CoreError(429, 'pairing_locked', 'Pairing is locked for 10 minutes.', { triesLeft: 0, lockedUntil }, lockedUntil);
 }
 
 export function status(context) {
@@ -277,39 +211,8 @@ function schedulePoll(context, grant) {
   grant.poll = poll;
 }
 
-function assertHomeWindow(bucket, peer, now) {
-  const windowMs = 60000;
-  const recentPeer = (bucket.peers?.get(peer) ?? []).filter((at) => now - at < windowMs);
-  const recentGrant = (bucket.grantFailures ?? []).filter((at) => now - at < windowMs);
-  if (recentPeer.length < 5 && recentGrant.length < 30) return;
-  const earliest = Math.min(...(recentPeer.length >= 5 ? recentPeer : recentGrant));
-  throw new CoreError(429, 'auth_rate_limited', 'Too many home attempts.', {}, new Date(earliest + windowMs).toISOString());
-}
-
-function grantView(context, includeSecret) {
-  const view = status(context);
-  if (!includeSecret) return view;
-  const grant = context.grant;
-  return { ...view, key: grant.key, shortCode: grant.code, links: grant.listeners.map((listener) => `http://${listener.address}:${listener.port}/#home=${grant.key}`), qrPayloads: grant.listeners.map((listener) => `http://${listener.address}:${listener.port}/#home=${grant.key}`) };
-}
-
 function emit(context, reason) {
   context.bus?.emit({ name: 'home.changed', data: { home: status(context), reason } });
-}
-
-function presentedSecret(input) {
-  const keys = Object.keys(input ?? {});
-  if (keys.length !== 1 || (!keys.includes('key') && !keys.includes('code'))) {
-    throw new CoreError(422, 'invalid_body', 'Home exchange needs exactly a key or a code.');
-  }
-  const value = keys[0] === 'code' ? String(input.code).toUpperCase() : String(input.key);
-  return value;
-}
-
-function safeEqual(left, right) {
-  const a = createHash('sha256').update(String(left)).digest();
-  const b = createHash('sha256').update(String(right)).digest();
-  return timingSafeEqual(a, b);
 }
 
 function flatten(interfaces) {

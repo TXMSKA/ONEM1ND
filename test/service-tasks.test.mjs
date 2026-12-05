@@ -321,11 +321,11 @@ test('loading a task reads the person aliases once, not once per task file it sc
   await mkdir(folder, { recursive: true });
   for (let number = 1; number <= 5; number += 1) await writeFile(path.join(folder, `00${number}-other.md`), taskText().replaceAll(`id: ${TASK}`, `id: project:shop:00${number}`));
   let task;
-  const calls = await countCalls(['readFile'], (target) => target.includes(path.join('user', 'machines')), async () => { task = await loadTask({ ...context, aliases: undefined }, TASK); });
+  const calls = await countCalls(['open'], (target) => target.includes(path.join('user', 'machines')), async () => { task = await loadTask({ ...context, aliases: undefined }, TASK); });
   assert.equal(task.id, TASK);
   assert.deepEqual(task.aliases, ['Tom', 'Tomas']);
   // Five other task files are scanned before this one; the old code read both machine files again for each of the six.
-  assert.equal(calls.readFile.length, 2, `${calls.readFile.length} machine files were read`);
+  assert.deepEqual(calls.open.map(file => path.basename(file)).sort(), ['DESKTOP.md', 'LAPTOP.md']);
   await assert.rejects(() => loadTask({ ...context, aliases: undefined }, 'project:shop:099'), (error) => error.code === 'task_not_found');
 });
 

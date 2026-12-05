@@ -487,11 +487,11 @@ test('a partial reviewed write removes newly created files, directories and copi
   const root = await temp(t);
   const first = path.join(root, 'existing.json');
   const second = path.join(root, 'new', 'nested', 'hooks.json');
-  await writeFile(first, '');
+  await writeFile(first, '{"existing":true}');
   await writeFile(`${first}.relay-backup`, 'An earlier kept copy.');
   const before = await legacyTreeInventory(root);
   await assert.rejects(applyClientConfigChanges([
-    { path: first, root, before: Buffer.from(''), after: Buffer.from('{}') },
+    { path: first, root, before: Buffer.from('{"existing":true}'), after: Buffer.from('{}') },
     { path: second, root, before: null, after: Buffer.from('{}') },
   ], { protectFile: async () => {}, beforeWrite: (change, index) => { if (index === 1) throw new Error('Injected write failure.'); } }), /Injected write failure/);
   assert.deepEqual(await legacyTreeInventory(root), before);

@@ -1,12 +1,11 @@
-import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
-import { chmod, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmod, lstat, mkdir, readdir as readdirOnce, readFile as readFileOnce, rename as renameOnce, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { boundaryInsideTag, plainText, validUtf16Boundary } from "../gui/app/markup.mjs";
 import {
-  FIXTURE_HOME_CODE,
-  FIXTURE_HOME_KEY,
+  FIXTURE_PHONE_CODE,
   LOCAL_MACHINE,
   canonical,
   createFixtureTree,
@@ -26,7 +25,6 @@ const CONTRACT = "hivem1nd-gui-v3"; // Compatibility: stored schemas and wire co
 const EVENTS = "hivem1nd-events-v3"; // Compatibility: stored schemas and wire contracts retain their existing identifiers.
 const HOST = "127.0.0.1";
 const HOME_ADDRESSES = ["192.168.1.23", "192.168.1.24"];
-const HOME_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DAY_MS = 86400000;
 const HOME_MS = 12 * 3600_000;
 // The presets a person can pick for a cluster agent, and `custom`, which carries a name and a description of its own.
@@ -35,7 +33,11 @@ const CLUSTER_ROLES = new Set(["executor", "overlord", ...PRESET_ROLES, "custom"
 const ROLES = new Set(["overseer", "adjutant", "executive", "overlord", "executor", "incubator", "genesis", "master", ...PRESET_ROLES, "custom"]);
 const DESKTOP_CAPS = ["read", "chat.post", "chat.manage", "mailbox.read", "approval.answer", "grant.revoke", "task.status", "task.undo", "unit.create", "unit.connect", "session.start", "session.stop", "layout.write", "settings.write", "home.manage", "editor.read", "editor.write", "comment.write", "proposal.answer", "asset.write", "watch", "viewer.write"];
 const PHONE_CAPS = ["read", "chat.post", "master.read", "approval.answer", "task.accept", "task.send-back"];
-const APP_FILES = ["index.html", "favicon.svg", "main.mjs", "api.mjs", "stream.mjs", "state.mjs", "i18n.mjs", "styles.css", "components.mjs", "lists.mjs", "workspace.mjs", "conversation-list.mjs", "map-geometry.mjs", "map.mjs", "router.mjs", "canvas-model.mjs", "hierarchy.mjs", "chats.mjs", "chat-media.mjs", "inspector.mjs", "actions.mjs", "settings.mjs", "qr.mjs", "qr-render.mjs", "phone.mjs", "embed.mjs", "embedded-apps.mjs", "markup.mjs", "looks.mjs", "start-api.mjs", "start-copy.mjs", "cluster-geometry.mjs", "clusters.mjs", "plan-view.mjs", "session-work.mjs", "plan-controller.mjs", "queue.mjs", "add-api.mjs", "add-view.mjs", "add-controller.mjs", "atkinson-400.woff2", "atkinson-400-italic.woff2", "atkinson-700.woff2", "atkinson-700-italic.woff2"];
+// Read the service's manifest as data so this fixture stays isolated from the core.
+const httpSource = await readFile(new URL("../engine/service/http.mjs", import.meta.url), "utf8");
+const manifest = /export const BROWSER_STATIC_FILES\s*=\s*Object\.freeze\(\s*(\[[^\]]*\])\s*\)/.exec(httpSource);
+if (!manifest) throw new Error("Cannot read the service's BROWSER_STATIC_FILES manifest.");
+const APP_FILES = JSON.parse(manifest[1].replaceAll("'", '"').replace(/,\s*\]$/, "]"));
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 class HttpError extends Error {
@@ -97,6 +99,24 @@ function cursorNow(fx) {
 function planCursor(fx, count) {
   return `${fx.serviceId}:${fx.eventSeq + count}`;
 }
+
+// The temporary folder of the fixture sits on a disk that other programs scan: a read, a listing or a rename can answer EPERM or EBUSY
+// for a moment, and the fixture then answered 500 to an action that was fine. The same few codes the service treats as passing (relay store),
+// tried again a few times at short distances; any other error, and the same error after the last try, is thrown as it was.
+async function passing(work) {
+  const codes = ["EPERM", "EBUSY", "EACCES"];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      if (!codes.includes(error?.code) || attempt >= 8) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+    }
+  }
+}
+function readFile(...args) { return passing(() => readFileOnce(...args)); }
+function readdir(...args) { return passing(() => readdirOnce(...args)); }
+function rename(...args) { return passing(() => renameOnce(...args)); }
 
 function enqueue(fx, task) {
   const run = fx.tail.then(task, task);
@@ -650,7 +670,7 @@ async function loadGroups(fx, issues) {
 
 function publicGroup(record, revision) {
   return { id: record.id, title: record.title, members: record.members, chatId: record.chatId, createdAt: record.createdAt, deleted: record.deleted, revision,
-    parentId: record.parentId ?? null, link: record.link ?? { kind: 'none' } };
+    parentId: record.parentId ?? null, link: record.link ?? { kind: 'none' }, ...(record.endedRoom === true ? { endedRoom: true } : {}), ...(typeof record.leaderId === 'string' && record.members.includes(record.leaderId) ? { leaderId: record.leaderId } : {}) };
 }
 
 function messageOrder(left, right) {
@@ -1082,8 +1102,20 @@ async function projection(fx) {
     fx.readWaits = (fx.readWaits ?? 0) + 1;
     await fx.readGate;
   }
-  if (!fx.cache) fx.cache = await buildProjection(fx);
+  if (!fx.cache) fx.cache = withoutDeleted(fx, await buildProjection(fx));
   return fx.cache;
+}
+
+// What `DELETE /units/:unitId/permanent` and `DELETE /groups/:groupId/permanent` took off this M1ND (package P4): the fixture keeps the ids and leaves them out of every list.
+function withoutDeleted(fx, snap) {
+  const gone = fx.gone;
+  if (!gone?.size) return snap;
+  const chatIds = new Set([...gone].filter((id) => !id.includes(":")));
+  snap.units = snap.units.filter((unit) => !gone.has(unit.id));
+  snap.groups = snap.groups.filter((group) => !gone.has(group.id));
+  snap.chats = snap.chats.filter((chat) => !chatIds.has(chat.id) && !(chat.kind === "direct" && chat.members.some((id) => gone.has(id))));
+  if (snap.sessions) snap.sessions = snap.sessions.filter((session) => !gone.has(session.unitId));
+  return snap;
 }
 
 function snapshotHash(items) {
@@ -1460,7 +1492,7 @@ function authorize(principal, route) {
   if (/^\/sessions\/:sessionId\/(work|transcript)$/.test(route.pattern) && principal.audience !== 'desktop') throw new HttpError(403, 'forbidden', 'Session work is private to the desktop.');
   if (route.pattern === '/sessions/:sessionId/checkout' && principal.audience !== 'desktop') throw new HttpError(403, 'forbidden', 'Session checkouts are private to the desktop.');
   if (route.pattern.startsWith('/additions') && principal.audience !== 'desktop') throw new HttpError(403, 'forbidden', 'Only the desktop may inspect additions.');
-  if (principal.audience !== "desktop" && ["/groups", "/groups/:groupId", "/changes/:changeId/undo", "/units/:unitId/alias", "/units/:unitId"].includes(route.pattern)) {
+  if (principal.audience !== "desktop" && ["/groups", "/groups/:groupId", "/changes/:changeId/undo", "/units/:unitId/alias", "/units/:unitId", "/units/:unitId/permanent", "/groups/:groupId/permanent"].includes(route.pattern)) {
     throw new HttpError(403, principal.audience === "phone" ? "phone_read_only" : "forbidden", "Only the desktop can manage groups and Undo.");
   }
   const names = [route.capability, ...(route.allow ?? [])].filter(Boolean);
@@ -1562,21 +1594,17 @@ function prepareHomeNetwork(fx, body, principal) {
   const duration = fx.scenario === "home-expiry" ? 1000 : HOME_MS;
   const openedAt = clock(fx).toISOString();
   const expiresAt = new Date(fx.nowMs + duration).toISOString();
-  const key = randomBytes(32).toString("base64url");
-  const code = homeCode();
   const port = fx.homeListener.port;
   const addresses = selected.map((address) => ({ origin: `http://${address}:${port}` }));
-  const links = selected.map((address) => `http://${address}:${port}/#home=${key}`);
   const home = { enabled: true, openedAt, expiresAt, addresses, remainingSeconds: Math.ceil(duration / 1000) };
   return {
     status: 201,
-    data: { ...home, key, shortCode: code, links, qrPayloads: links.slice() },
+    data: home,
     events: [{ name: "home.changed", global: true, data: { home, reason: replacing ? "replaced" : "opened" } }],
     apply() {
       revokeAudience(fx, "phone");
-      fx.home = { key, code, openedAt, expiresAt, addresses };
-      fx.homeFailures.clear();
-      fx.homeGrantFailures = [];
+      fx.home = { openedAt, expiresAt, addresses };
+      fx.phoneAsks.clear();
     },
   };
 }
@@ -1592,12 +1620,6 @@ function selectedHomeAddresses(input) {
     seen.add(address);
   }
   return input;
-}
-
-function homeCode() {
-  let code = "";
-  for (let index = 0; index < 6; index += 1) code += HOME_CODE_ALPHABET[randomInt(HOME_CODE_ALPHABET.length)];
-  return code;
 }
 
 async function prepareLayout(fx, body) {
@@ -2017,6 +2039,8 @@ function routeTable() {
     { pattern: "/units", GET: { query: ["q", "limit", "cursor", "project", "machine", "leadId", "status", "archived"] } },
     { pattern: "/units", POST: { capability: "unit.create", validate: validateUnit } },
     { pattern: "/units/:unitId", GET: { query: [] }, DELETE: { capability: "unit.create", validate: validateUnitRemoval } },
+    { pattern: "/units/:unitId/permanent", DELETE: { capability: "unit.create", validate: validatePermanent } },
+    { pattern: "/groups/:groupId/permanent", DELETE: { capability: "chat.manage", validate: validatePermanent } },
     { pattern: "/units/:unitId/lead", PUT: { capability: "unit.connect", validate: validateLead } },
     { pattern: "/units/:unitId/alias", PATCH: { capability: "unit.create", validate: validateAlias } },
     { pattern: "/units/:unitId/session", POST: { capability: "session.start", validate: validateSession, runtime: true } },
@@ -2058,8 +2082,11 @@ function routeTable() {
     { pattern: "/tasks/:taskId/undo", POST: { capability: "task.undo", validate: validateUndo } },
     { pattern: "/approvals/:approvalId/answer", POST: { capability: "approval.answer", validate: validateAnswer } },
     { pattern: "/units/:unitId/approval-grants/:grantId", DELETE: { capability: "grant.revoke", validate: validateRevoke } },
+    { pattern: "/units/:unitId/approval-grants/:grantId/restore", POST: { capability: "grant.revoke", validate: validateRevoke } },
     { pattern: "/grant-revocations/:requestId", GET: { query: [] } },
     { pattern: "/waiting", GET: { query: ["q", "limit", "cursor", "unitId", "kind"] } },
+    { pattern: "/asks", GET: { query: ["unitId"] } },
+    { pattern: "/ask-records", GET: { query: ["project", "unitId", "limit"] } },
     { pattern: "/settings", GET: { query: ["machine"] }, PATCH: { capability: "settings.write", validate: validateSettings } },
     { pattern: "/settings/agents", GET: { query: ["machine"] } },
     { pattern: "/settings/agents/scan", POST: { capability: "settings.write", validate: settingsOperationValidator("scan") } },
@@ -2073,7 +2100,6 @@ function routeTable() {
     { pattern: "/settings/content", GET: { query: [] }, PATCH: { capability: "settings.write", validate: validateContentSettings } },
     { pattern: "/settings/service", PATCH: { capability: "settings.write", validate: settingsOperationValidator("service") } },
     { pattern: "/settings/service/restart", POST: { capability: "settings.write", validate: settingsOperationValidator("restart") } },
-    { pattern: "/settings/home-network", POST: { capability: "home.manage", validate: validateHome, runtime: true } },
     { pattern: "/viewer", GET: { capability: "viewer.write", query: [] }, PATCH: { capability: "viewer.write", validate: validateViewer, runtime: true } },
     { pattern: "/editors/register", POST: { capability: "editor.write", validate: validateRegister } },
     { pattern: "/library/folders", GET: { query: ["q", "limit", "cursor", "project", "kind"] }, POST: { capability: "editor.write", validate: libraryValidator("create-folder") } },
@@ -2175,7 +2201,7 @@ function permissionGrantValidator(body) {
   requireObject(body, ["machine", "unitId", "client", "action", "expectedRevision"]);
   requireKeys(body, ["machine", "unitId", "client", "action", "expectedRevision"]);
   if (typeof body.machine !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.machine)) throw new HttpError(422, "invalid_body", "The machine is not valid.");
-  if (body.action !== "native.automatic" || !["claude", "cursor"].includes(body.client) || typeof body.unitId !== "string") throw new HttpError(422, "invalid_body", "Only automatic work for Claude Code or Cursor can be granted.");
+  if (body.action !== "native.ask-first" || !["claude", "codex", "cursor"].includes(body.client) || typeof body.unitId !== "string") throw new HttpError(422, "invalid_body", "Only automatic work for Claude Code or Cursor can be granted.");
   revisionField(body.expectedRevision);
   if (body.expectedRevision === null) throw new HttpError(422, "invalid_body", "An existing revision is required.");
 }
@@ -2193,7 +2219,8 @@ function settingsOperationValidator(operation) {
     const fields = operation === "find" ? ["machine", "client", "path"] : operation === "service" ? ["machine", "startWithWindows", "expectedRevision"] : ["machine"];
     requireObject(body, fields); requireKeys(body, fields);
     if (typeof body.machine !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.machine)) throw new HttpError(422, "invalid_body", "The machine is not valid.");
-    if (operation === "find" && (typeof body.path !== "string" || !isAbsolute(body.path) || !["claude", "codex", "cursor", "opencode", "copilot"].includes(body.client))) throw new HttpError(422, "invalid_path", "An installed known client path is required.");
+    // Lyra and Ollama are found by their own command, as the service does (engine/service/settings.mjs:656; prepareMachineSettings checks the file name against the id).
+    if (operation === "find" && (typeof body.path !== "string" || !isAbsolute(body.path) || !["claude", "codex", "cursor", "opencode", "copilot", "lyra", "ollama"].includes(body.client))) throw new HttpError(422, "invalid_path", "An installed known client path is required.");
     if (operation === "service") {
       revisionField(body.expectedRevision);
       if (typeof body.startWithWindows !== "boolean") throw new HttpError(422, "invalid_body", "Start with Windows must be boolean.");
@@ -2276,9 +2303,9 @@ async function preparePermissionGrant(fx, body) {
   const unit = snap.units.find(item => item.id === body.unitId);
   if (!unit) throw new HttpError(404, "unit_not_found", "The agent does not exist.");
   if (unit.runsIn?.client !== body.client) throw new HttpError(409, "scope_unresolved", "The agent does not run in that client.");
-  const present = report.agentPermissions.find(item => item.unitId === body.unitId && item.client === body.client && item.actions.includes("native.automatic"));
+  const present = report.agentPermissions.find(item => item.unitId === body.unitId && item.client === body.client && item.actions.includes("native.ask-first"));
   if (present) return { status: 200, data: { permission: present, revision: report.revision }, writes: [], events: [] };
-  const permission = { id: uuid(), machine: LOCAL_MACHINE, client: body.client, actions: ["native.automatic"], scope: "hivem1nd-started-sessions", unitId: body.unitId, grantedAt: clock(fx).toISOString(), grantedBy: "root:master" }; // Compatibility: existing permission grants retain their scope identity.
+  const permission = { id: uuid(), machine: LOCAL_MACHINE, client: body.client, actions: ["native.ask-first"], scope: "hivem1nd-started-sessions", unitId: body.unitId, grantedAt: clock(fx).toISOString(), grantedBy: "root:master" }; // Compatibility: existing permission grants retain their scope identity.
   const file = join(fx.local, "client-permissions.json"), before = await readOptional(file);
   const after = Buffer.from(stableJson({ permissions: [...report.agentPermissions, permission] }));
   const revision = sha256(Buffer.from(stableJson({ unitGrants: report.unitGrants, agentPermissions: [...report.agentPermissions, permission] })));
@@ -2382,14 +2409,6 @@ async function prepareClientReview(fx, operation, client, body) {
     events: [{ name: "machine.settings.changed", global: true, data: { machine: LOCAL_MACHINE, section: "agents", revision, reportedAt: clock(fx).toISOString() } }] };
 }
 
-function validateHome(body) {
-  requireObject(body, ["enabled", "addresses"]);
-  requireKeys(body, ["enabled"]);
-  if (typeof body.enabled !== "boolean") throw new HttpError(422, "invalid_body", "The request body is not valid.");
-  if (body.enabled === false && "addresses" in body) throw new HttpError(400, "unknown_field", "The request contains an unknown field.");
-  if (body.enabled === true && "addresses" in body && !Array.isArray(body.addresses)) throw new HttpError(422, "invalid_home_address", "The home address is not valid.");
-}
-
 function capabilityAllows(principal, route) {
   if (!route.capability) return principal.capabilities.includes("read");
   if (principal.capabilities.includes(route.capability)) return true;
@@ -2406,6 +2425,25 @@ async function handleRead(fx, principal, spec, params, query, requestId) {
   spec.principal = principal;
   const data = await readData(fx, snap, spec, params, query);
   return success(fx, present(principal, data), requestId, cursor);
+}
+
+// The service's one-at-a-time queue (queueAsks in the engine's asks module), kept here because the GUI fixture imports nothing from the engine.
+function fixtureAskQueue(items) {
+  const shapeOf = (item) => item.kind === "approval" ? "approve" : item.kind === "ask" ? item.shape : ({ review: "review", plan: "plan", join: "join", message: "type", question: "type" })[item.kind] ?? "approve";
+  const groups = new Map();
+  for (const item of items.filter((entry) => (entry.state ?? "pending") === "pending")) {
+    const key = item.unitId ?? `alone:${item.id}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  const queued = [], byUnit = {};
+  for (const [key, group] of groups) {
+    group.sort((left, right) => String(left.since ?? "").localeCompare(String(right.since ?? "")) || String(left.id).localeCompare(String(right.id)));
+    if (!key.startsWith("alone:")) byUnit[key] = group.length;
+    group.forEach((item, index) => queued.push({ ...item, shape: shapeOf(item), position: index + 1, count: group.length, behind: index ? 0 : group.length - 1, phone: ["review", "message", "question"].includes(item.kind) }));
+  }
+  queued.sort((left, right) => left.position - right.position || String(left.since ?? "").localeCompare(String(right.since ?? "")) || String(left.id).localeCompare(String(right.id)));
+  return { items: queued, total: queued.length, conversations: groups.size, byUnit };
 }
 
 async function readData(fx, snap, spec, params, query) {
@@ -2587,6 +2625,16 @@ async function readData(fx, snap, spec, params, query) {
     const task = snap.tasks.find((item) => item.id === params.taskId);
     if (!task) throw new HttpError(404, "task_not_found", "The task was not found.");
     return publicTask(task);
+  }
+  // B21a: the one queue of asks, built from the fixture's waiting items as the service builds it, and the record lines it keeps.
+  if (pattern === "/asks") {
+    const queued = fixtureAskQueue(snap.waiting);
+    const items = query.get("unitId") ? queued.items.filter((item) => item.unitId === query.get("unitId")) : queued.items;
+    return { ...queued, items, recent: [] };
+  }
+  if (pattern === "/ask-records") {
+    const items = (fx.askRecords ?? []).filter((item) => !query.get("unitId") || item.who === query.get("unitId"));
+    return { items, total: items.length };
   }
   if (pattern === "/waiting") {
     let items = snap.waiting;
@@ -2887,7 +2935,7 @@ async function serveStatic(fx, request, response, audience) {
   const url = new URL(request.url, audience.origin);
   let fileName = null;
   let viewer = null;
-  if (url.pathname === "/" || url.pathname === "/index.html") fileName = "index.html";
+  if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/phone") fileName = "index.html";
   const viewerMatch = /^\/gui\/([0-9a-f-]{36})\/?$/.exec(url.pathname);
   if (viewerMatch) {
     fileName = "index.html";
@@ -2906,12 +2954,15 @@ async function serveStatic(fx, request, response, audience) {
   try {
     bytes = await readFile(join(repoRoot, "gui", "app", fileName));
   } catch (error) {
-    if (error.code === "ENOENT") {
+    if (error.code !== "ENOENT") throw error;
+    if (fileName === "mark.svg") {
+      // The service embeds the same mark for both SVG names.
+      bytes = await readFile(join(repoRoot, "gui", "app", "favicon.svg"));
+    } else {
       response.writeHead(404, headers);
       response.end();
       return true;
     }
-    throw error;
   }
   response.writeHead(200, { ...headers, "Content-Type": contentType(fileName), "Content-Length": bytes.length });
   response.end(request.method === "HEAD" ? undefined : bytes);
@@ -2950,7 +3001,7 @@ async function handleApi(fx, request, response, audience) {
   const writing = !["GET", "HEAD"].includes(request.method);
   if (writing && origin !== audience.origin) throw new HttpError(403, "invalid_origin", "The request origin is required.");
   const apiPath = url.pathname.slice("/api/v1".length);
-  if (apiPath === "/auth/local" || apiPath === "/auth/home") {
+  if (apiPath === "/auth/local" || apiPath === "/auth/phone") {
     await handleAuth(fx, request, response, audience, apiPath, requestId);
     return;
   }
@@ -3005,7 +3056,7 @@ async function handleApi(fx, request, response, audience) {
     checkPreconditions: async (input) => checkMutation(fx, spec.pattern, matched.params, input),
     prepare: async (input, actor, operationId) => prepareMutation(fx, spec.pattern, matched.params, input, actor, operationId),
     runtime: Boolean(spec.runtime),
-    homeGrant: spec.pattern === "/settings/home-network" || spec.pattern === "/settings/agents/:client/preview",
+    homeGrant: spec.pattern === "/settings/agents/:client/preview",
     apply: spec.pattern === "/auth/logout" ? () => revokeViewer(fx, principal.viewerId) : undefined,
   };
   if (spec.pattern === "/auth/logout") {
@@ -3422,10 +3473,11 @@ async function prepareAlias(fx, unitId, body) {
 }
 
 function validateGroupPatch(body) {
-  requireObject(body, ["title", "members", "expectedRevision"]);
+  requireObject(body, ["title", "members", "leaderId", "expectedRevision"]);
   requireKeys(body, ["expectedRevision"]);
   revisionField(body.expectedRevision);
-  if (!("title" in body) && !("members" in body)) throw new HttpError(422, "invalid_body", "A group patch needs a title or members.");
+  if (!("title" in body) && !("members" in body) && !("leaderId" in body)) throw new HttpError(422, "invalid_body", "A group patch needs a title, members or a lead.");
+  if ("leaderId" in body && body.leaderId !== null && typeof body.leaderId !== "string") throw new HttpError(422, "invalid_leader", "The lead must be a member of the group.");
   if ("title" in body) groupTitle(body.title);
   if ("members" in body) validateGroupMembers(body.members);
 }
@@ -3435,6 +3487,44 @@ function validateGroupRemoval(body) {
   requireKeys(body, ["expectedRevision"]);
   revisionField(body.expectedRevision);
   if (body.confirmed !== true) throw new HttpError(422, "confirmation_required", "Deleting a group requires confirmation.");
+}
+
+function validatePermanent(body) {
+  requireObject(body, ["confirmed", "expectedRevision", "machine"]);
+  requireKeys(body, ["expectedRevision"]);
+  revisionField(body.expectedRevision);
+  if (body.confirmed !== true) throw new HttpError(422, "confirmation_required", "Deleting for good requires confirmation.");
+}
+
+// Delete for good (the engine's `delete.mjs`): the answer says `undoable: false`. The refusals are the engine's: 404, 422 for the master and for a linked project,
+// 409 revision_conflict (a group's revision is its chat's), session_running, unit_has_reports, cluster_has_children.
+async function preparePermanentUnit(fx, unitId, body) {
+  const snap = await projection(fx);
+  const unit = snap.units.find((item) => item.id === unitId);
+  if (!unit) throw new HttpError(404, "unit_not_found", "The unit does not exist.");
+  if (unitId === "root:master" || unit.role === "master") throw new HttpError(422, "invalid_unit", "Master cannot be deleted.");
+  if (unit.revision !== body.expectedRevision) throw new HttpError(409, "revision_conflict", "The unit changed.");
+  if (snap.sessions.some((session) => session.unitId === unitId && session.state !== "stopped")) throw new HttpError(409, "session_running", "A session of the unit is not stopped.");
+  if (snap.units.some((item) => !item.removed && item.leadId === unitId)) throw new HttpError(409, "unit_has_reports", "Connect the surviving reports to another lead first.");
+  const chats = snap.chats.filter((chat) => chat.kind === "direct" && chat.members.includes(unitId)).map((chat) => chat.id);
+  (fx.gone ??= new Set()).add(unitId);
+  invalidate(fx);
+  return { status: 200, data: { unitId, deleted: true, undoable: false, removed: { chats, files: chats.length + 1 } },
+    writes: [], events: [{ name: "view.changed", global: true, data: { collections: ["units", "groups", "chats", "mailboxes"] } }] };
+}
+
+async function preparePermanentGroup(fx, groupId, body) {
+  const snap = await projection(fx);
+  const group = snap.groups.find((item) => item.id === groupId);
+  if (!group) throw new HttpError(404, "group_not_found", "The group does not exist.");
+  const chat = snap.chats.find((item) => item.id === group.chatId);
+  if (!chat || chat.revision !== body.expectedRevision) throw new HttpError(409, "revision_conflict", "The chat of the group changed.");
+  if (group.link && group.link.kind && group.link.kind !== "none") throw new HttpError(422, "invalid_body", "A linked project is not deleted for good.");
+  if (snap.groups.some((item) => !item.deleted && item.parentId === groupId)) throw new HttpError(409, "cluster_has_children", "The group holds other groups.");
+  (fx.gone ??= new Set()).add(groupId);
+  invalidate(fx);
+  return { status: 200, data: { groupId, deleted: true, undoable: false, removed: { chats: [group.chatId], files: 2 } },
+    writes: [], events: [{ name: "view.changed", global: true, data: { collections: ["units", "groups", "chats", "mailboxes"] } }] };
 }
 
 function validateUnitRemoval(body) {
@@ -3556,7 +3646,12 @@ async function prepareGroup(fx, groupId, body, pending = []) {
     record = { format: "hivem1nd-group-v1", id, chatId: id, createdAt: clock(fx).toISOString(), deleted: false }; // Compatibility: stored schemas and wire contracts retain their existing identifiers.
     prepared = writeNewChat(fx, { id, title, members: ["root:master", ...members].sort(), kind: "group", pinned: false, listed: true });
   }
-  const next = { ...record, ...(body.link ? { format: 'hivem1nd-cluster-v1', link: body.link, parentId: body.parentId ?? null } : {}), title, members, deleted: body.confirmed === true, chatRevision: prepared.data.revision }; // Compatibility: stored schemas and wire contracts retain their existing identifiers.
+  // The lead of the group (P18, 7-3d): a member, or none; a member taken out takes it with it, as the service's group route does.
+  const leaderId = "leaderId" in body ? body.leaderId : record.leaderId ?? null;
+  if (leaderId !== null && !members.includes(leaderId)) { if ("leaderId" in body) throw new HttpError(422, "invalid_leader", "The lead must be a member of the group."); }
+  // A group a member taken out leaves with fewer than two agents has ended as a room (P18d), as the service's group route records it.
+  const endedRoom = "members" in body ? (members.length < 2 && (existing?.members.length ?? 0) >= 2 ? true : members.length >= 2 ? undefined : record.endedRoom) : record.endedRoom;
+  const next = { ...record, endedRoom, ...(leaderId !== null && members.includes(leaderId) ? { leaderId } : { leaderId: undefined }), ...(body.link ? { format: 'hivem1nd-cluster-v1', link: body.link, parentId: body.parentId ?? null } : {}), title, members, deleted: body.confirmed === true, chatRevision: prepared.data.revision }; // Compatibility: stored schemas and wire contracts retain their existing identifiers.
   const bytes = Buffer.from(stableJson(next));
   const group = publicGroup(next, sha256(bytes));
   prepared.writes.unshift(fixtureWrite(file, groupBefore, bytes));
@@ -3627,7 +3722,14 @@ async function prepareChat(fx, body, principal) {
     if (existing) return rewriteChat(fx, existing, { listed: true });
     return writeNewChat(fx, { id, title, members, kind, pinned: false, listed: true });
   }
-  return writeNewChat(fx, { id: uuid(), title, members, kind, pinned: false, listed: true });
+  // Two agents or more make a group with its record, as the service does (P18b): the lead is the one Overlord whose own lead is outside the group, else the first picked.
+  const made = writeNewChat(fx, { id: uuid(), title, members, kind, pinned: false, listed: true });
+  const chat = made.data, chosen = selected.map((id) => snap.units.find((unit) => unit.id === id));
+  const overlords = chosen.filter((unit) => unit.role === "overlord" && !selected.includes(unit.leadId));
+  const record = { format: "hivem1nd-cluster-v1", id: chat.id, title, members: [...selected].sort(), parentId: null, link: { kind: "none" }, chatId: chat.id, deleted: false, createdAt: chat.createdAt, chatRevision: chat.revision, leaderId: overlords.length === 1 ? overlords[0].id : selected[0] }; // Compatibility: stored schemas and wire contracts retain their existing identifiers.
+  const bytes = Buffer.from(stableJson(record));
+  const group = publicGroup(record, sha256(bytes));
+  return { ...made, writes: [fixtureWrite(join(fx.tree.user, "gui", "groups", `${chat.id}.json`), null, bytes), ...made.writes], events: [{ name: "group.changed", chatId: chat.id, data: { group } }, ...made.events] };
 }
 
 async function prepareChatPatch(fx, chatId, body) {
@@ -4865,7 +4967,26 @@ async function prepareRevoke(fx, params, body) {
   const requestId = uuid();
   const record = { requestId, unitId: unit.id, grantId: grant.id, state: "pending", revision: unit.revision };
   fx.revocations.set(requestId, record);
+  (fx.revokedGrants ??= new Map()).set(`${unit.id}:${grant.id}`, { grant, restored: false });
   return { status: 202, data: record, writes: [], events: [] };
+}
+
+// B21c: Undo of Take back gives the same permission back under a new id.
+async function prepareRestore(fx, params, body) {
+  const ended = fx.revokedGrants?.get(`${params.unitId}:${params.grantId}`);
+  if (!ended) throw new HttpError(404, "grant_not_found", "No taken-back permission has this id.");
+  if (ended.restored) throw new HttpError(409, "grant_restored", "The permission was already given back.");
+  const snap = await projection(fx);
+  const unit = snap.units.find((item) => item.id === params.unitId), file = snap.files.units.get(params.unitId);
+  if (!unit || !file) throw new HttpError(404, "unit_not_found", "The unit was not found.");
+  if (unit.revision !== body.expectedRevision) throw new HttpError(409, "revision_conflict", "The unit was changed elsewhere.");
+  const before = await readFile(file), text = before.toString("utf8");
+  const match = text.match(/^approvals: (\[.*\])$/m);
+  const id = uuid(), grants = [...(match ? JSON.parse(match[1]) : []).filter((item) => item.id !== params.grantId), { ...ended.grant, id }];
+  const after = Buffer.from(match ? text.replace(match[0], `approvals: ${JSON.stringify(grants)}`) : text.replace(/\r?\n\r?\n/, `\napprovals: ${JSON.stringify(grants)}\n\n`));
+  return { status: 200, data: { unitId: unit.id, grantId: id, restoredFrom: params.grantId, state: "granted", revision: sha256(after) }, writes: [fixtureWrite(file, before, after)],
+    events: [{ name: "approval.grant.changed", global: true, unitId: unit.id, data: { unitId: unit.id, grantId: id, operation: "granted", revision: sha256(after) } }],
+    apply() { ended.restored = true; } };
 }
 
 async function prepareTaskStatus(fx, taskId, body, principal) {
@@ -5321,6 +5442,8 @@ async function prepareMutation(fx, pattern, params, body, principal, operationId
   if (pattern === "/editors/:resourceId/move") return prepareFixtureEditorLibrary(fx, "move", params.resourceId, body);
   if (pattern === "/editors/:resourceId") return prepareFixtureEditorLibrary(fx, "delete", params.resourceId, body);
   if (pattern === "/units/:unitId") return prepareUnitRemoval(fx, params.unitId, body);
+  if (pattern === "/units/:unitId/permanent") return preparePermanentUnit(fx, params.unitId, body);
+  if (pattern === "/groups/:groupId/permanent") return preparePermanentGroup(fx, params.groupId, body);
   if (pattern === '/clusters') return prepareGroup(fx, null, { title: body.title, parentId: body.parentId, link: body.link, members: [] });
   if (pattern === '/clusters/:clusterId/agents') return prepareClusterAgent(fx, params.clusterId, body);
   if (pattern === '/clusters/:clusterId') return prepareGroup(fx, params.clusterId, body);
@@ -5342,6 +5465,7 @@ async function prepareMutation(fx, pattern, params, body, principal, operationId
   if (pattern === "/sessions/:sessionId/stop-step") return { status: 200, data: { sessionId: params.sessionId, acknowledged: true, idle: fx.stepIdle === true }, writes: [], events: [], apply() { (fx.stepStops ??= []).push(params.sessionId); } };
   if (pattern === "/approvals/:approvalId/answer") return prepareAnswer(fx, params.approvalId, body);
   if (pattern === "/units/:unitId/approval-grants/:grantId") return prepareRevoke(fx, params, body);
+  if (pattern === "/units/:unitId/approval-grants/:grantId/restore") return prepareRestore(fx, params, body);
   if (pattern === "/tasks/:taskId/status") return prepareTaskStatus(fx, params.taskId, body, principal);
   if (pattern === "/tasks/:taskId/undo") return prepareUndo(fx, params.taskId, body);
   if (pattern === "/editors/:resourceId/comments") return prepareComment(fx, params.resourceId, body, principal);
@@ -5368,7 +5492,6 @@ async function prepareMutation(fx, pattern, params, body, principal, operationId
   if (pattern === "/chats/:chatId") return prepareChatPatch(fx, params.chatId, body);
   if (pattern === "/layout") return prepareLayout(fx, body);
   if (pattern === "/settings") return prepareSettings(fx, body);
-  if (pattern === "/settings/home-network") return prepareHomeNetwork(fx, body, principal);
   if (pattern === "/chats/:chatId/messages") return prepareChatPost(fx, body, principal, params.chatId, operationId);
   if (pattern === "/chats/:chatId/read") return prepareChatRead(fx, body, principal, params.chatId);
   if (pattern === "/mailboxes/:unitId/read") return prepareMailboxRead(fx, body, params.unitId);
@@ -5433,58 +5556,36 @@ async function handleAuth(fx, request, response, audience, path, requestId) {
     }, requestId, cursorNow(fx)));
     return;
   }
-  if (audience.kind !== "home") throw new HttpError(403, "forbidden", "Home exchange is only available on the home listener.");
-  const keys = Object.keys(body);
-  if (!(keys.length === 1 && (keys[0] === "key" || keys[0] === "code"))) throw new HttpError(422, "invalid_body", "A home key or code is required.");
-  if (!fx.home || fx.nowMs >= Date.parse(fx.home.expiresAt)) throw new HttpError(410, "home_expired", "Home access has expired.");
-  const presented = String(body.key ?? body.code ?? "");
-  const expected = body.key ? fx.home.key : fx.home.code;
-  const normalized = body.code ? presented.toUpperCase() : presented;
-  const peer = request.socket.remoteAddress;
-  fx.home.pairing ??= new Map();
-  let attempts = fx.home.pairing.get(peer) ?? { failures: 0, lockedUntil: null };
-  if (attempts.lockedUntil && fx.nowMs < Date.parse(attempts.lockedUntil)) throw fixturePairingLocked(fx, attempts.lockedUntil);
-  if (attempts.lockedUntil) attempts = { failures: 0, lockedUntil: null };
-  fx.home.pairing.set(peer, attempts);
-  if (!safeEqual(normalized, expected)) {
-    noteHomeFailure(fx, peer);
-    if (Object.hasOwn(body, 'code')) {
-      attempts.failures += 1;
-      if (attempts.failures === 5) {
-        attempts.lockedUntil = new Date(fx.nowMs + 600000).toISOString();
-        throw fixturePairingLocked(fx, attempts.lockedUntil);
-      }
-      throw new HttpError(401, 'invalid_home_key', 'The home code does not match.', { triesLeft: 5 - attempts.failures });
-    }
-    throw new HttpError(401, "invalid_home_key", "The home key is not valid.");
+  if (audience.kind !== "home") throw new HttpError(403, "forbidden", "A phone asks to connect only on the home network.");
+  if (!body || typeof body !== "object" || Object.keys(body).some((key) => !["action", "id", "poll"].includes(key))) throw new HttpError(422, "invalid_body", "A phone asks, polls or cancels.");
+  if (body.action === "ask") {
+    if (!fx.home || fx.nowMs >= Date.parse(fx.home.expiresAt)) throw new HttpError(409, "pairing_closed", "Adding a phone is not open on the computer.");
+    const id = randomBytes(12).toString("base64url");
+    const ask = { id, poll: randomBytes(24).toString("base64url"), verification: FIXTURE_PHONE_CODE, state: fx.holdPhones ? "pending" : "approved", handed: false,
+      expiresAt: new Date(Math.min(fx.nowMs + 600000, Date.parse(fx.home.expiresAt))).toISOString() };
+    fx.phoneAsks.set(id, ask);
+    sendJson(response, 201, success(fx, { id, poll: ask.poll, verification: ask.verification, expiresAt: ask.expiresAt, host: LOCAL_MACHINE }, requestId, cursorNow(fx)));
+    return;
   }
-  attempts.failures = 0;
+  const ask = typeof body.id === "string" ? fx.phoneAsks.get(body.id) : undefined;
+  if (!ask) throw new HttpError(404, "pairing_unknown", "The phone request is not known.");
+  if (typeof body.poll !== "string" || !safeEqual(body.poll, ask.poll)) throw new HttpError(401, "pairing_refused", "The phone request was refused.");
+  if (body.action === "cancel") {
+    if (ask.state === "pending") ask.state = "cancelled";
+    sendJson(response, 200, success(fx, { state: ask.state, expiresAt: ask.expiresAt }, requestId, cursorNow(fx)));
+    return;
+  }
+  if (body.action !== "poll") throw new HttpError(422, "invalid_body", "A phone asks, polls or cancels.");
+  if (ask.state !== "approved" || ask.handed) {
+    sendJson(response, 200, success(fx, { state: ask.state, expiresAt: ask.expiresAt }, requestId, cursorNow(fx)));
+    return;
+  }
+  if (!fx.home || fx.nowMs >= Date.parse(fx.home.expiresAt)) throw new HttpError(409, "home_closed", "Home access is not open.");
+  ask.handed = true;
   const viewer = createViewer(fx, { embedded: false, hostOrigin: null, look: null, language: null, audience: "phone", expiresAt: fx.home.expiresAt });
   sendJson(response, 200, success(fx, {
-    token: viewer.token, audience: "phone", expiresAt: fx.home.expiresAt, capabilities: viewer.capabilities,
+    state: "approved", token: viewer.token, audience: "phone", expiresAt: fx.home.expiresAt, capabilities: viewer.capabilities,
   }, requestId, cursorNow(fx)));
-}
-
-function fixturePairingLocked(fx, lockedUntil) {
-  const error = new HttpError(429, 'pairing_locked', 'Pairing is locked for 10 minutes.', { triesLeft: 0, lockedUntil }, lockedUntil);
-  error.retryAfter = Math.ceil((Date.parse(lockedUntil) - fx.nowMs) / 1000);
-  return error;
-}
-
-function noteHomeFailure(fx, remote) {
-  const now = fx.nowMs;
-  const bucket = fx.homeFailures.get(remote) ?? [];
-  const recent = bucket.filter((at) => now - at < 60_000);
-  recent.push(now);
-  fx.homeFailures.set(remote, recent);
-  const grantFailures = (fx.homeGrantFailures ?? []).filter((at) => now - at < 60_000);
-  grantFailures.push(now);
-  fx.homeGrantFailures = grantFailures;
-  if (recent.length > 5 || grantFailures.length > 30) {
-    const error = new HttpError(429, "auth_rate_limited", "Too many home attempts.", {}, new Date(now + 60_000).toISOString());
-    error.retryAfter = 60;
-    throw error;
-  }
 }
 
 function createViewer(fx, input) {
@@ -5623,8 +5724,6 @@ async function writeBootstrap(fx) {
 function openHome(fx) {
   const duration = fx.scenario === "home-expiry" ? 1000 : HOME_MS;
   fx.home = {
-    key: FIXTURE_HOME_KEY,
-    code: FIXTURE_HOME_CODE,
     openedAt: clock(fx).toISOString(),
     expiresAt: new Date(fx.nowMs + duration).toISOString(),
     addresses: [{ origin: fx.homeListener.origin }],
@@ -5645,7 +5744,7 @@ async function boot(fx, { seedHome = false } = {}) {
 }
 
 // Final acceptance uses production HTTP/persistence; the older transport fixture stays isolated.
-export async function createFinalCoreFixture({ language = "en", look = "modern", prepare = null }, { makeCoreFixture, dispose, composeCore, createStore, createNativeAdapter }) {
+export async function createFinalCoreFixture({ language = "en", look = "modern", prepare = null }, { makeCoreFixture, dispose, composeCore, createStore, createProjectionCache, createNativeAdapter }) {
   const fixture = await makeCoreFixture();
   let core, token, closed = false, adapters;
   const launches = [];
@@ -5698,6 +5797,8 @@ export async function createFinalCoreFixture({ language = "en", look = "modern",
       return create(input);
     };
     adapters = { codex: adapter, ...(prepared.adapters ?? {}) };
+    // The running service keeps a projection cache on its store (service.mjs createRuntimeStore); the scenes run the same path.
+    fixture.store.projectionCache = createProjectionCache();
     core = await composeCore({ store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now,
       homeDir: fixture.home, env: fixture.env, probeAgents: async () => ({}),
       gitRunner: repositories.gitRunner, ...prepared, adapters });
@@ -5745,7 +5846,8 @@ export async function createGuiFixture(options = {}) {
     viewers: new Map(),
     streams: new Set(),
     memoryReceipts: new Map(),
-    homeFailures: new Map(),
+    phoneAsks: new Map(),
+    holdPhones: false,
     home: null,
     fault: null,
     noticeFailure: null,
@@ -5772,12 +5874,37 @@ export async function createGuiFixture(options = {}) {
   const api = {
     get origin() { return fx.desktop.origin; },
     get desktopUrl() { return fx.primary.url; },
-    get phoneUrl() { return `${fx.homeListener.origin}/#home=${FIXTURE_HOME_KEY}`; },
+    // The address Add a phone shows: the phone asks there and opens once the computer approves (the fixture approves at once).
+    get phoneUrl() { return `${fx.homeListener.origin}/phone`; },
     get headers() { return { Authorization: `Bearer ${fx.primary.token}`, Origin: fx.desktop.origin }; },
     get root() { return tree.root; },
     control: {
       emit(name, data, source) {
         return enqueue(fx, async () => publish(fx, [{ name, data, source: source ?? serviceSource(), global: true }], fx.primary));
+      },
+      // Home access is opened and closed by the service itself (Add a phone, B21e); no route opens it. Tests that need a fresh
+      // grant ask the fixture for one, as the service's openHome and closeHome do.
+      openHome(addresses) {
+        return enqueue(fx, async () => {
+          const prepared = prepareHomeNetwork(fx, addresses ? { enabled: true, addresses } : { enabled: true }, fx.primary);
+          prepared.apply();
+          publish(fx, prepared.events, fx.primary);
+          return { status: prepared.status, data: prepared.data };
+        });
+      },
+      // A phone that asks waits until the test approves it, as the person does on the computer beside the same code.
+      holdPhones() { fx.holdPhones = true; },
+      approvePhones() {
+        for (const ask of fx.phoneAsks.values()) if (ask.state === "pending") ask.state = "approved";
+        fx.holdPhones = false;
+      },
+      closeHome() {
+        return enqueue(fx, async () => {
+          const prepared = prepareHomeNetwork(fx, { enabled: false }, fx.primary);
+          prepared.apply();
+          publish(fx, prepared.events, fx.primary);
+          return { status: prepared.status, data: prepared.data };
+        });
       },
       holdReads() {
         if (fx.readGate) return;
@@ -5823,6 +5950,8 @@ export async function createGuiFixture(options = {}) {
         });
       },
       setFault(fault) { fx.fault = fault; },
+      // B21c: ends every open event stream, as when the service stops after the app opened.
+      dropStreams() { for (const stream of [...fx.streams]) { stream.closed = true; fx.streams.delete(stream); try { stream.response.destroy(); } catch { /* already closed */ } } },
       setNoticeFailure(unitId) { fx.noticeFailure = unitId; },
       acknowledgeChat(chatId, messageId, unitId, { state = "submitted", read = false } = {}) {
         return enqueue(fx, async () => {

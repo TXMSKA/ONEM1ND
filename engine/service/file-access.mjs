@@ -1,3 +1,4 @@
+import { retryDurableOperation, durableFileFailure, readDurableFile, readRequiredDurableFile, writeDurableFile } from '../relan/durable-files.mjs';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -8,79 +9,184 @@ import { directoryIdentity, pathKey, readRepositoryIdentity } from './cluster-gi
 import { withinClusterRoot } from './cluster-policy.mjs';
 import { assertNoLinks } from './paths.mjs';
 import { atomicWrite, withLocks } from './store.mjs';
-import { protectLocalFile, verifyLocalPermissions } from './security.mjs';
+import { protectLocalFile } from './security.mjs';
 import { additionsForUnit } from './additions.mjs';
 import { gitRead } from './cluster-git.mjs';
-import { readApproval, requestApproval } from './approvals.mjs';
+import { cancelApproval, readApproval, requestApproval } from './approvals.mjs';
+import { NATIVE_APPROVED } from './native-permission.mjs';
 import { classifyApprovalAction, ownsSessionExecution } from './adapters.mjs';
 import { readUnitState, stateHeader } from './state.mjs';
+import { isCopyRoot } from './work-copies.mjs';
 
 import { FILE_DISPLAY_MAX as NATIVE_DISPLAY_MAX } from './approvals.mjs';
+import { COMMAND_MAX, commandParts, riskyCommand } from './command-risk.mjs';
+import { runsRelay } from './native-launch.mjs';
 
 function fail(code, message) { throw new CoreError(409, code, message); }
 function freeze(value) { for (const child of Object.values(value)) if (child && typeof child === 'object') freeze(child); return Object.freeze(value); }
 
+// What an agent writes here can give it more than its folders: hooks and settings of Git and of the agent programs.
+const GUARDED = new Set(['.git', '.claude', '.codex', '.cursor', '.mcp.json', '.claude.json']);
+export const guardedPath = file => String(file).split(/[\\/]/).some(part => GUARDED.has(part.toLowerCase()));
+export { riskyCommand };
+
+// A folder that is itself a worktree under .claude is judged by what lies below it.
+const worktree = root => /[\\/]\.claude[\\/]worktrees[\\/]/i.test(root.realPath);
+function guardedIn(file, roots) {
+  const root = roots.find(item => worktree(item) && withinClusterRoot(item.realPath, file, process.platform));
+  return guardedPath(root ? path.relative(root.realPath, file) : file);
+}
+function belowWorktrees(command, roots) {
+  return roots.filter(worktree).reduce((text, root) => [root.realPath, root.realPath.replaceAll('\\', '/')].reduce((value, form) => value.split(form).join('.'), text), command);
+}
+
+async function callsRelay(operation) {
+  for (const part of commandParts(operation.command).slice(0, 64)) {
+    if (await runsRelay(part.words, { env: process.env, cwd: path.resolve(operation.cwd, part.folder) })) return true;
+  }
+  return false;
+}
+
+// Keys and sign-ins the programs keep in their own folders.
+const CREDENTIAL = /^(?:\.credentials(?:\..*)?|credentials(?:\..*)?|\.claude\.json(?:\..*)?|auth\.json|\.netrc|\.env(?:\..*)?|.*\.(?:key|pem|p12|pfx))$/i;
+
+// A sample of a settings file, and a key a plugin ships for its own tests, are no credentials.
+function credential(name, parts) {
+  if (!CREDENTIAL.test(name)) return false;
+  if (/\.(?:example|sample)$/i.test(name) || /^\.env\.(?:example|sample|template)$/i.test(name)) return false;
+  return !(/\.(?:key|pem)$/i.test(name) && ['plugins', 'skills'].includes(parts?.[0]) && parts.slice(1, -1).some(part => /^(?:tests?|__tests__|fixtures?|testdata)$/i.test(part)));
+}
+
+// What the program keeps in its own folder: a credential file is never opened (false); its plugins, skills and the results
+// of this conversation's tools are read without a card (true); anything else is judged like any path (null).
+export async function programFiles(boundary, paths, reading, scope) {
+  const homes = boundary.programHomes ?? [];
+  if (!homes.length) return null;
+  let mine = Boolean(reading) && reading.escalation !== true;
+  for (const candidate of paths) {
+    const file = path.resolve(candidate);
+    const found = homes.find(item => withinClusterRoot(item.home, file, process.platform));
+    const beside = homes.some(item => item.person && /^\.claude\.json(?:\..*)?$/i.test(path.basename(file)) && path.dirname(file).toLowerCase() === path.resolve(item.person).toLowerCase());
+    const parts = found ? path.relative(found.home, file).split(path.sep) : null;
+    if ((found || beside) && credential(path.basename(file), parts)) return false;
+    if (!found) { mine = false; continue; }
+    const kept = found.client === 'claude' && (['plugins', 'skills'].includes(parts[0]) || parts[0] === 'projects' && parts[2] === scope.nativeSessionId && parts[3] === 'tool-results')
+      || found.client === 'codex' && parts[0] === 'skills';
+    // A link would lead somewhere else, so the path has to be the real one.
+    mine &&= kept && (await verifiedFilePath(file).then(() => true, () => false));
+  }
+  return mine && paths.length ? true : null;
+}
+
+// Git by its own name, which a confined client keeps to the broker.
+function gitCommand(command) {
+  const executable = command.match(/^\s*(?:"([^"]+)"|'([^']+)'|(\S+))/);
+  if (executable && /^git(?:\.exe|\.cmd|\.bat)?$/i.test(path.win32.basename((executable[1] ?? executable[2] ?? executable[3]).replaceAll('/', '\\')))) return true;
+  try { return Boolean(classifyApprovalAction('process.run', { command }).gitAction); } catch { return false; }
+}
+
+// What an agent may do (D2, D17). Inside its folders it reads, writes and runs without asking; outside them, in the M1ND or
+// with Git it asks, and with "Ask first" it asks before every change and command. The service's own records and the
+// internals of Git are never opened. The question waits until the person answers it.
 export async function requestNativeOperation(context, operation, boundary) {
   operation = Object.fromEntries(Object.entries(operation).filter(([, value]) => value !== undefined));
   const scope = await verifiedSessionScope(context);
   if (boundary?.verified !== true || typeof boundary.authorize !== 'function' || operation.nativeSessionId !== scope.nativeSessionId) return false;
+  // What is no file or command to judge (a tool of the person's servers, an address of this computer, a request of Codex
+  // that names nothing) asks when it leaves the folders, and with "Ask first".
+  if (operation.kind === 'tool') {
+    if (typeof operation.display !== 'string' || !operation.display || operation.display.length > NATIVE_DISPLAY_MAX) return false;
+    if (operation.escalation !== true && !await asksFirst(context, scope)) return true;
+    const pattern = { resource: scope.id, path: scope.launchCwd, operation: 'write', snapshot: hashBytes(Buffer.from(canonicalJson({ operation }))) };
+    const pending = await requestApproval(context, { action: 'file.write', pattern, display: operation.display, alwaysAllowed: false, operationId: String(operation.id) });
+    const approval = await answeredCard(context, boundary, pending.approval.id);
+    if (!approval) return false;
+    await verifiedSessionScope(context);
+    const result = await boundary.authorize({ scopeId: scope.id, sessionId: scope.sessionId, operation, paths: [], approvalId: approval.id, once: true });
+    return result?.authorized === true;
+  }
+  const reading = operation.kind === 'read';
+  let risky = false;
   if (operation.kind === 'process') {
     if (typeof operation.command !== 'string' || typeof operation.cwd !== 'string') return false;
-    const executable = operation.command.match(/^\s*(?:"([^"]+)"|'([^']+)'|(\S+))/);
-    if (executable && /^git(?:\.exe|\.cmd|\.bat)?$/i.test(path.win32.basename((executable[1] ?? executable[2] ?? executable[3]).replaceAll('/', '\\')))) return false;
-    // Unclassifiable shells still run inside the verified sandbox; Git remains broker-only there.
-    try { if (classifyApprovalAction('process.run', { command: operation.command }).gitAction) return false; } catch { /* Native sandbox must confine indirect writes and Git. */ }
-  } else if (operation.kind !== 'write' || !Array.isArray(operation.paths) || !operation.paths.length || operation.paths.length > 256) return false;
-  const paths = operation.kind === 'process' ? [operation.cwd] : operation.paths;
+    // A confined client keeps Git to the broker: its sandbox cannot be widened by an answer.
+    if (boundary.confined !== false && (operation.command.length > COMMAND_MAX || gitCommand(operation.command))) return false;
+    // The Relay run from a shell acts in the M1ND: by name, PATH, link or a script that calls it, it asks.
+    risky = riskyCommand(belowWorktrees(operation.command, scope.writeRoots)) || await callsRelay(operation);
+    if (operation.paths !== undefined && (!Array.isArray(operation.paths) || operation.paths.length > 255)) return false;
+  } else if (!['write', 'read'].includes(operation.kind) || !Array.isArray(operation.paths) || !operation.paths.length || operation.paths.length > 256) return false;
+  // A command is judged where it runs and by every file the call itself names.
+  const paths = operation.kind === 'process' ? [operation.cwd, ...operation.paths ?? []] : operation.paths;
   const verified = [];
+  let mind = false, guarded = false;
+  const own = await programFiles(boundary, paths, reading ? operation : null, scope);
+  if (own !== null) return own;
+  // An agent with no folder starts in one of its own inside the service's data: what it does there is asked, and the rest of
+  // that data stays closed.
+  const work = !scope.writeRoots.length && path.basename(scope.launchCwd ?? '') === 'work' ? scope.launchCwd : null;
   for (const candidate of paths) {
     const target = await verifiedFilePath(candidate);
-    if (withinClusterRoot(context.paths.mind, target.path, process.platform) || withinClusterRoot(context.paths.localDirectory, target.path, process.platform)
-      || target.path.split(path.sep).some(part => part.toLowerCase() === '.git')
-      || scope.writeRoots.some(root => root.gitCommonDir && withinClusterRoot(root.gitCommonDir, target.path, process.platform))) return false;
+    if (withinClusterRoot(context.paths.localDirectory, target.path, process.platform) && !(work && withinClusterRoot(work, target.path, process.platform))) return false;
+    guarded ||= !reading && (guardedIn(target.path, scope.writeRoots) || scope.writeRoots.some(root => root.gitCommonDir && withinClusterRoot(root.gitCommonDir, target.path, process.platform)));
+    mind ||= withinClusterRoot(context.paths.mind, target.path, process.platform);
     verified.push({ path: target.path, identity: target.identity, ancestor: target.ancestor,
       modified: String(target.state.mtimeNs), changed: String(target.state.ctimeNs), exists: target.exists });
   }
-  // Only a current scoped grant removes the question; a revoked grant or an outside path asks again.
-  const automatic = boundary.mode === 'automatic'
-    && verified.every(item => scope.writeRoots.some(root => withinClusterRoot(root.realPath, item.path, process.platform)))
-    && (await import('./settings.mjs').then(module => module.readAgentPermissions(context))).some(permission => permission.unitId === scope.unitId
-      && permission.client === scope.client && permission.machine === scope.machine && permission.actions.includes('native.automatic'));
-  if (automatic) {
+  const inside = verified.every(item => scope.writeRoots.some(root => withinClusterRoot(root.realPath, item.path, process.platform)));
+  // "Ask first" is read at each operation, so turning it on or off reaches a session that is already running.
+  const askFirst = !reading && await asksFirst(context, scope);
+  if (inside && !mind && !risky && !guarded && !askFirst && operation.escalation !== true) {
+    if (reading) return true;
     const result = await boundary.authorize({ scopeId: scope.id, sessionId: scope.sessionId, operation,
       paths: verified.map(item => item.path), approvalId: null, automatic: true, once: true });
     return result?.authorized === true;
   }
-  const pattern = { resource: scope.id, path: verified[0].path, operation: 'write',
+  const pattern = { resource: scope.id, path: verified[0].path, operation: reading ? 'read' : 'write',
     snapshot: hashBytes(Buffer.from(canonicalJson({ operation, verified }))) };
   // The person approves what they can read: the exact command, or every exact path. What cannot be shown whole is refused.
-  const display = operation.kind === 'process' ? `Run this exact command in ${verified[0].path}: ${operation.command}`
-    : `Change these exact files: ${verified.map(item => item.path).join(' | ')}`;
+  const named = operation.kind === 'process' ? [...new Set(verified.slice(1).map(item => item.path))].filter(item => item !== verified[0].path) : [];
+  const display = operation.kind === 'process' ? `Run this exact command in ${verified[0].path}: ${operation.command}${named.length ? ` | Files named: ${named.join(' | ')}` : ''}`
+    : `${reading ? 'Read' : 'Change'} these exact files: ${verified.map(item => item.path).join(' | ')}`;
   if (display.length > NATIVE_DISPLAY_MAX) return false;
   const pending = await requestApproval(context, { action: 'file.write', pattern, display, alwaysAllowed: false, operationId: String(operation.id) });
-  const deadline = Date.now() + Math.min(120000, context.nativeApprovalTimeoutMs ?? 120000);
+  const approval = await answeredCard(context, boundary, pending.approval.id);
+  if (!approval) return false;
+  await verifiedSessionScope(context);
+  for (const previous of verified) {
+    const current = await verifiedFilePath(previous.path);
+    if (current.identity !== previous.identity || current.ancestor !== previous.ancestor
+      || String(current.state.mtimeNs) !== previous.modified || String(current.state.ctimeNs) !== previous.changed || current.exists !== previous.exists) return false;
+  }
+  if (reading) return true;
+  const result = await boundary.authorize({ scopeId: scope.id, sessionId: scope.sessionId, operation,
+    paths: verified.map(item => item.path), approvalId: approval.id, once: true });
+  return result?.authorized === true;
+}
+
+// The turn stays paused on the card; only a bound set by the caller ends the wait without an answer. The approved card,
+// or null.
+async function answeredCard(context, boundary, id) {
+  const deadline = context.nativeApprovalTimeoutMs ? Date.now() + context.nativeApprovalTimeoutMs : Infinity;
   for (;;) {
-    if (boundary.signal?.aborted || Date.now() >= deadline) return false;
-    const approval = await readApproval(context, pending.approval.id);
-    if (Date.parse(approval.expiresAt) <= context.now()) return false;
-    if (approval.state !== 'pending' && approval.state !== 'answering') {
-      if (approval.state !== 'approved') return false;
-      await verifiedSessionScope(context);
-      for (const previous of verified) {
-        const current = await verifiedFilePath(previous.path);
-        if (current.identity !== previous.identity || current.ancestor !== previous.ancestor
-          || String(current.state.mtimeNs) !== previous.modified || String(current.state.ctimeNs) !== previous.changed || current.exists !== previous.exists) return false;
-      }
-      const result = await boundary.authorize({ scopeId: scope.id, sessionId: scope.sessionId, operation,
-        paths: verified.map(item => item.path), approvalId: approval.id, once: true });
-      return result?.authorized === true;
+    if (boundary.signal?.aborted || Date.now() >= deadline) {
+      // The turn that asked is gone or stopped: its card goes with it.
+      await cancelApproval(context, id).catch(() => {});
+      return null;
     }
+    const approval = await readApproval(context, id);
+    if (Date.parse(approval.expiresAt) <= context.now()) return null;
+    if (approval.state !== 'pending' && approval.state !== 'answering') return approval.state === 'approved' ? approval : null;
     await new Promise(resolve => {
       const finish = () => { clearTimeout(timer); boundary.signal?.removeEventListener('abort', finish); resolve(); };
       const timer = setTimeout(finish, 50); boundary.signal?.addEventListener('abort', finish, { once: true });
     });
   }
 }
+async function asksFirst(context, scope) {
+  return (await import('./settings.mjs').then(module => module.readAgentPermissions(context))).some(permission => permission.unitId === scope.unitId
+    && permission.client === scope.client && permission.machine === scope.machine && permission.actions.includes('native.ask-first'));
+}
+
 function scopePath(context, sessionId) {
   if (!isUuid(sessionId)) fail('scope_unavailable', 'The session scope is unavailable.');
   return path.join(context.paths.localDirectory, 'sessions', sessionId, 'scope.json');
@@ -97,12 +203,14 @@ export async function prepareLaunchScope(context, request) {
   const directory = path.dirname(scopePath(context, request.id));
   await assertNoLinks(directory);
   await mkdir(directory, { recursive: true });
-  await protectLocalFile(directory, { store: context.store });
+  await retryDurableOperation(() => protectLocalFile(directory, { store: context.store }));
   const additions = await additionsForUnit(context, request.unitId);
   const repository = cluster?.link.kind === 'repository' ? await readRepositoryIdentity(mapping.localPath, context.settingsOwner ?? context) : null;
   if (repository && repository.id !== mapping.repositoryId) fail('scope_unavailable', 'The repository changed identity.');
   const permissions = repository ? (await import('./settings.mjs').then(module => module.readAgentPermissions(context))).filter(item => item.client === request.client) : [];
-  const launchCwd = mapping?.localPath ?? directory;
+  // With no folder the agent starts in a folder of its own, apart from the file that holds the session's authority.
+  const launchCwd = mapping?.localPath ?? path.join(directory, 'work');
+  if (!mapping) await retryDurableOperation(() => mkdir(launchCwd, { recursive: true }));
   const scope = { id: randomUUID(), sessionId: request.id, attemptId: null, unitId: request.unitId,
     workspaceRevision: stateHeader(state.bytes, 'workspace-revision'),
     clusterId: cluster?.id ?? null, clusterRevision: cluster?.revision ?? null, machine: context.paths.machine,
@@ -127,8 +235,7 @@ async function saveScope(context, scope) {
   const { revision, ...fields } = scope;
   const record = { ...fields, revision: hashBytes(Buffer.from(canonicalJson(fields))) };
   await assertNoLinks(file);
-  await atomicWrite(context.store, file, Buffer.from(`${canonicalJson(record)}\n`));
-  await protectLocalFile(file, { store: context.store });
+  await atomicWrite(context.store, file, Buffer.from(`${canonicalJson(record)}\n`), { privateFile: true });
   return record;
 }
 
@@ -136,9 +243,9 @@ export async function verifiedSessionScope(context) {
   const actor = context.principal ?? context.credential;
   if (actor?.audience !== 'agent' || !isUuid(actor.sessionId)) fail('scope_unavailable', 'A verified native actor is required.');
   const file = scopePath(context, actor.sessionId);
-  await assertNoLinks(file);
-  await verifyLocalPermissions(file, { store: context.store });
-  const scope = await readFile(file, 'utf8').then(JSON.parse).catch(() => null);
+  const bytes = await readDurableFile(file, { store: context.store, privateFile: true });
+  let scope;
+  try { scope = JSON.parse(bytes); } catch { scope = null; }
   if (!scope || scope.sessionId !== actor.sessionId || scope.unitId !== actor.unitId || scope.machine !== context.paths.machine
     || !ownsSessionExecution(context, scope) || actor.client && actor.client !== scope.client
     || await context.adapters?.[scope.client]?.confirm?.({ unitId: scope.unitId, client: scope.client, nativeSessionId: scope.nativeSessionId, pid: scope.pid, executionId: scope.executionId, machine: scope.machine, sessionId: scope.sessionId }) !== true) {
@@ -155,7 +262,9 @@ export async function verifiedSessionScope(context) {
     // cluster's revision without changing what this session may write, so the revision alone does not revoke it.
     if (!cluster || choice.ambiguous) fail('scope_unavailable', 'The approved cluster changed.');
     const mapping = cluster.link.kind !== 'none' && await resolveClusterLink(context, cluster.link, scope.machine).catch(() => fail('scope_unavailable', 'The cluster link changed.'));
-    if (Boolean(mapping) !== Boolean(scope.writeRoots.length) || scope.writeRoots.length && !scope.writeRoots.some(root => pathKey(root.realPath) === pathKey(mapping.localPath))) fail('scope_unavailable', 'The cluster link changed.');
+    // A session in a copy of the linked folder (work-copies.mjs) writes in `<folder>\.onem1nd\<copy>`, never elsewhere.
+    const inCopy = root => isCopyRoot(scope, mapping.localPath, root);
+    if (Boolean(mapping) !== Boolean(scope.writeRoots.length) || scope.writeRoots.length && !scope.writeRoots.some(root => pathKey(root.realPath) === pathKey(mapping.localPath) || inCopy(root))) fail('scope_unavailable', 'The cluster link changed.');
   }
   const additions = await additionsForUnit(context, scope.unitId);
   scope.contentScope.additionIds = scope.contentScope.additionIds.filter(id => additions.some(item => item.record.id === id));
@@ -174,12 +283,10 @@ export async function verifiedSessionScope(context) {
 export async function readBoundScope(context, sessionId) {
   try {
     const file = scopePath(context, sessionId);
-    await assertNoLinks(file);
-    await verifyLocalPermissions(file, { store: context.store });
-    const scope = JSON.parse(await readFile(file, 'utf8'));
+    const scope = JSON.parse(await readDurableFile(file, { store: context.store, privateFile: true }));
     if (scope?.sessionId !== sessionId || scope.machine !== context.paths.machine || typeof scope.nativeSessionId !== 'string' || !Array.isArray(scope.writeRoots)) return null;
     return { scope, directory: path.dirname(file) };
-  } catch { return null; }
+  } catch (error) { if (durableFileFailure(error)) throw error; return null; }
 }
 
 export async function verifiedFilePath(candidate) {
@@ -206,19 +313,24 @@ export async function verifiedFilePath(candidate) {
   }
 }
 
-async function scopedTarget(context, candidate) {
+// `readable` says the caller can ask the person, so Git's own files may be read after a card, as with the program's tools.
+async function scopedTarget(context, candidate, { readable = false } = {}) {
   const scope = await verifiedSessionScope(context), target = await verifiedFilePath(candidate);
   const roots = scope.writeRoots.filter(root => withinClusterRoot(root.realPath, target.path, process.platform));
-  if (target.path.split(path.sep).some(part => ['.git', '.m1nd'].includes(part.toLowerCase()))
-    || scope.writeRoots.some(root => root.gitCommonDir && withinClusterRoot(root.gitCommonDir, target.path, process.platform))) fail('scope_unavailable', 'Internal Git and M1ND files require their scoped service operation.');
+  const parts = target.path.split(path.sep).map(part => part.toLowerCase());
+  const git = parts.includes('.git') || scope.writeRoots.some(root => root.gitCommonDir && withinClusterRoot(root.gitCommonDir, target.path, process.platform));
+  if (parts.includes('.m1nd') || git && !readable) fail('scope_unavailable', 'Internal Git and M1ND files require their scoped service operation.');
   if (withinClusterRoot(context.paths.mind, target.path, process.platform) || withinClusterRoot(context.paths.localDirectory, target.path, process.platform)) fail('scope_unavailable', 'M1ND records use actor-bound service tools.');
-  return { scope, target, inside: roots.length > 0 };
+  return { scope, target, inside: roots.length > 0, git };
 }
 
+// A file tool of the service asks like the program's own: outside the folders, in a guarded folder, and with "Ask first"
+// before every write. A change the person already approved as a native operation carries that with it.
 async function access(context, input, write) {
-  const { scope, target, inside } = await scopedTarget(context, input?.path);
-  if (!inside) await outsideApproval(context, scope, target, input, write);
-  return { scope, target };
+  const { scope, target, inside, git } = await scopedTarget(context, input?.path, { readable: !write });
+  const needs = input?.[NATIVE_APPROVED] !== true && (!inside || git || write && (guardedIn(target.path, scope.writeRoots) || await asksFirst(context, scope)));
+  if (needs) await outsideApproval(context, scope, target, input, write, inside);
+  return { scope, target, needs };
 }
 
 // For callers that cannot ask a person: a file that would need an approval is refused instead.
@@ -226,36 +338,38 @@ export async function assertReadableInScope(context, candidate) {
   if (!(await scopedTarget(context, candidate)).inside) throw new CoreError(403, 'forbidden', 'The file is outside the session scope.');
 }
 
-async function outsideApproval(context, scope, target, input, write) {
+async function outsideApproval(context, scope, target, input, write, inside = false) {
   const pattern = { resource: scope.id, path: target.path, operation: write ? 'write' : 'read',
     snapshot: hashBytes(Buffer.from(canonicalJson({ ancestor: target.ancestor, identity: target.identity, exists: target.exists,
       modified: String(target.state.mtimeNs), changed: String(target.state.ctimeNs), size: String(target.state.size),
       expectedRevision: input.expectedRevision ?? null, textHash: write ? hashBytes(Buffer.from(input.text)) : null }))) };
   if (!input.approvalId) {
-    const requested = await requestApproval(context, { action: 'file.write', pattern, display: write ? 'Write this exact file outside the cluster' : 'Read this exact file outside the cluster', alwaysAllowed: false, operationId: input.requestId });
+    const requested = await requestApproval(context, { action: 'file.write', pattern, display: inside ? `${write ? 'Change' : 'Read'} these exact files: ${target.path}`.slice(0, NATIVE_DISPLAY_MAX) : write ? 'Write this exact file outside the cluster' : 'Read this exact file outside the cluster', alwaysAllowed: false, operationId: input.requestId });
     throw new CoreError(409, 'outside_scope', 'This exact file needs person approval.', { approvalId: requested.approval.id });
   }
   const approval = await readApproval(context, input.approvalId);
   if (approval.unitId !== scope.unitId || approval.sessionId !== scope.sessionId || approval.state !== 'approved'
     || approval.action !== 'file.write' || canonicalJson(approval.pattern) !== canonicalJson(pattern)) fail('outside_scope', 'The exact outside-scope operation was not approved.');
   const consumed = path.join(path.dirname(scopePath(context, scope.sessionId)), `outside-${input.approvalId}.json`);
-  await assertNoLinks(consumed);
-  if (await readFile(consumed).catch(error => { if (error.code === 'ENOENT') return null; throw error; })) fail('outside_scope', 'This one-time operation was already used.');
+  if (await readDurableFile(consumed)) fail('outside_scope', 'This one-time operation was already used.');
   return consumed;
 }
 
-async function consumeOutside(context, scope, target, input, write) {
-  if (scope.writeRoots.some(root => withinClusterRoot(root.realPath, target.path, process.platform))) return;
-  const consumed = await outsideApproval(context, scope, target, input, write);
-  const handle = await open(consumed, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600).catch(() => fail('outside_scope', 'This one-time operation was already used.'));
-  try { await handle.writeFile('{}'); await handle.sync(); } finally { await handle.close(); }
-  await protectLocalFile(consumed, { store: context.store });
+async function consumeOutside(context, scope, target, input, write, needs) {
+  if (!needs) return;
+  const inside = scope.writeRoots.some(root => withinClusterRoot(root.realPath, target.path, process.platform));
+  const consumed = await outsideApproval(context, scope, target, input, write, inside);
+  try { await writeDurableFile(consumed, '{}', { store: context.store, exclusive: true, privateFile: true }); }
+  catch (error) {
+    if (error.code === 'EEXIST') fail('outside_scope', 'This one-time operation was already used.');
+    throw error;
+  }
 }
 
 export async function readScopedFile(context, input) {
-  const { scope, target } = await access(context, input, false);
+  const { scope, target, needs } = await access(context, input, false);
   if (!target.exists || !target.state.isFile() || target.state.nlink !== 1n || target.state.size > 1048576n) fail('scope_unavailable', 'The bounded text file is unavailable.');
-  await consumeOutside(context, scope, target, input, false);
+  await consumeOutside(context, scope, target, input, false, needs);
   const handle = await open(target.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const opened = await handle.stat({ bigint: true });
@@ -276,14 +390,14 @@ export async function writeScopedFile(context, input) {
     throw new CoreError(422, 'invalid_body', 'A bounded text and exact revision are required.');
   }
   return withLocks(context.store, [`scoped-file:${pathKey(input.path)}`], async () => {
-    const { scope, target } = await access(context, input, true);
+    const { scope, target, needs } = await access(context, input, true);
     if (target.exists && (!target.state.isFile() || target.state.nlink !== 1n)) fail('scope_unavailable', 'Only an ordinary singly linked file may be written.');
     if (!target.exists && path.dirname(target.path) !== target.ancestor) fail('scope_unavailable', 'Create the reviewed parent directory first.');
     const previous = target.exists ? await readFile(target.path) : null;
     if ((previous ? hashBytes(previous) : null) !== input.expectedRevision) fail('revision_conflict', 'The file changed before writing.');
     const checkedTarget = (await access(context, input, true)).target;
     if (checkedTarget.identity !== target.identity || checkedTarget.ancestor !== target.ancestor) fail('scope_unavailable', 'The file ancestor changed before writing.');
-    await consumeOutside(context, scope, target, input, true);
+    await consumeOutside(context, scope, target, input, true, needs);
     const flags = constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0) | (target.exists ? 0 : constants.O_CREAT | constants.O_EXCL);
     const handle = await open(target.path, flags, 0o600);
     try {
@@ -352,7 +466,7 @@ export async function assertGitCapability(context, action, repository) {
 async function prepareGitIntent(context, input, state) {
   const file = scopePath(context, input.sessionId);
   await assertNoLinks(file);
-  const scope = JSON.parse(await readFile(file, 'utf8'));
+  const scope = JSON.parse(await readRequiredDurableFile(file, 'utf8'));
   const actor = { ...context, principal: { audience: 'agent', unitId: scope.unitId, sessionId: input.sessionId } };
   await verifiedSessionScope(actor);
   const root = scope.writeRoots.find(root => pathKey(root.realPath) === pathKey(input.repository));
@@ -370,8 +484,7 @@ async function prepareGitIntent(context, input, state) {
     branch: input.branch, message: input.message ?? null, remote: input.remote ?? null, snapshot, state,
     approvalId: requested?.approval.id ?? null, pattern: requested?.approval.pattern ?? null };
   const intentPath = path.join(path.dirname(file), `git-${id}.json`);
-  await atomicWrite(context.store, intentPath, Buffer.from(canonicalJson(intent)));
-  await protectLocalFile(intentPath, { store: context.store });
+  await atomicWrite(context.store, intentPath, Buffer.from(canonicalJson(intent)), { privateFile: true });
   return { intentId: id, ...(requested ? { approvalId: requested.approval.id, state: 'pending' } : {}) };
 }
 
@@ -380,14 +493,16 @@ export async function runScopedGit(context, input) {
   if (!isUuid(input?.intentId)) fail('git_intent_required', 'Git needs an explicit operation intent.');
   const file = path.join(path.dirname(scopePath(context, scope.sessionId)), `git-${input.intentId}.json`);
   await assertNoLinks(file);
-  const intent = await readFile(file, 'utf8').then(JSON.parse).catch(() => null);
+  const bytes = await readDurableFile(file);
+  let intent;
+  try { intent = JSON.parse(bytes); } catch { intent = null; }
   if (!intent || intent.scopeId !== scope.id || intent.sessionId !== scope.sessionId || intent.unitId !== scope.unitId || intent.machine !== scope.machine) fail('git_intent_required', 'This Git instruction belongs to another session.');
   const { sessionGitPermissions } = await import('./adapters.mjs');
   const permissions = await sessionGitPermissions(context, scope.sessionId, { unitId: scope.unitId, client: scope.client, repository: intent.repository });
   if (!permissions.some(permission => permission.actions.includes(intent.action))) fail('git_capability_required', 'The session Git capability was revoked.');
   return withLocks(context.store, [`git:${pathKey(intent.repository)}`], async () => {
     await assertGitCapability(context, intent.action, intent.repository);
-    const current = JSON.parse(await readFile(file, 'utf8'));
+    const current = JSON.parse(await readRequiredDurableFile(file, 'utf8'));
     if (current.state === 'done') return current.result;
     if (current.state === 'pending') {
       const approval = await readApproval(context, current.approvalId);

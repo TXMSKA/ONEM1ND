@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { discoverLyra, lyraToolDefinitions, openLyraAdapter, registerLyraTools, resolveLyraChoice, streamLyraTurn, validateLyraInput } from '../engine/service/lyra.mjs';
 import { createAppTokenStore } from '../engine/service/security.mjs';
@@ -37,7 +37,8 @@ function transport() {
       }
       if (state.unauthenticated) { state.unauthenticated = false; return Response.json({ error: { code: 'unauthenticated' } }, { status: 401 }); }
       assert.equal(init.headers.Authorization === `Bearer ${state.token}`, true);
-      if (route === '/v1/apps/current') return Response.json(state.app);
+      // Lyra answers this route only to a granted app: any other state is a 403 whose code names it.
+      if (route === '/v1/apps/current') return state.app.status === 'granted' ? Response.json(state.app) : Response.json({ error: { code: state.app.status } }, { status: 403 });
       if (route === '/v1/models') return Response.json(state.status);
       if (route === '/v1/tools') return Response.json(body.tools);
       if (route === '/v1/chat') return state.stream(init);
@@ -51,7 +52,8 @@ function transport() {
 
 test('local creation tools use bounded bilingual schemas and keep stable request ids through provider callbacks', async () => {
   const tools = lyraToolDefinitions(), requestId = randomUUID();
-  assert.equal(tools.length, 16);
+  // B21b item 6 (brief-b21b-sessions.md): the local model's tool list also offers the four ask tools (engine/service/lyra.mjs:142-147).
+  assert.equal(tools.length, 26); // 21 before P21 (the ask tools were added without this count), plus the five browser tools
   for (const name of ['conversation_create', 'canvas_group_create']) {
     const tool = tools.find(tool => tool.name === name);
     assert.equal(tool.effect, 'change'); assert.equal(tool.private, true);
@@ -195,7 +197,15 @@ test('app credentials are protected locally and never enter published records or
   assert.equal(await store.get(), undefined);
   const token = randomBytes(32).toString('base64url'); await store.set(token);
   assert.equal(await store.get() === token, true);
-  assert.equal(fixture.store.aclRunner.calls.some(call => call.op === 'protect' && call.target.endsWith('lyra.token')), true);
+  const file = path.join(fixture.paths.localDirectory, 'app-secrets', 'lyra.token');
+  if (process.platform === 'win32') {
+    const calls = fixture.store.aclRunner.calls;
+    const stages = calls.filter(call => call.op === 'protect' && path.dirname(call.target) === path.dirname(file)
+      && /^lyra\.token\.\d+\.[a-f0-9-]{36}\.tmp$/.test(path.basename(call.target)));
+    assert.equal(stages.length, 1);
+    assert.ok(calls.some(call => call.op === 'check' && call.target === stages[0].target));
+    assert.ok(calls.some(call => call.op === 'check' && call.target === file));
+  } else assert.equal((await stat(file)).mode & 0o777, 0o600);
   await assert.rejects(store.set('invalid'), { code: 'lyra_unavailable' });
 });
 

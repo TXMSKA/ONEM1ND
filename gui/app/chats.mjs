@@ -198,6 +198,8 @@ export function postMessage(api, thread, draft) {
       replyTo: draft.replyTo ?? null,
       attachments: draft.attachments ?? [],
       priority: draft.priority ?? "normal",
+      // The agents a room message names (B21d); a room without names goes to its leader or its group.
+      ...(draft.mentions?.length ? { mentions: draft.mentions } : {}),
     },
   });
   thread.composer = "";
@@ -273,6 +275,32 @@ export async function manageChat(api, chat, change, retained = null) {
   }, retained);
 }
 
+// Restoring an archived conversation (board 4-12) is always a route: Undo lasts seconds and the Archived list is used days later.
+// A conversation with an agent restores the unit (POST /units/:unitId/restore); a room restores its group (POST /groups/:groupId/restore).
+export function restoreTarget(chat) {
+  if (!chat?.archived) return null;
+  if (chat.kind === "group") return { kind: "group", groupId: String(chat.groupId ?? chat.id) };
+  const unitId = chat.kind === "direct" && chat.members?.length === 2 && chat.members.includes("root:master") ? chat.members.find((id) => id !== "root:master") : null;
+  return unitId ? { kind: "unit", unitId } : null;
+}
+
+// Resolves to { name } of what was restored. The route names the machine and the revision of the archived record.
+export async function restoreArchived(api, chat) {
+  const target = restoreTarget(chat);
+  if (!target) throw Object.assign(new Error("Nothing restores this conversation."), { code: "nothing_to_restore" });
+  if (target.kind === "group") {
+    // An archived group is not in any list; its machine is this one's and its revision is its chat's.
+    const view = await request(api, "GET", "/view");
+    await perform(api, { method: "POST", path: "/groups/:groupId/restore", params: { groupId: target.groupId }, body: { machine: view.data?.mind?.machine, expectedRevision: chat.revision } });
+    return { name: chat.title ?? "" };
+  }
+  const archived = await collectPages(api, "/units", { query: { archived: "true" }, limit: 100 });
+  const unit = archived.items.find((item) => item.id === target.unitId);
+  if (!unit) throw Object.assign(new Error("The archived unit is not in the list."), { code: "unit_not_found" });
+  await perform(api, { method: "POST", path: "/units/:unitId/restore", params: { unitId: unit.id }, body: { machine: unit.machine, expectedRevision: unit.revision } });
+  return { name: chat.title || unit.alias || unit.unit || "" };
+}
+
 export async function openMailbox(api, unitId, state = "unread", cursor = null) {
   const query = { state, limit: "50" };
   if (cursor) query.cursor = cursor;
@@ -310,9 +338,18 @@ function mergeChronological(current, incoming) {
   return [...byId.values()].sort((left, right) => Number(Boolean(left.pending)) - Number(Boolean(right.pending)) || String(left.timestamp ?? left.date ?? "").localeCompare(String(right.timestamp ?? right.date ?? "")) || left.id.localeCompare(right.id, "en"));
 }
 
-export function sentLineState(message) {
+// A message the person sent while the agent's turn runs waits for the next turn (board 4-03j): the agent's session is working, and the
+// message is newer than the turn and not read yet. Nothing is held in the service; the program takes it when its turn ends.
+export function queuedBehindTurn(message, live) {
+  if (!live || live.kind !== 'working' || live.phase === 'starting' || message?.pending || message?.failed || message?.delivery?.state === 'read') return false;
+  const sent = Date.parse(message?.timestamp ?? message?.date ?? ''), since = Date.parse(live.at ?? '');
+  return Number.isFinite(sent) && Number.isFinite(since) && sent > since;
+}
+
+export function sentLineState(message, { queued = false } = {}) {
   if (message.failed) return { key: 'notConfirmed', at: null };
   if (message.pending) return { key: 'sending', at: null };
+  if (queued) return { key: 'queuedReceipt', at: null };
   if (message.delivery?.state === 'read') return { key: 'readReceipt', at: message.delivery.readAt };
   if (message.delivery?.state === 'delivered') return { key: 'deliveredReceipt', at: message.delivery.deliveredAt };
   return { key: 'storedReceipt', at: null };

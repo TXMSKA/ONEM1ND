@@ -60,8 +60,10 @@ async function checkout(context, { scope, directory }) {
     const cwd = scope.launchCwd ?? (isUuid(scope.attemptId) ? directory : null);
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) unavailable();
     await assertNoLinks(cwd);
-    if (scope.launchCwd !== undefined && (pathKey(path.dirname(cwd)) !== pathKey(path.join(context.paths.localDirectory, 'sessions'))
-      || !isUuid(path.basename(cwd)) || canonicalJson(await directoryIdentity(cwd).catch(() => unavailable())) !== canonicalJson(scope.launchCwdIdentity))) unavailable();
+    // An agent with no folder starts in "work" inside the session's private folder.
+    const home = path.basename(cwd) === 'work' ? path.dirname(cwd) : cwd;
+    if (scope.launchCwd !== undefined && (pathKey(path.dirname(home)) !== pathKey(path.join(context.paths.localDirectory, 'sessions'))
+      || !isUuid(path.basename(home)) || canonicalJson(await directoryIdentity(cwd).catch(() => unavailable())) !== canonicalJson(scope.launchCwdIdentity))) unavailable();
     return { path: cwd, kind: 'private', ...base };
   }
   await assertNoLinks(root.realPath);
@@ -100,7 +102,8 @@ async function remember(context, directory, observation) {
 
 async function lastSeen(context, directory, sessionId) {
   let record;
-  try { record = JSON.parse(await readBytes(context.store, recordPath(directory))); } catch { return null; }
+  const bytes = await readBytes(context.store, recordPath(directory));
+  try { record = JSON.parse(bytes); } catch { return null; }
   if (record?.format !== 'hivem1nd-session-checkout-v1' || record.sessionId !== sessionId || !KINDS.has(record.kind) // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     || typeof record.path !== 'string' || typeof record.observedAt !== 'string') return null;
   const { format, ...fact } = record;

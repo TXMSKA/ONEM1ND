@@ -10,9 +10,24 @@ export function assetIdentity(value) {
     ? value.slice(7) : null;
 }
 
+// An address written on its own, without the punctuation that ends the sentence or closes what it sits in.
+function bareAddress(rest) {
+  const found = /^https?:\/\/[^\s<>"'`]+/i.exec(rest)?.[0];
+  if (!found) return null;
+  let value = found;
+  for (;;) {
+    const last = value.at(-1);
+    const unmatched = (open, close) => last === close && value.split(open).length < value.split(close).length;
+    if (/[.,;:!?*_~|]/.test(last) || unmatched("(", ")") || unmatched("[", "]") || unmatched("{", "}")) value = value.slice(0, -1);
+    else break;
+  }
+  return validLink(value) ? value : null;
+}
+
 // Syntax consumes source bytes but no visible offsets. Newline runs retain their
 // original boundaries. Visible newlines use LF, including blank and trailing lines.
-export function tokenizeMarkup(source) {
+// With `autolink`, as in a chat, an address written on its own is a link too; it takes no source and moves no offset.
+export function tokenizeMarkup(source, { autolink = false } = {}) {
   const tokens = [];
   let plain = 0;
   const text = String(source ?? "");
@@ -26,7 +41,7 @@ export function tokenizeMarkup(source) {
       ...(boundaries ? { boundaries } : {}) });
     plain += value.length;
   }
-  function inline(start, end, depth = 0) {
+  function inline(start, end, depth = 0, linked = false) {
     if (depth > 32) { literal(start, end); return; }
     let at = start, run = start;
     const flush = () => { literal(run, at); };
@@ -59,9 +74,17 @@ export function tokenizeMarkup(source) {
       if (link && (image ? link.asset ??= Boolean(assetIdentity(link.href)) : link.web ??= validLink(link.href))) {
         flush(); const content = at + (image ? 2 : 1), close = link.close;
         syntax(at, content, "open", image ? "span" : "a", image ? { image: link.href, alt: text.slice(content, close) } : { href: link.href });
-        inline(content, close, depth + 1);
+        inline(content, close, depth + 1, linked || !image);
         syntax(close, link.end, "close", image ? "span" : "a");
         at = link.end; run = at; continue;
+      }
+      if (autolink && !linked && (text[at] === "h" || text[at] === "H") && !/[\p{L}\p{N}]/u.test(text[at - 1] ?? "")) {
+        const address = bareAddress(rest);
+        if (address) {
+          flush(); syntax(at, at, "open", "a", { href: address });
+          literal(at, at + address.length);
+          at += address.length; syntax(at, at, "close", "a"); run = at; continue;
+        }
       }
       const mark = ["**", "__", "~~", "`", "*", "_"].find((item) => rest.startsWith(item));
       if (mark && !(mark.includes("_") && /[\p{L}\p{N}]/u.test(text[at - 1] ?? ""))) {
@@ -70,7 +93,7 @@ export function tokenizeMarkup(source) {
         if (close >= at + mark.length && close < end) {
           flush(); const tag = mark === "`" ? "code" : mark === "~~" ? "s" : mark.length === 2 ? "b" : "i";
           syntax(at, at + mark.length, "open", tag);
-          if (tag === "code") literal(at + mark.length, close); else inline(at + mark.length, close, depth + 1);
+          if (tag === "code") literal(at + mark.length, close); else inline(at + mark.length, close, depth + 1, linked);
           syntax(close, close + mark.length, "close", tag); at = close + mark.length; run = at; continue;
         }
       }
@@ -157,11 +180,17 @@ export function plainText(source) {
   return tokenizeMarkup(source).filter((token) => token.type === "text").map((token) => token.text).join("");
 }
 
-export function renderMarkup(document, source, { assets = new Map() } = {}) {
+// `autolink` makes bare addresses links; `external` opens every link outside the app; `decorate` turns the words that are
+// neither code nor a link into nodes of the caller's own.
+export function renderMarkup(document, source, { assets = new Map(), autolink = false, external = false, decorate = null } = {}) {
   const fragment = document.createDocumentFragment();
   const stack = [fragment];
-  for (const token of tokenizeMarkup(source)) {
+  for (const token of tokenizeMarkup(source, { autolink })) {
     if (token.type === "text") {
+      if (decorate && !stack.some((node) => ["a", "code", "pre"].includes(node.tagName?.toLowerCase()))) {
+        stack.at(-1).append(...decorate(token.text));
+        continue;
+      }
       const node = document.createTextNode(token.text);
       runs.set(node, token);
       stack.at(-1).append(node);
@@ -169,7 +198,10 @@ export function renderMarkup(document, source, { assets = new Map() } = {}) {
     }
     if (token.action === "open") {
       const element = document.createElement(token.tag);
-      if (token.href && validLink(token.href)) { element.setAttribute("href", token.href); element.setAttribute("rel", "noopener noreferrer"); }
+      if (token.href && validLink(token.href)) {
+        element.setAttribute("href", token.href); element.setAttribute("rel", "noopener noreferrer");
+        if (external) element.setAttribute("target", "_blank");
+      }
       if (token.image) {
         element.setAttribute("data-image", token.image);
         const asset = assets.get(token.image);

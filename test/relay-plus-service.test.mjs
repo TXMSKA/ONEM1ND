@@ -145,6 +145,11 @@ test('Relay+ service requires desktop authority and keeps secret requests out of
     assert.equal((await request(caller, { path: '/api/v1/relay-plus', headers: { 'idempotency-key': randomUUID() }, body: { action } })).status, 200);
   }
   let retainedRequest;
+  const cancelBody = { action: 'cancel-sign-in', attemptId: randomUUID() };
+  core.runtime.relayPlus.control = async body => { assert.deepEqual(body, cancelBody); return { state: 'signed-out' }; };
+  const cancellation = await request(caller, { path: '/api/v1/relay-plus', headers: { 'idempotency-key': randomUUID() }, body: cancelBody });
+  assert.equal(cancellation.status, 200);
+  assert.equal(cancellation.json.data.state, 'signed-out');
   core.runtime.relayPlus.control = async body => { retainedRequest = body; return { state: 'configured', stored: true }; };
   const unlocked = await request(caller, { path: '/api/v1/relay-plus', headers: { 'idempotency-key': randomUUID() },
     body: { action: 'unlock', password: 'marker-password-value' } });

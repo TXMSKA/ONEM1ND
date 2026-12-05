@@ -167,14 +167,23 @@ export class Page {
   async waitFor(fn, { timeout = 15000, message = null, args = [] } = {}) {
     return until(() => this.eval(fn, ...args), { timeout, message: message ?? String(fn).slice(0, 140) });
   }
-  async rect(selector, { index = 0 } = {}) {
-    return this.eval((sel, nth) => {
+  async rect(selector, { index = 0, forClick = false, at = [0.5, 0.5] } = {}) {
+    return this.eval(async (sel, nth, forClick, at) => {
       const nodes = [...document.querySelectorAll(sel)].filter(node => { const r = node.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
       const node = nodes[nth]; if (!node) return null;
       node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (forClick) {
+        // A boot redraw can replace a visible row. Read its click point only after it survives the next paint.
+        if (!document.hidden) await new Promise(resolve => {
+          const timer = setTimeout(resolve, 100);
+          requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
+        });
+        if (!node.isConnected || node.matches(':disabled')) return null;
+      }
       const r = node.getBoundingClientRect();
+      if (forClick && !node.contains(document.elementFromPoint(r.x + at[0] * r.width, r.y + at[1] * r.height))) return null;
       return { x: r.x, y: r.y, w: r.width, h: r.height };
-    }, selector, index);
+    }, selector, index, forClick, at);
   }
   async point(target, options = {}) {
     if (Array.isArray(target)) return { x: target[0], y: target[1] };
@@ -188,7 +197,7 @@ export class Page {
   }
   async hover(target, options) { const p = await this.point(target, options); await this.mouseEvent('mouseMoved', p.x, p.y); return p; }
   async click(target, options = {}) {
-    const p = await this.point(target, options);
+    const p = await this.point(target, { ...options, forClick: true });
     const modifiers = (options.modifiers ?? []).reduce((sum, name) => sum + MODIFIERS[name], 0);
     await this.mouseEvent('mouseMoved', p.x, p.y, { modifiers });
     await this.mouseEvent('mousePressed', p.x, p.y, { button: 'left', buttons: 1, clickCount: options.count ?? 1, modifiers });
@@ -278,3 +287,6 @@ export function pngSize(bytes) {
   if (bytes.length < 24 || bytes.readUInt32BE(0) !== 0x89504e47) throw new Error('Not a PNG.');
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
 }
+
+// Task 146: with QA_INVENTORY=<file> every capture also records the options on screen (test/visual/inventory.mjs); without it nothing changes.
+if (process.env.QA_INVENTORY) (await import('./inventory.mjs')).install(Page);

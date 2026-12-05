@@ -1,5 +1,5 @@
+import { listDurableDirectory } from '../relan/durable-files.mjs';
 import { randomUUID } from 'node:crypto';
-import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { CoreError, canonicalJson, hashBytes, isUuid, parseTaskId, parseUnitId, replaceHeader } from './identity.mjs';
 import { readCluster, rawClusters, clusterOwner } from './clusters.mjs';
@@ -7,6 +7,7 @@ import { readDetail, readProjection, detailReader, paginate } from './projection
 import { readUnitState } from './state.mjs';
 import { connectedClients } from './settings.mjs';
 import { launchBoundary, launchChoice, validateRunsIn } from './runs-in.mjs';
+import { checkProtocolNames } from './protocols.mjs';
 import { loadTask, taskAllocator } from './tasks.mjs';
 import { commitChange, readBytes, revisionOf, withLocalChanges, withReceipt } from './store.mjs';
 
@@ -25,8 +26,7 @@ export function exactPlanObject(value, required, optional = []) {
 }
 
 export async function planIds(context) {
-  try { return (await readdir(path.dirname(path.dirname(planFile(context, 'unused'))))).filter(isUuid).sort(); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  return (await listDurableDirectory(path.dirname(path.dirname(planFile(context, 'unused'))))).filter(isUuid).sort();
 }
 export async function readPlanRecord(context, id) {
   if (!isUuid(id)) planError('plan_not_found', 404);
@@ -46,7 +46,7 @@ export async function listPlans(context, query = {}) {
     const plan = publicPlan((await readPlanRecord(context, id)).record);
     if ((!query.clusterId || plan.clusterId === query.clusterId) && (!query.q || plan.title.toLowerCase().includes(query.q.toLowerCase()))) items.push(plan);
   }
-  return paginate(items, { ...query, filters: { clusterId: query.clusterId ?? null, q: query.q ?? null }, snapshot: canonicalJson(items.map(item => item.revision)) });
+  return paginate(items, { ...query, filters: { clusterId: query.clusterId ?? null, q: query.q ?? null }, snapshot: hashBytes(Buffer.from(canonicalJson(items.map(item => item.revision)))) }); // A bounded fingerprint: the revisions themselves would outgrow the 1024-character cursor.
 }
 
 // Reads a unit out of one projection: the first lookup builds it and every later one, of any cluster, reuses it.
@@ -81,14 +81,16 @@ export async function validatePlanAssignment(context, value, units, clients, rol
   return { ...value, runsIn: { ...runsIn } };
 }
 
-// The cluster lead is the one Overlord nobody above it leads, or the only Executor when there is no Overlord.
-export function planLeadOf(units) {
+// The cluster lead is the lead the person chose (`leaderId` of the group record, 7-3d), else the one Overlord nobody above it leads, else the only Executor.
+export function planLeadOf(units, leaderId = null) {
+  const chosen = leaderId ? units.find(unit => unit.id === leaderId) : null;
+  if (chosen) return chosen;
   const leads = units.filter(unit => unit.role === 'overlord' && !units.some(candidate => candidate.id === unit.leadId));
   return leads.length === 1 ? leads[0] : units.length === 1 && units[0].role === 'executor' ? units[0] : null;
 }
 export const NEW_TASK_LIMIT = 50;
 function newTaskItem(task) {
-  exactPlanObject(task, ['title', 'assignment'], ['body']);
+  exactPlanObject(task, ['title', 'assignment'], ['body', 'protocols']);
   if (typeof task.title !== 'string' || !task.title.trim() || task.title.length > 200 || /[\x00-\x1f\x7f]/.test(task.title)
     || task.body !== undefined && (typeof task.body !== 'string' || task.body.length > 20000 || /\x00/.test(task.body) || /^## (?:Request|Report)\b/m.test(task.body))) planError();
 }
@@ -106,7 +108,7 @@ export async function resolvePlan(context, input, id, options = {}) {
   exactPlanObject(input.roles, PLAN_ROLES);
   const roles = {};
   for (const role of PLAN_ROLES) roles[role] = await validatePlanAssignment(context, input.roles[role], units, clients, role);
-  const lead = planLeadOf(units);
+  const lead = planLeadOf(units, cluster.leaderId);
   if (lead && (roles.coordinator.kind !== 'unit' || roles.coordinator.unitId !== lead.id)) planError('plan_lead_required', 403);
   if (roles.reviewer.kind === 'client' && roles.reviewer.reuseRole === 'planner'
     && canonicalJson(roles.reviewer.runsIn) !== canonicalJson(roles.planner.runsIn)) planError();
@@ -125,7 +127,7 @@ export async function resolvePlan(context, input, id, options = {}) {
       const made = await prepare({ title: task.title, body: task.body ?? '', toId, clusterId: input.clusterId, planId: id });
       created.push(made.entry); record = made.record;
     } else {
-      exactPlanObject(task, ['id', 'title', 'assignment']); parseTaskId(task.id);
+      exactPlanObject(task, ['id', 'title', 'assignment'], ['protocols']); parseTaskId(task.id);
       if (typeof task.title !== 'string' || !task.title.trim() || task.title.length > 240 || /[\x00-\x1f\x7f]/.test(task.title)) planError();
       record = await loadTask(context, task.id);
       if (!units.some(unit => unit.id === record.toId) || !['open', 'review'].includes(record.status)) planError();
@@ -144,7 +146,7 @@ export async function resolvePlan(context, input, id, options = {}) {
     const paths = reviewedTaskPaths(record.body);
     witnesses.push({ id: record.id, revision: record.revision, paths, relative: record.relative });
     tasks.push({ id: record.id, title: task.title, actorId: assignment.kind === 'unit' ? assignment.unitId : `plan:${id}:builder`,
-      assignment, runsIn: assignment.runsIn, state: 'todo', step: null, stepAt: null });
+      assignment, runsIn: assignment.runsIn, state: 'todo', step: null, stepAt: null, protocols: await protocolChoices(context, task.protocols, cluster) });
   }
   for (const unit of units) unitRevisions[unit.id] = revisionOf((await readUnitState(context, parseUnitId(unit.id))).bytes);
   return { cluster, chat, tasks, roles, witnesses, unitRevisions, created, rewritten };
@@ -159,6 +161,16 @@ function reviewedTaskPaths(body) {
   return paths;
 }
 
+// The protocols the planner matched to a task and the person ticks (board 7-7a): `[{ name, on }]`, every name one of the catalogue (D9, A:Q19).
+export async function protocolChoices(context, value, cluster = null) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 64) planError();
+  for (const item of value) { exactPlanObject(item, ['name', 'on']); if (typeof item.on !== 'boolean') planError(); }
+  const project = typeof cluster?.link?.projectId === 'string' ? cluster.link.projectId : null;
+  await checkProtocolNames(context, value.map(item => item.name), { project });
+  return value.map(({ name, on }) => ({ name, on }));
+}
+
 const createdEvents = (resolved, revision) => resolved.created.length || resolved.rewritten.length ? [{ name: 'view.changed', data: { revision, collections: ['tasks'] } }] : [];
 
 export async function createPlan(context, input) {
@@ -171,7 +183,7 @@ export async function createPlan(context, input) {
 async function draftPlan(context, input) {
   const id = randomUUID(), resolved = await resolvePlan(context, input, id);
   const record = planRevision({ format: 'hivem1nd-plan-v1', id, clusterId: input.clusterId, chatId: input.chatId, machine: input.machine, // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
-    title: input.title, branch: input.branch, mode: input.mode, tasks: resolved.tasks, roles: resolved.roles, approved: false });
+    title: input.title, branch: input.branch, mode: input.mode, tasks: resolved.tasks, roles: resolved.roles, approved: false, ...(input.matched === true ? { matched: true } : {}) }); // matched: the planner ran the protocol match (7-7a, 7-7b)
   const chatPath = path.join(context.paths.mind, 'user', 'relay', 'chats', record.chatId, 'chat.md');
   const chatBytes = await readBytes(context.store, chatPath);
   const attached = JSON.parse(chatBytes.toString().match(/^plans:\s*(.*)$/m)?.[1] ?? '[]');
@@ -191,7 +203,7 @@ export async function editPlan(context, id, input) {
   return withLocalChanges(context.store, async () => {
     const { record, bytes } = await readPlanRecord(context, id);
     if (record.revision !== input.expectedRevision || record.approved) planError('plan_changed', 409);
-    const resolved = await resolvePlan(context, { ...record, ...input, tasks: input.tasks ?? record.tasks.map(({ id, title, assignment }) => ({ id, title, assignment })) }, id, { readdress: true });
+    const resolved = await resolvePlan(context, { ...record, ...input, tasks: input.tasks ?? record.tasks.map(({ id, title, assignment, protocols }) => ({ id, title, assignment, ...(protocols ? { protocols } : {}) })) }, id, { readdress: true });
     const next = planRevision({ ...record, ...input, tasks: resolved.tasks, roles: resolved.roles }); delete next.expectedRevision;
     const updated = planRevision(next);
     return commitChange(context, { id: randomUUID(), entries: [{ resource: `plan:${id}`, recordPath: planFile(context, id), beforeRevision: revisionOf(bytes), afterBytes: planBytes(updated) }, ...resolved.created, ...resolved.rewritten],
@@ -206,7 +218,7 @@ export async function leadClusterIds(context, unitId) {
   const owner = { ...context, principal: { audience: 'desktop', unitId }, credential: null }, ids = [];
   const clusters = await rawClusters(owner), readUnit = unitReader(owner);
   for (const { cluster } of clusters) {
-    if (!cluster.deleted && planLeadOf(await membersOf(owner, cluster, { clusters, readUnit }))?.id === unitId) ids.push(cluster.id);
+    if (!cluster.deleted && planLeadOf(await membersOf(owner, cluster, { clusters, readUnit }), cluster.leaderId)?.id === unitId) ids.push(cluster.id);
   }
   return ids;
 }
@@ -222,15 +234,16 @@ export async function proposePlan(context, input) {
     const owner = { ...context, principal: { audience: 'desktop', unitId: actor.unitId }, credential: null, ...(receipt ? { receipt } : {}) };
     const machine = context.paths.machine;
     const cluster = await readCluster(owner, proposal.clusterId, { machine }).catch(error => { if (error?.code === 'cluster_not_found') planError('forbidden', 403); throw error; });
-    const units = await membersOf(owner, cluster), lead = planLeadOf(units);
+    const units = await membersOf(owner, cluster), lead = planLeadOf(units, cluster.leaderId);
     if (cluster.deleted || lead?.id !== actor.unitId) planError('forbidden', 403);
     const assignment = { kind: 'unit', unitId: lead.id, runsIn: { ...launchChoice(lead, await connectedClients(owner)) } };
-    for (const task of proposal.tasks) exactPlanObject(task, ['title'], ['body']);
+    for (const task of proposal.tasks) { exactPlanObject(task, ['title'], ['body', 'protocols']); if (task.protocols !== undefined && (!Array.isArray(task.protocols) || task.protocols.some(name => typeof name !== 'string'))) planError(); }
     const plan = await draftPlan(owner, { clusterId: cluster.id, chatId: cluster.chatId, machine, title: proposal.title,
       branch: proposal.branch ?? (typeof proposal.title === 'string' ? branchFrom(proposal.title) : undefined),
       mode: cluster.link?.kind === 'repository' ? 'execution' : 'planning', expectedChatRevision: (await readDetail(owner, 'chats', cluster.chatId)).revision,
+      matched: proposal.tasks.some(task => task.protocols !== undefined),
       roles: { coordinator: assignment, planner: assignment, builder: assignment, reviewer: assignment },
-      tasks: proposal.tasks.map(task => ({ ...task, assignment })) });
+      tasks: proposal.tasks.map(({ protocols, ...task }) => ({ ...task, ...(protocols ? { protocols: protocols.map(name => ({ name, on: true })) } : {}), assignment })) });
     return summary(plan);
   });
   if (requestId === undefined) return draft(null);

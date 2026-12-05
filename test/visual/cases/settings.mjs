@@ -20,7 +20,8 @@ async function sendFromComposer(ctx, text) {
 
 export const cases = {
   '6.1': {
-    // Press the gear. Home access is open with one phone signed in, so the expiry, the phone count and Close access show.
+    // Press the gear. Home access is open with one phone signed in; General has no phone section (B21ec: a phone is paired from
+    // Folder and devices), so Relay+ and Locations are its disclosures.
     boot: settingsBoot(),
     entry: 'none',
     async seed(ctx) {
@@ -30,10 +31,7 @@ export const cases = {
     async reach(ctx) {
       await openDesktop(ctx);
       await openSettings(ctx, 'general');
-      // Phone on the home network is a disclosure, closed until the person opens it.
-      await ctx.page.click('[data-disclosure="settings-phone"] > summary');
-      await ctx.visible('[data-home="open"] [data-phone-count]');
-      await ctx.visible('[data-action="close-home"]');
+      await ctx.visible('[data-disclosure="settings-locations"]');
     },
   },
   '6.2': {
@@ -88,9 +86,10 @@ export const cases = {
     async reach(ctx) {
       await openDesktop(ctx);
       await openSettings(ctx, 'agents');
-      await ctx.page.click('[data-disclosure="settings-permissions"] > summary');
+      // B21c: the permissions are a page of their own inside Agents.
+      await ctx.page.click('[data-action="settings-open-permissions"]');
       await ctx.visible('[data-permission]');
-      await ctx.page.waitFor(() => document.querySelectorAll('[data-disclosure="settings-permissions"] [data-permission]').length === 3, { message: 'two standing approvals and one agent permission' });
+      await ctx.page.waitFor(() => document.querySelectorAll('[data-standing-page] [data-permission]').length === 3, { message: 'two standing approvals and one agent permission' });
     },
   },
   '6.8': {
@@ -106,17 +105,16 @@ export const cases = {
     },
   },
   '6.9': {
-    // Press Open on the phone: the QR and the six-character code. The code is replaced by bullets; the QR stays.
+    // Press the bar's phone button: Ajustes, Folder and devices, with Add a device, A phone chosen (B21e, one way to pair a phone).
+    // The address is replaced by bullets; the QR stays.
     boot: settingsBoot(),
     entry: 'none',
     async seed(ctx) { await seedDesktop(ctx); },
     async reach(ctx) {
       await openDesktop(ctx);
-      await openSettings(ctx, 'general');
-      await ctx.page.click('[data-disclosure="settings-phone"] > summary');
-      await ctx.page.click('[data-action="open-home"]');
-      await ctx.visible('dialog[data-phone-dialog] svg[data-qr]', { timeout: 30000 });
-      ctx.mask('dialog[data-phone-dialog] p[data-code]', 'dialog[data-phone-dialog] p[data-secret]');
+      await ctx.page.click('[data-action="open-phone"]');
+      await ctx.visible('[data-devices-page] [data-pairing="open"] svg.qr', { timeout: 30000 });
+      ctx.mask('[data-pairing-address]');
     },
   },
   '6.10': {

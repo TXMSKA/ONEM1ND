@@ -1,10 +1,9 @@
+import { readDurableFile } from '../relan/durable-files.mjs';
 import { createHash } from 'node:crypto';
-import { lstat, readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CoreError } from './identity.mjs';
-import { assertNoLinks } from './paths.mjs';
 import { validateSketch } from '../../features/blueprint/review/sketch-format.mjs';
 
 const BLUEPRINT = resolve(dirname(fileURLToPath(import.meta.url)), '../../features/blueprint');
@@ -26,11 +25,11 @@ export async function prepareLegacyExport(project, entry) {
   const root = resolve(project.localPath ?? project.root);
   const flows = join(root, "docs", "flows");
   const safeRead = async (file, optional = false) => {
-    await assertNoLinks(root); await assertNoLinks(file);
-    const stats = await lstat(file).catch((error) => { if (optional && error.code === "ENOENT") return null; throw error; });
-    if (!stats) return null;
-    if (!stats.isFile() || stats.size > MODULE_LIMIT) importUnavailable();
-    return readFile(file);
+    const bytes = await readDurableFile(file, { maxBytes: MODULE_LIMIT, tooLarge: importUnavailable,
+      validate(stats) { if (!stats.isFile()) importUnavailable(); },
+    });
+    if (!optional && bytes === null) throw Object.assign(new Error('Board source is absent.'), { code: 'ENOENT' });
+    return bytes;
   };
   const indexBytes = await safeRead(join(flows, "boards", "index.json"));
   let index;

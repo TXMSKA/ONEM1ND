@@ -1,7 +1,6 @@
-import { lstat, readFile } from 'node:fs/promises';
+import { readDurableFile } from '../relan/durable-files.mjs';
 import path from 'node:path';
 import { canonicalTaskId, parseTaskId } from './identity.mjs';
-import { assertNoLinks } from './paths.mjs';
 import { projectChat, readCollection, readDetail } from './projection.mjs';
 
 // A batch of imported changes shares one view (context.batch); a single change builds its own.
@@ -192,10 +191,11 @@ async function projectSidecar(context, change, file) {
 
 export async function bytesAt(root, relative) {
   const file = path.join(root, ...relative.split('/'));
-  await assertNoLinks(file, { root });
-  const stats = await lstat(file);
-  if (!stats.isFile() || stats.size > 16_000_000) throw new Error('Imported record exceeds its read limit.');
-  return readFile(file);
+  const bytes = await readDurableFile(file, { store: { confineRoot: root }, validate(info) {
+    if (!info.isFile() || info.size > 16_000_000) throw new Error('Imported record exceeds its read limit.');
+  } });
+  if (bytes === null) throw Object.assign(new Error('Imported record is absent.'), { code: 'ENOENT' });
+  return bytes;
 }
 
 async function jsonAt(root, relative) { return JSON.parse(await bytesAt(root, relative)); }

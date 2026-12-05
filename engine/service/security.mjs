@@ -1,15 +1,18 @@
+import { acceptedPolicy, recordPaths } from '../relay/record-auth.mjs';
+import { listDurableDirectorySync, lstatDurableFileSync, readDurableFile, readDurableFileSync, writeDurableFile, durableFileFailure } from '../relan/durable-files.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { appendFileSync, lstatSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, open, rename, rm, stat } from 'node:fs/promises';
+import { appendFileSync, lstatSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { CoreError, isUuid } from './identity.mjs';
-import { assertNoLinks } from './paths.mjs';
 
 export const DESKTOP = Object.freeze(['read', 'chat.post', 'chat.manage', 'mailbox.read', 'approval.answer', 'grant.revoke', 'task.status', 'task.undo', 'unit.create', 'unit.connect', 'session.start', 'session.stop', 'layout.write', 'settings.write', 'home.manage', 'editor.read', 'editor.write', 'comment.write', 'proposal.answer', 'asset.write', 'watch', 'viewer.write']);
-const PHONE = new Set(['read', 'chat.post', 'master.read', 'approval.answer', 'task.accept', 'task.send-back']);
+// A paired phone reads, writes, answers asks and reviews, and stops or resumes a session (B21e, board frames 15.26 and 15.27).
+const PHONE = new Set(['read', 'chat.post', 'master.read', 'approval.answer', 'task.accept', 'task.send-back', 'session.stop', 'session.start']);
 const SYSTEM_SID = 'S-1-5-18';
+const ADMINS_SID = 'S-1-5-32-544';
 const ACL_TIMEOUT_MS = 8000;
 const ACL_FOLDER_TIMEOUT_MS = 120_000;
 
@@ -52,7 +55,86 @@ export function createAclRunner({ spawnSync: run = spawnSync, env = process.env,
       }
       return { ok: true };
     },
+    // Who is allowed what on a file or folder, inherited or not.
+    access(target) {
+      assertLocalTarget(target);
+      const saved = path.join(os.tmpdir(), `onem1nd-acl-${randomBytes(6).toString('hex')}.txt`);
+      try {
+        runTool(run, tool('icacls.exe'), [target, '/save', saved, '/Q']);
+        return allowedRights(readAclText(saved));
+      } finally {
+        try { unlinkSync(saved); } catch { /* The save file is already gone. */ }
+      }
+    },
   };
+}
+
+// The rights of an access list as numbers. A right nobody here knows counts as every right.
+const RIGHTS = { GA: 0x10000000, GR: 0x80000000, GW: 0x40000000, GX: 0x20000000, RC: 0x20000, SD: 0x10000, WD: 0x40000, WO: 0x80000, CC: 0x1, DC: 0x2, LC: 0x4, SW: 0x8,
+  RP: 0x10, WP: 0x20, DT: 0x40, LO: 0x80, CR: 0x100, FA: 0x1f01ff, FR: 0x120089, FW: 0x120116, FX: 0x1200a0 };
+// Rights that change a file or folder, or who may.
+const WRITES = (0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x40000000 | 0x10000000) >>> 0;
+const TRUSTEES = { SY: SYSTEM_SID, BA: ADMINS_SID };
+
+function rightsMask(text) {
+  if (/^0x[0-9a-f]+$/i.test(text)) return Number(text) >>> 0;
+  let mask = 0;
+  for (const part of text.match(/.{1,2}/g) ?? []) {
+    const bit = RIGHTS[part.toUpperCase()];
+    if (bit === undefined) return 0xffffffff;
+    mask = (mask | bit) >>> 0;
+  }
+  return mask;
+}
+
+// What the access list of one file or folder allows, from icacls's saved text. An entry only passed on to what is made
+// inside, and an entry that refuses, give nothing here; a list that allows everyone, or that cannot be read, is refused.
+function allowedRights(text) {
+  const unreadable = () => new CoreError(503, 'bootstrap_unavailable', 'The permissions of the file could not be read.');
+  const marker = String(text).indexOf('D:');
+  if (marker < 0) throw unreadable();
+  const dacl = String(text).slice(marker).split(/\r?\n/, 1)[0].trim();
+  if (dacl.includes('NO_ACCESS_CONTROL')) throw unreadable();
+  const found = [];
+  for (const match of dacl.matchAll(/\(([^()]*(?:\([^()]*\))?[^()]*)\)/g)) {
+    const [type, flags = '', rights = '', , , trustee = ''] = match[1].split(';');
+    if (!trustee) throw unreadable();
+    if (/^(?:D|OD|XD)$/i.test(type) || (flags.match(/.{2}/g) ?? []).includes('IO')) continue;
+    found.push({ trustee: TRUSTEES[trustee.toUpperCase()] ?? trustee.toUpperCase(), mask: rightsMask(rights) });
+  }
+  return found;
+}
+
+// Another program keeps these files, so they are judged by who can reach them, inherited or not: a secret is reached
+// only by the person, the system and the administrators; a record with no secret may be read by others, and only those
+// three change it. The file's folder and the one above must not let others replace it.
+export async function verifyOtherAppSecret(file, options = {}) {
+  await verifyReach(file, options, false);
+}
+
+export async function verifyOtherAppRecord(file, options = {}) {
+  await verifyReach(file, options, true);
+}
+
+async function verifyReach(file, options, othersRead) {
+  const reached = () => new CoreError(503, 'bootstrap_unavailable', 'Others can reach a file of another application.');
+  const targets = [file, path.dirname(file), path.dirname(path.dirname(file))];
+  if (process.platform === 'win32') {
+    const runner = aclRunnerFrom(options);
+    const trusted = new Set([runner.userSid().toUpperCase(), SYSTEM_SID, ADMINS_SID]);
+    for (const [index, target] of targets.entries()) {
+      for (const { trustee, mask } of runner.access(target)) {
+        if (trusted.has(trustee) || !mask) continue;
+        if (index === 0 && !othersRead || (mask & WRITES) >>> 0) throw reached();
+      }
+    }
+    return;
+  }
+  const user = typeof process.getuid === 'function' ? process.getuid() : null;
+  for (const [index, target] of targets.entries()) {
+    const info = await stat(target);
+    if (info.mode & (index === 0 && !othersRead ? 0o077 : 0o022) || user !== null && info.uid !== user && info.uid !== 0) throw reached();
+  }
 }
 
 export function stubAclRunner() {
@@ -71,6 +153,10 @@ export function stubAclRunner() {
     check(target) {
       calls.push({ op: 'check', target: String(target) });
       return { ok: true };
+    },
+    access(target) {
+      calls.push({ op: 'access', target: String(target) });
+      return [];
     },
   };
 }
@@ -259,15 +345,15 @@ function remember(events, event, file) {
   if (lines.length > SECURITY_RETENTION) writeFileSync(file, `${lines.slice(-SECURITY_RETENTION).join('\n')}\n`, { mode: 0o600 });
 }
 
-export function wakeBindingLive(mind, record, now) {
+export function wakeBindingLive(mind, record, now, paths = recordPaths(mind)) {
   if (!mind || !record?.wakeId || !/^[A-Za-z0-9._-]{1,80}$/.test(record.wakeId)) return false;
   const file = path.join(mind, 'user', 'relay', 'wake', 'policies', `${record.wakeId}.json`);
   let policy;
   try {
-    const state = lstatSync(file);
-    if (state.isSymbolicLink() || !state.isFile()) return false;
-    policy = JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
+    if (!lstatDurableFileSync(file)?.isFile()) return false;
+    policy = acceptedPolicy(paths, record.wakeId, JSON.parse(readDurableFileSync(file)));
+  } catch (error) {
+    if (durableFileFailure(error) && error.code !== 'unsafe_path') throw error;
     return false;
   }
   if (!policy || policy.enabled !== true || policy.pausedReason) return false;
@@ -285,23 +371,21 @@ export function wakeBindingLive(mind, record, now) {
 function sessionMarkedStopped(mind, sessionId) {
   if (typeof sessionId !== 'string' || !/^[0-9a-f-]{36}$/i.test(sessionId)) return true;
   const directory = path.join(mind, 'user', 'relay', 'session-status', sessionId);
-  let names;
-  try {
-    const state = lstatSync(directory);
-    if (state.isSymbolicLink() || !state.isDirectory()) return false;
-    names = readdirSync(directory);
-  } catch (error) {
-    return error?.code !== 'ENOENT';
-  }
+  const state = lstatDurableFileSync(directory);
+  if (!state?.isDirectory()) return false;
+  const names = listDurableDirectorySync(directory);
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(directory, name);
     try {
-      const state = lstatSync(file);
-      if (state.isSymbolicLink() || !state.isFile()) continue;
-      const record = JSON.parse(readFileSync(file, 'utf8'));
+      if (!lstatDurableFileSync(file)?.isFile()) continue;
+      const bytes = readDurableFileSync(file);
+      if (!bytes) continue;
+      const record = JSON.parse(bytes);
       if (record?.state === 'stopped') return true;
-    } catch {
+    } catch (error) {
+      if (error.code === 'unsafe_path') continue;
+      if (durableFileFailure(error)) throw error;
       return true;
     }
   }
@@ -501,38 +585,18 @@ export function createAppTokenStore(context) {
   const file = path.join(directory, 'lyra.token');
   return {
     async get() {
-      await assertNoLinks(file);
-      let handle;
-      try {
-        handle = await open(file, 'r');
-        await verifyLocalPermissions(directory, context);
-        await verifyLocalPermissions(file, context);
-        const state = await handle.stat();
-        if (!state.isFile() || state.nlink !== 1 || state.size !== 43) throw new Error();
-        const token = await handle.readFile('utf8');
-        if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error();
-        await assertNoLinks(file);
-        const current = lstatSync(file);
-        if (current.dev !== state.dev || current.ino !== state.ino) throw new Error();
-        return token;
-      } catch (error) {
-        if (error.code === 'ENOENT') return undefined;
-        throw new CoreError(503, 'lyra_unavailable', 'The local application credential is unavailable.');
-      } finally { await handle?.close(); }
+      const unavailable = () => new CoreError(503, 'lyra_unavailable', 'The local application credential is unavailable.');
+      const bytes = await readDurableFile(file, { ...context, privateFile: true, directoryAcl: true, changed: unavailable,
+        validate(state) { if (!state.isFile() || state.nlink !== 1 || state.size !== 43) throw unavailable(); },
+      });
+      if (bytes === null) return undefined;
+      const token = bytes.toString('utf8');
+      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw unavailable();
+      return token;
     },
     async set(token) {
       if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new CoreError(503, 'lyra_unavailable', 'The local application credential is invalid.');
-      await assertNoLinks(file);
-      await mkdir(directory, { recursive: true });
-      await protectLocalFile(directory, context);
-      const temporary = path.join(directory, `${isUuid(context.requestId) ? context.requestId : randomBytes(16).toString('hex')}.tmp`);
-      try {
-        const handle = await open(temporary, 'wx', 0o600);
-        try { await handle.writeFile(token); await handle.sync(); } finally { await handle.close(); }
-        await protectLocalFile(temporary, context);
-        await rename(temporary, file);
-        await protectLocalFile(file, context);
-      } finally { await rm(temporary, { force: true }); }
+      await writeDurableFile(file, token, { ...context, privateFile: true });
     },
   };
 }

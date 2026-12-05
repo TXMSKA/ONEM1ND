@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
-import { createCanvasCard, createCanvasGroup } from '../../engine/service/canvas.mjs';
+import { createCanvasCard } from '../../engine/service/canvas.mjs';
+import { createGroup } from '../../engine/service/groups.mjs';
 import { createCanvasConnection } from '../../engine/service/canvas-connections.mjs';
 import { postMailbox } from '../../engine/service/chats.mjs';
 import { readProjection } from '../../engine/service/projection.mjs';
@@ -12,6 +13,7 @@ import { patchLayout } from '../../engine/service/units.mjs';
 import { openLedger } from '../../engine/sync/limits.mjs';
 import { dispose, makeCoreFixture } from '../core-fixture.mjs';
 import { Browser } from './chrome.mjs';
+import { captureRequestedTeam } from './team-helpers.mjs';
 
 async function settle(page) {
   await page.eval(async () => {
@@ -29,6 +31,7 @@ async function world(t) {
   await mkdir(path.join(fixture.root, 'shop'), { recursive: true });
   const context = { store: fixture.store, paths: fixture.paths, now: () => fixture.clock.now, projects: [{ name: 'shop', localPath: path.join(fixture.root, 'shop') }],
     principal: { audience: 'desktop', unitId: 'root:master' } };
+  // The Map draws projects (groups) with their agents inside, and notes; a repository or a board has no card on it (board 6-10, 6-11).
   context.ledger = openLedger({ ...context, machine: fixture.machine });
   const state = path.join(fixture.paths.mind, 'user/state'), gui = path.join(fixture.paths.mind, 'user/gui');
   await mkdir(state, { recursive: true }); await mkdir(gui, { recursive: true });
@@ -38,15 +41,13 @@ async function world(t) {
   await writeFile(path.join(gui, 'resources.json'), JSON.stringify({ format: 'hivem1nd-resources-v1', resources: [
     { id: boardId, kind: 'blueprint', title: 'Cart flow', project: 'shop', path: 'docs/flows/cart.json' },
   ] }));
-  const repo = await createCanvasCard(context, { kind: 'repository', resourceId: 'shop' });
-  const board = await createCanvasCard(context, { kind: 'board', resourceId: boardId });
   const note = await createCanvasCard(context, { kind: 'note', title: 'Shipping', text: 'Free shipping over 50 waits for the next version.' });
   for (const [from, to] of [['root:one', 'root:two'], ['root:two', 'root:one']])
     await createCanvasConnection(context, { from: `agent:${from}`, to: `agent:${to}`, kind: 'handoff' });
   await createCanvasConnection(context, { from: 'agent:root:two', to: note.ref, kind: 'context' });
   await patchLayout(context, { expectedRevision: null, nodes: { 'root:lead': { x: 28, y: 150 }, 'root:one': { x: 330, y: 64 }, 'root:two': { x: 372, y: 256 } },
-    cards: { [repo.ref]: { x: 612, y: 196 }, [board.ref]: { x: 560, y: 400 }, [note.ref]: { x: 36, y: 300 } } });
-  await createCanvasGroup(context, { title: 'Shop team', members: ['agent:root:lead', 'agent:root:one', 'agent:root:two', repo.ref, board.ref, note.ref] });
+    cards: { [note.ref]: { x: 36, y: 300 } } });
+  await createGroup(context, { title: 'Shop team', members: ['root:lead', 'root:one', 'root:two'] });
   const root = path.resolve('gui/app'), files = new Set(await readdir(root));
   let snapshot = await readProjection(context);
   const server = createServer(async (request, response) => {
@@ -101,12 +102,13 @@ test('B09 renderer shows typed free cards, actual service delivery, permission b
     await page.navigate(fixture.origin);
     await page.waitFor(() => Boolean(window.canvasTest));
     await page.eval(lang => { document.documentElement.lang = lang; window.canvasTest.store.view.settings.language = lang; window.canvasTest.render(); }, language);
-    assert.equal(await page.eval(() => document.querySelectorAll('[data-card-ref]').length), 6);
+    assert.equal(await page.eval(() => document.querySelectorAll('[data-card-ref]').length), 4, 'three agents and one note');
     assert.equal(await page.eval(() => Boolean(document.querySelector('[data-unit-id="root:overseer"]'))), false);
     await settle(page);
     const before = await page.eval(() => getComputedStyle(document.querySelector('[data-unit-id="root:one"]')).borderColor);
     await page.hover('[data-unit-id="root:one"]'); await settle(page);
-    assert.notEqual(await page.eval(() => getComputedStyle(document.querySelector('[data-unit-id="root:one"]')).borderColor), before);
+    // The colour moves with a transition; the first page of a run may not have finished it yet.
+    await page.waitFor(before => getComputedStyle(document.querySelector('[data-unit-id="root:one"]')).borderColor !== before, { args: [before], message: 'the hovered card changes its border' });
     await page.screenshot(path.join(output, `${language}-${reduced}-near.png`), [1440, 900]);
     const events = await fixture.send();
     assert.ok(events.some(event => event.name === 'message.created'));
@@ -125,6 +127,13 @@ test('B09 renderer shows typed free cards, actual service delivery, permission b
     await page.waitFor(() => window.canvasTest.map.canvasFar.value === 1); await settle(page);
     assert.equal(await page.eval(() => document.querySelector('[data-unit-id="root:one"]').dataset.far), 'true');
     assert.equal(await page.eval(() => document.querySelector('.canvas-wire').getAttribute('d').includes('C')), false);
+    await page.hover('[data-unit-id="root:one"]');
+    await page.waitFor(() => Boolean(document.querySelector('[data-tools-for="agent:root:one"]')));
+    assert.ok(await page.eval(() => {
+      const name = document.querySelector('[data-unit-id="root:one"] .canvas-far-label').getBoundingClientRect();
+      const tools = document.querySelector('[data-tools-for="agent:root:one"]').getBoundingClientRect();
+      return tools.bottom <= name.top || tools.top >= name.bottom;
+    }), 'the toolbar leaves the selected name visible');
     const labelSize = await page.eval(() => getComputedStyle(document.querySelector('.canvas-far-label')).fontSize);
     await page.screenshot(path.join(output, `${language}-${reduced}-far.png`), [1440, 900]);
     await page.eval(() => { window.canvasTest.map.view.zoom = 0.5; window.canvasTest.render(); }); await settle(page);
@@ -136,3 +145,75 @@ test('B09 renderer shows typed free cards, actual service delivery, permission b
     assert.deepEqual(page.failedRequests, []);
   });
 });
+
+test('desktop creation menus and Pending badge in English and Spanish', { timeout: 180000 }, async t => {
+  const fixture = await world(t), browser = await Browser.launch();
+  t.after(() => browser.close());
+  const output = path.resolve('.work/redesign-map');
+  await mkdir(output, { recursive: true });
+  for (const language of ['en', 'es']) {
+    const page = await browser.newPage();
+    try {
+      await page.setViewport(1440, 900, { language });
+      await page.navigate(fixture.origin);
+      await page.waitFor(() => Boolean(window.canvasTest));
+      await page.eval(async language => {
+        const { mount, renderShell, dispose } = await import('/app/main.mjs');
+        const { createPagedList } = await import('/app/lists.mjs');
+        const root = document.createElement('main');
+        root.id = 'app';
+        document.body.replaceChildren(root);
+        const app = await mount(root, { location: new URL('/gui/menu-scene', location.href), history: { replaceState() {} },
+          fetch: async () => { throw new Error('Offline menu scene'); } });
+        Object.assign(app, { layout: 'desktop', language, store: window.canvasTest.store });
+        app.api.token = 'isolated-fixture';
+        app.store.audience = 'desktop';
+        app.store.capabilities = ['unit.create', 'chat.manage', 'unit.connect', 'layout.write'];
+        const units = app.store.view.units.filter(unit => unit.role !== 'overseer');
+        app.store.view = { ...app.store.view, units, allUnits: units, settings: { ...app.store.view.settings, language } };
+        app.unitList = Object.assign(createPagedList({ api: app.api, store: app.store, name: 'units', route: '/units' }),
+          { catalog: units, items: units, status: 'ready', total: units.length });
+        for (const [id, unit] of app.store.indexes.units) if (unit.role === 'overseer') app.store.indexes.units.delete(id);
+        const cluster = { id: 'shop-team', title: 'Shop', members: ['root:one'], revision: 'scene' };
+        app.asks = { total: 1, items: [{ id: 'review', unitId: 'root:one', position: 1, state: 'pending', kind: 'review' }] };
+        window.prepareMenuScene = name => {
+          app.store.indexes.groups.clear();
+          if (name !== 'drop-empty') app.store.indexes.groups.set(cluster.id, cluster);
+          app.mode = 'map';
+          renderShell(app);
+        };
+        window.showMenuScene = name => {
+          const map = app.mapState, box = root.querySelector('.map').getBoundingClientRect();
+          const point = { x: box.left + box.width / 2, y: box.top + box.height / 3 };
+          if (name === 'more') root.querySelector('[data-action="bar-more"]').click();
+          else if (name === 'canvas') map.controller.canvasMenu({ x: 0, y: 0 }, point);
+          else if (name.startsWith('card-')) {
+            const card = map.canvasModel.cards.find(card => card.kind === name.slice(5));
+            map.controller.cardMenu(card, point);
+          } else if (name.startsWith('drop-')) map.onConnectDrop({ source: 'root:one', ...point });
+          else if (name === 'unit') map.onContextMenu({ kind: 'unit', id: 'root:one', ...point });
+          else if (name === 'cluster') map.onContextMenu({ kind: 'cluster', id: cluster.id, ...point });
+          else map.onContextMenu({ kind: 'map', ...point });
+        };
+        window.addEventListener('pagehide', () => dispose(app), { once: true });
+      }, language);
+      for (const [name, selector] of Object.entries({
+        map: 'context-create-overseer', unit: 'context-new-report', cluster: 'context-add-agent', canvas: 'context-new-note',
+        'drop-agent': 'context-new-executor', 'drop-empty': 'context-new-cluster',
+        'card-note': 'context-remove', 'card-agent': 'context-open', more: 'context-waiting', // a repository or a board has no card on the Map (board 6-11); the agent card's menu is board 6-05a
+      })) {
+        await page.eval(name => window.prepareMenuScene(name), name);
+        // An agent outside every project has no card on the Map (board 6-10), so the empty-drop scene waits for the Map only.
+        await page.waitFor(name => Boolean(document.querySelector('.shell[data-mode="map"][data-boot="ready"] .map[data-canvas="free"]' +
+          (name === 'drop-empty' ? '' : ' [data-unit-id="root:one"]'))), { args: [name] });
+        await page.eval(name => window.showMenuScene(name), name);
+        await page.waitFor(action => Boolean(document.querySelector('[data-action="' + action + '"]')), { args: [selector] });
+        if (name === 'more') assert.equal(await page.eval(() => document.querySelector('.context-badge').textContent), '1');
+        await page.screenshot(path.join(output, language + '-menu-' + name + '.png'), [1440, 900]);
+        await page.press('Escape');
+      }
+    } finally { await page.close(); }
+  }
+});
+
+test("board 2.2 shows the team created from the person's request", { timeout: 240000 }, captureRequestedTeam);

@@ -234,7 +234,8 @@ test("Electron renderer has no Node access and uses a sandbox", () => {
 
 test("Electron shows the window after the local wizard finishes loading", async () => {
   const source = await readFile(new URL("../gui/electron.mjs", import.meta.url), "utf8");
-  assert.match(source, /await createdWindow\.loadURL\(wizard\.url\);\s+if \(!hidden && !createdWindow\.isDestroyed\(\) && !createdWindow\.isVisible\(\)\) createdWindow\.show\(\);/);
+  // The one abort of that load that a Map opening over it causes is caught; the window is shown after either.
+  assert.match(source, /await createdWindow\.loadURL\(wizard\.url\);\s+\} catch \(error\) \{[^}]*\}\s+if \(!hidden && !createdWindow\.isDestroyed\(\) && !createdWindow\.isVisible\(\)\) createdWindow\.show\(\);/);
 });
 
 test("terminal setup renders descriptors and installs only after preview", async () => {
@@ -379,7 +380,7 @@ test("check output has one line per finding and JSON remains opt-in", async () =
   assert.equal(await runCli(["check", "--mind-path", "."], { stdout: human.stream, stderr: sink().stream, lifecycle }), 0);
   assert.equal(
     human.read(),
-    "Not installed on this machine: helper. Run /evolve to install.\nONEM1ND 1.1.0 is available. Run /evolve to update.\napp: 2 unread messages, 1 open task.\n",
+    "Not installed on this device: helper. Run /evolve to install.\nONEM1ND 1.1.0 is available. Run /evolve to update.\napp: 2 unread messages, 1 open task.\n",
   );
 
   const quiet = sink();
@@ -408,7 +409,7 @@ test("evolve asks for Relay setup and prints one line per client", async () => {
   assert.deepEqual(output.read().split("\n").filter((line) => /^(claude|codex|cursor|opencode|copilot):/.test(line)), [
     "claude: Relay configured now. Restart it to load Relay.",
     "codex: Relay already configured.",
-    "cursor: not available on this machine.",
+    "cursor: not available on this device.",
     "opencode: Relay not configured. Client MCP configuration contains invalid JSON; no files were changed.",
     "copilot: Relay hooks brought up to date. Restart it to load them.",
   ]);

@@ -259,10 +259,9 @@ Object.assign(cases, {
       await ctx.page.click(`${menu} summary`);
       await ctx.visible(`${menu} [data-action="remove-unit"]`);
       // The expanded menu is covered by the inspector chat, so a pointer click lands on the chat. Activate the
-      // button itself; the confirm dialog is the state a person gets from Remove unit.
+      // button itself; removing archives the agent with Undo in its toast (B21c), so no dialog asks first.
       await ctx.page.eval(sel => document.querySelector(sel)?.click(), `${menu} [data-action="remove-unit"]`);
-      const opened = await ctx.page.eval(() => Boolean(document.querySelector('dialog[data-remove-unit]')));
-      if (!opened) throw new Error('Remove did not open a dialog after the button was activated.');
+      await ctx.visible('[data-action="map-undo"]');
     },
   },
   '2.19': {

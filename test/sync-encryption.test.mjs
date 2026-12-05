@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { canonicalJson, hashBytes, uuidV8 } from '../engine/service/identity.mjs';
 import { applyPack } from '../engine/sync/apply.mjs';
 import { decodePack, encodePack, packFileName, resolveDependencies } from '../engine/sync/pack.mjs';
+import { openFolderTransport, replicate } from '../engine/sync/replicate.mjs';
 import { openSync } from '../engine/sync/store.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 
@@ -240,4 +241,28 @@ test('authentication failures leave all mind and received files unchanged, then 
   const received = JSON.parse(await readFile(path.join(fixture.paths.localDirectory, 'received', 'LAPTOP', 'head.json')));
   assert.equal(received.sequence, 1);
   assert.equal((await applyPack(sync, bytes, { provider })).replayed, true);
+});
+
+test('the chosen folder carries the same envelope: replication copies encrypted packs and a keyless reader is refused', async t => {
+  const fixture = await makeCoreFixture({ machine: 'LAPTOP' });
+  t.after(() => dispose(fixture));
+  const mirror = path.join(fixture.root, 'mirror');
+  const medium = path.join(fixture.root, 'medium');
+  const first = pack();
+  const transport = (directory, provider = keyProvider) => openFolderTransport({ directory, store: fixture.store, keyProvider: provider });
+  await transport(mirror).writePack('LAPTOP', 1, first);
+  await transport(mirror).writeHead(headFor([first]));
+  const origin = { paths: { origin: mirror }, store: fixture.store, machine: 'LAPTOP' };
+  const result = await replicate({ origin, transport: transport(medium), keyProvider });
+  assert.deepEqual(result, { pushed: 1, pulled: 0, headsPushed: 1, headsPulled: 0 });
+  const copied = await readFile(path.join(medium, 'machines', 'LAPTOP', 'packs', packFileName(1)));
+  assert.deepEqual(copied, first);
+  assert.equal(copied.includes(Buffer.from('private pack content')), false);
+  assert.throws(() => decodePack(copied), { code: 'encryption_key_missing' });
+  assert.equal(decodePack(copied, { keyProvider }).header.encryption.keyId, KEY_ID);
+  // A reader without the key cannot take the folder as a source.
+  const keyless = { paths: { origin: path.join(fixture.root, 'other') }, store: fixture.store, machine: 'DESKTOP' };
+  await assert.rejects(replicate({ origin: keyless, transport: transport(medium, null), keyProvider: null }), { code: 'encryption_key_missing' });
+  const again = await replicate({ origin, transport: transport(medium), keyProvider });
+  assert.deepEqual(again, { pushed: 0, pulled: 0, headsPushed: 0, headsPulled: 0 }, 'idempotent');
 });

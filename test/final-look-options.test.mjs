@@ -12,10 +12,10 @@ const IDS = ['modern', 'high-contrast', 'terminal', 'nocturne', 'nebula', 'txmsk
 test('the look list is Salvia, its alternates, Nocturne, then the older looks', () => {
   assert.deepEqual(LOOK_OPTIONS.map((look) => look.id), IDS);
   assert.deepEqual(LOOK_OPTIONS.map((look) => text('en', look.label)), [
-    'Salvia', 'Salvia high contrast', 'Salvia Terminal', 'Nocturne', 'Nebula', 'Waves', 'Toxic', 'Kinetic',
+    'Salvia', 'Contrast', 'Salvia Terminal', 'Nocturne', 'Nebula', 'Waves', 'Toxic', 'Kinetic',
   ]);
   assert.deepEqual(LOOK_OPTIONS.map((look) => text('es', look.label)), [
-    'Salvia', 'Salvia alto contraste', 'Salvia Terminal', 'Nocturne', 'Nebula', 'Waves', 'Toxic', 'Kinetic',
+    'Salvia', 'Contraste', 'Salvia Terminal', 'Nocturne', 'Nebula', 'Waves', 'Toxic', 'Kinetic',
   ]);
   assert.equal(new Set(LOOK_OPTIONS.map((look) => look.id)).size, IDS.length);
 });
@@ -128,7 +128,7 @@ test('shared components preserve contrast, keyboard access, themes and bounded l
         onConfirm: async () => { throw new Error(); } }) }));
     const section = element(document, 'section', { class: 'o-panel o-page', id: 'controls' });
     const input = element(document, 'input', { type: 'text', id: 'role', 'aria-describedby': 'extra-hint' });
-    section.append(labeledField(document, window.startCopy.startText('en', 'role'), window.startCopy.startText('en', 'executorHint'), input), element(document, 'p', { id: 'extra-hint', text: 'QA' }),
+    section.append(labeledField(document, window.startCopy.startText('en', 'role'), window.startCopy.startText('en', 'roleDescriptionHint'), input), element(document, 'p', { id: 'extra-hint', text: 'QA' }),
       element(document, 'label', { class: 'o-check' }, element(document, 'input', { type: 'checkbox', class: 'o-box', id: 'always' }),
         element(document, 'span', { id: 'check-label', text: window.copy.text('en', 'alwaysAllowCommand') })),
       element(document, 'div', { class: 'o-acts' },
@@ -193,7 +193,7 @@ test('shared components preserve contrast, keyboard access, themes and bounded l
     await page.eval(lang => { document.documentElement.lang = lang;
       document.getElementById('open').textContent = window.copy.text(lang, 'newConversation');
       document.querySelector('.o-fl').textContent = window.startCopy.startText(lang, 'role');
-      document.querySelector('.o-fh').textContent = window.startCopy.startText(lang, 'executorHint');
+      document.querySelector('.o-fh').textContent = window.startCopy.startText(lang, 'roleDescriptionHint');
       document.getElementById('check-label').textContent = window.copy.text(lang, 'alwaysAllowCommand');
       document.getElementById('approve').textContent = window.copy.text(lang, 'approve');
       document.getElementById('deny').textContent = window.copy.text(lang, 'deny');

@@ -54,8 +54,8 @@ test('the approved shared copy is bilingual and interpolates actual names and co
     assert.deepEqual([...pair[0].matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort(),
       [...pair[1].matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort(), key);
   }
-  assert.equal(startText('es', 'sameAsOverseer', variables), 'El mismo que el Overseer, Codex');
-  assert.equal(text('es', 'alwaysAllowCommand'), 'Permitir siempre este comando a este agente');
+  assert.equal(startText('es', 'sameAsOverseer', variables), 'Como Overseer, Codex');
+  assert.equal(text('es', 'alwaysAllowCommand'), 'Permitir siempre');
   assert.equal(text('en', 'serviceRunning', variables), 'Service running on FIXTURE');
   assert.equal(text('es', 'lastRead', variables), 'Actualizado a las 09:00');
   for (const language of ['en', 'es']) {

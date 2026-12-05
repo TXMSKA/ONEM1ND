@@ -155,7 +155,7 @@ function boundsInWindow(bounds, window) {
   return { x, y, width: Math.min(width - x, Math.max(0, Math.round(bounds.width))), height: Math.min(height - y, Math.max(0, Math.round(bounds.height))) };
 }
 
-export function createEmbeddedApps({ window, WebContentsView, session, shell, dialog, preload, secureWebPreferences, serviceOrigin, hostVersion, hidden = false, fetchImpl = fetch, writeFileImpl = writeFile, saveTimeout = 1500 }) {
+export function createEmbeddedApps({ window, WebContentsView, session, shell, dialog, preload, secureWebPreferences, serviceOrigin, hostVersion, hasContent, hidden = false, fetchImpl = fetch, writeFileImpl = writeFile, saveTimeout = 1500 }) {
   const clientId = randomUUID();
   const records = new Map();
   let active = null;
@@ -196,6 +196,10 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
     record.state = state;
     if (!window.isDestroyed()) window.webContents.send('hivem1nd:embedded-status', { app: record.app, state });
   };
+  const clearLoadTimers = record => {
+    clearTimeout(record.deadline);
+    clearTimeout(record.probe);
+  };
   const layout = () => {
     if (disposed || window.isDestroyed()) return;
     const visible = hidden || (window.isVisible() && !window.isMinimized());
@@ -206,6 +210,36 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
       const shown = active === record.app && visible && nextBounds.width > 0 && nextBounds.height > 0;
       if (shown !== record.visible) { record.visible = shown; send(record, 'host.visible', { visible: shown }); }
     }
+  };
+  const unavailable = record => {
+    if (disposed) return;
+    clearLoadTimers(record);
+    record.loaded = false;
+    status(record, 'unavailable');
+    layout();
+    activity();
+  };
+  const opening = (record, restart = false) => {
+    record.navigation++;
+    clearTimeout(record.probe);
+    record.loaded = false;
+    if (restart || record.state !== 'loading') {
+      clearTimeout(record.deadline);
+      record.deadline = setTimeout(() => {
+        unavailable(record);
+        if (!record.view.webContents.isDestroyed()) record.view.webContents.stop?.();
+      }, 12_000);
+      status(record, 'loading');
+    }
+    layout();
+    activity();
+  };
+  const load = (record, url) => {
+    const request = ++record.request;
+    opening(record, true);
+    record.view.webContents.loadURL(url).catch(error => {
+      if (request === record.request && record.state === 'loading' && error?.code !== 'ERR_ABORTED') unavailable(record);
+    });
   };
   const openExternal = value => {
     try {
@@ -233,15 +267,14 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
     const open = pendingBoard, record = records.get('blueprint');
     if (!open || !record) return;
     pendingBoard = null;
-    status(record, 'loading');
-    Promise.resolve(record.view.webContents.loadURL(blueprintOpenUrl(open))).catch(() => { if (disposed) return; record.loaded = false; status(record, 'unavailable'); layout(); activity(); });
+    load(record, blueprintOpenUrl(open));
   };
   const makeRecord = app => {
     const partition = `persist:app-${app}`;
     const appSession = session.fromPartition(partition);
     // A hidden test window never composites its native views, so its app views render offscreen to stay capturable.
     const view = new WebContentsView({ webPreferences: { ...secureWebPreferences, partition, preload, ...(hidden ? { offscreen: true } : {}) } });
-    const record = { app, view, loaded: false, visible: false, state: 'idle', saved: null };
+    const record = { app, view, loaded: false, visible: false, state: 'idle', saved: null, request: 0, navigation: 0 };
     const permission = (contents, name, origin) => contents === view.webContents && clipboardPermissions.has(name) && appOrigin(app, origin) && appOrigin(app, contents.mainFrame.url);
     appSession.setPermissionCheckHandler((contents, name, origin) => permission(contents, name, origin));
     appSession.setPermissionRequestHandler((contents, name, callback, details) => callback(permission(contents, name, details.requestingUrl ?? details.securityOrigin)));
@@ -249,6 +282,7 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
     const preventDownload = event => event.preventDefault();
     appSession.on('will-download', preventDownload);
     record.cleanup = () => {
+      clearLoadTimers(record);
       appSession.removeListener('will-download', preventDownload);
       appSession.setPermissionCheckHandler(() => false);
       appSession.setPermissionRequestHandler((_contents, _name, callback) => callback(false));
@@ -268,15 +302,32 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
     contents.on('will-frame-navigate', navigation);
     contents.on('will-redirect', navigation);
     contents.on('did-start-navigation', (_event, url, sameDocument, mainFrame) => {
-      if (mainFrame === false) return;
+      if (disposed || mainFrame === false) return;
       if (sameDocument && appOrigin(app, url)) return;
-      record.loaded = false;
-      status(record, 'loading');
-      layout();
-      activity();
+      opening(record);
+    });
+    contents.on('did-navigate', (_event, _url, responseCode) => {
+      if (responseCode >= 400) unavailable(record);
     });
     contents.on('did-finish-load', () => {
-      if (!appOrigin(app, contents.mainFrame.url)) { status(record, 'unavailable'); layout(); return; }
+      if (disposed || record.state !== 'loading') return;
+      if (!appOrigin(app, contents.mainFrame.url)) { unavailable(record); return; }
+      if (!hasContent) { ready(); return; }
+      const navigation = record.navigation;
+      const current = () => !disposed && record.navigation === navigation && record.state === 'loading';
+      const probe = async () => {
+        if (!current()) return;
+        try {
+          const rendered = await hasContent(contents.mainFrame);
+          if (!current()) return;
+          if (rendered) ready();
+          else record.probe = setTimeout(probe, 200);
+        } catch { if (current()) unavailable(record); }
+      };
+      void probe();
+    });
+    function ready() {
+      clearLoadTimers(record);
       record.loaded = true;
       status(record, 'ready');
       layout();
@@ -285,15 +336,12 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
       send(record, 'host.tokens', { tokens });
       activity();
       if (app === 'void') showText();
-    });
+    }
     contents.on('did-fail-load', (_event, code, _description, _url, mainFrame) => {
       if (mainFrame === false || code === -3) return;
-      record.loaded = false;
-      status(record, 'unavailable');
-      layout();
-      activity();
+      unavailable(record);
     });
-    contents.on('render-process-gone', () => { record.loaded = false; status(record, 'unavailable'); layout(); activity(); });
+    contents.on('render-process-gone', () => unavailable(record));
     records.set(app, record);
     return record;
   };
@@ -362,6 +410,7 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
       if (!nextTokens || Array.isArray(nextTokens) || typeof nextTokens !== 'object' || JSON.stringify(nextTokens).length > 16384) fail('invalid');
       const previousToken = token;
       const previousProject = project;
+      const previousApp = active;
       token = input.token;
       project = input.project ?? null;
       bounds = input.bounds;
@@ -373,11 +422,10 @@ export function createEmbeddedApps({ window, WebContentsView, session, shell, di
       if (active) {
         const record = records.get(active) ?? makeRecord(active);
         if (record.state === 'idle' || record.state === 'unavailable') {
-          status(record, 'loading');
           const target = active === 'blueprint' && pendingBoard ? blueprintOpenUrl(pendingBoard) : APP_TARGETS[active].url;
           if (active === 'blueprint') pendingBoard = null;
-          Promise.resolve(record.view.webContents.loadURL(target)).catch(() => { if (disposed) return; record.loaded = false; status(record, 'unavailable'); layout(); activity(); });
-        }
+          load(record, target);
+        } else if (active !== previousApp || token !== previousToken) status(record, record.state);
       }
       layout();
       for (const record of records.values()) {

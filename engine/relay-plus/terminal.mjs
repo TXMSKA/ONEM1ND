@@ -496,40 +496,47 @@ export async function runSignInTerminal(options) {
     options.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
   });
   const sessionOptions = { ...options, output, language, source, now, pause, session: null };
-  let pendingSignIn = false;
+  let pendingSignIn = null, choosingKey = false;
+  async function cancelSignIn() {
+    const { attemptId } = pendingSignIn;
+    pendingSignIn = null;
+    const outcome = await options.call('cancel-sign-in', { attemptId });
+    if (outcome.state === 'signed-out') return text(language, 'signedOut');
+    if (outcome.state === 'sign-in-cancelled') return text(language, 'signInCancelled');
+    return language === 'es' ? 'Este intento ya no está activo. No se hizo ningún cambio.' : 'This sign-in attempt is inactive. Nothing changed.';
+  }
   try {
     output.write(`${text(language, 'signInOpening')}\n`);
     let result = await options.call('sign-in');
     if (result?.state === 'sign-in-pending') {
-      pendingSignIn = true;
+      pendingSignIn = result;
       output.write(`${text(language, 'signInWaiting')}\n`);
       await Promise.resolve();
-      if (source.takeCancel() || source.indexOf('\u0003') === 0) {
-        if (source.indexOf('\u0003') === 0) source.takeChar();
-        output.write(`^C\n${text(language, 'signInCancelled')}\n`);
-        await options.call('cancel-sign-in');
-        pendingSignIn = false;
+      if (source.takeCancel()) {
+        output.write(`^C\n${await cancelSignIn()}\n`);
         return;
       }
       const progress = `${text(language, 'signInWaiting')}\n\n${text(language, 'signInBrowserHint', { url: result.url ?? '' })}\n\n${text(language, 'signInCancelHint')}`;
       output.write(progress.slice(text(language, 'signInWaiting').length + 1));
       const clearProgress = () => clearRendered(output, progress);
+      const cancelFromProgress = async () => {
+        clearProgress();
+        output.write(`${text(language, 'signInWaiting')}\n^C\n${await cancelSignIn()}\n`);
+      };
       if (result.url) await options.open?.(result.url);
-      if (source.aborted) return;
       for (;;) {
+        if (source.takeCancel()) { await cancelFromProgress(); return; }
         if (source.aborted) return;
-        if (source.takeCancel() || source.indexOf('\u0003') === 0) {
-          if (source.indexOf('\u0003') === 0) source.takeChar();
-          clearProgress();
-          output.write(`${text(language, 'signInWaiting')}\n^C\n${text(language, 'signInCancelled')}\n`);
-          await options.call('cancel-sign-in');
-          pendingSignIn = false;
+        try { result = await options.call('status'); }
+        catch (error) {
+          if (!source.takeCancel()) throw error;
+          await cancelFromProgress();
           return;
         }
-        result = await options.call('status');
+        if (source.takeCancel()) { await cancelFromProgress(); return; }
         if (source.aborted) return;
         if (result?.signInPending === false || (result?.signInPending !== true && result?.state !== 'signed-out' && result?.sync?.state !== 'signed-out')) {
-          pendingSignIn = false;
+          pendingSignIn = null;
           clearProgress();
           if (result?.state === 'signed-out') {
             output.write(`${text(language, 'signInWaiting')}\n^C\n${text(language, 'signInCancelled')}\n`);
@@ -565,6 +572,7 @@ export async function runSignInTerminal(options) {
       return;
     }
     if (email) output.write(`${text(language, 'signedInAs', { email })}\n\n`);
+    choosingKey = true;
     await choose(sessionOptions);
   } catch (error) {
     if (error?.code === 'unsupported_key_format') writeKeyFormat(output, language);
@@ -572,8 +580,7 @@ export async function runSignInTerminal(options) {
     else if (error?.code !== 'operation_cancelled') output.write(`${text(language, 'offline')}\n`);
   } finally {
     try {
-      if (pendingSignIn) { try { await options.call('cancel-sign-in'); } catch {} }
-      try { await options.call('cancel-approval'); } catch {}
+      if (choosingKey) { try { await options.call('cancel-approval'); } catch {} }
     } finally { source.stop(); }
   }
 }

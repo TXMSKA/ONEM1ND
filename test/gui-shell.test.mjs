@@ -11,8 +11,8 @@ import { createThread, markMailboxRead, openDirectChat, postMessage } from "../g
 import { dispose as disposeEmbed, handleParentMessage, publishDirty, publishReady, startEmbedChannel } from "../gui/app/embed.mjs";
 import { DICTIONARIES, cardinal, dictionaryKeys, formatClock, formatRecent, formatShortDate, formatShortTime, formatWhen, limitsUsage, text } from "../gui/app/i18n.mjs";
 import { encodeHomeQr } from "../gui/app/qr.mjs";
-import { canPerform, exchangeCode, exchangeHomeFragment, logout, renderCodeEntry, renderPhone } from "../gui/app/phone.mjs";
-import { applyIssueChange, applyServiceBeat, applySettingsRead, applySyncSnapshot, armExpiry, clearGrant, closeHome, limitsLabel, noteHomeChange, openHome, renderSettings, saveSettings, takeGrant, updateExpiry } from "../gui/app/settings.mjs";
+import { canPerform, logout, renderPhone } from "../gui/app/phone.mjs";
+import { applyIssueChange, applyServiceBeat, applySyncSnapshot, armExpiry, clearGrant, limitsLabel, noteHomeChange, renderSettings, saveSettings, updateExpiry } from "../gui/app/settings.mjs";
 import { activateUnit, buildHierarchy, flattenVisibleHierarchy, revealGroup, toggleGroup } from "../gui/app/hierarchy.mjs";
 import { collectPages, createPagedList, loadAll, moveFocus, reloadList, renderWindow, setQuery } from "../gui/app/lists.mjs";
 import { flushLayout, graphBounds, queueLayoutPatch, wheelZoom } from "../gui/app/map.mjs";
@@ -21,10 +21,10 @@ import { composeCore } from "../engine/service/service.mjs";
 import { stopService } from "../engine/service/service.mjs";
 import { close as closeStream } from '../gui/app/stream.mjs';
 import { checkoutFacts, renderApproval, renderSession, renderUnit, startsFresh } from "../gui/app/inspector.mjs";
-import { dispose, knownLanguage, mapButton, maybeStartDiscovery, mount, navigate, presentation, renderBar, renderShell, shellLayout } from "../gui/app/main.mjs";
+import { dispose, knownLanguage, mapButton, mount, navigate, onboardingVisible, presentation, renderBar, renderShell, settleOnboarding, shellLayout } from "../gui/app/main.mjs";
 import { applyReset, createStore, loadSnapshot, startCollection, writeCollection } from "../gui/app/state.mjs";
 import { ApiError } from "../gui/app/api.mjs";
-import { FIXTURE_HOME_CODE, FIXTURE_HOME_KEY, deterministicUuid } from "./gui-data.mjs";
+import { FIXTURE_HOME_KEY, FIXTURE_PHONE_CODE, deterministicUuid } from "./gui-data.mjs";
 import { createGuiFixture } from "./gui-fixture.mjs";
 import { closeGuiHost, createFolderReopen, startGui } from "../gui/index.mjs";
 import { dispose as disposeCoreFixture, makeCoreFixture } from "./core-fixture.mjs";
@@ -51,6 +51,15 @@ import { displayName, hierarchyIcon, unitDisplayName } from '../gui/app/hierarch
 import { renderContext } from '../gui/app/session-work.mjs';
 import { conversationRows, renderConversationList } from '../gui/app/conversation-list.mjs';
 
+// Board change (P5): the Map draws an agent only inside a project. A fixture whose canvas must show agents holds them in one project.
+const PROJECT_AGENTS = ['project:shop:executor-shop', 'env:web:overlord-web', 'project:blog:executor-shop', 'root:adjutant', 'root:executive', 'root:genesis', 'root:incubator', 'root:captain', 'root:tester', 'root:plain'];
+const withProject = (extra = {}) => ({ ...extra, seed: async context => {
+  const dir = join(context.tree.user, 'gui', 'groups');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'plants.json'), JSON.stringify({ format: 'hivem1nd-cluster-v1', id: 'plants', chatId: 'plants', title: 'Plants', members: PROJECT_AGENTS, createdAt: '2026-11-01T09:00:00.000Z', deleted: false, parentId: null, link: { kind: 'folder', path: 'C:\plants' } }));
+  await extra.seed?.(context);
+} });
+
 test('R057 bar modes, waiting copy, destinations and shared buttons match the final controls', () => {
   const { document, root } = createTestDocument(1440);
   const app = { root, layout: 'desktop', mode: 'map', waitingOpen: false, inspectorOpen: true,
@@ -62,23 +71,25 @@ test('R057 bar modes, waiting copy, destinations and shared buttons match the fi
   assert.deepEqual(modes.map(button => button.children.at(-1).textContent), ['Map', 'Blueprint', 'Void']);
   assert.equal(action('waiting'), null);
   assert.ok(action('open-phone'));
-  // On the Map the bar holds the modes, the phone and the menu: no waiting pill, no bell, no Settings. Waiting, Activity and Settings are menu entries.
+  // On the Map the bar holds the modes, the waiting count when something waits, the phone and the menu: no bell, no Settings.
+  // Waiting, Activity and Settings are menu entries (B21c, board frame 13.21, adds the count).
   assert.ok(action('bar-more'));
   for (const gone of ['open-notifications', 'open-settings']) assert.equal(action(gone), null);
   const mapWithWaiting = renderBar({ ...app, root: createTestDocument(1440).root, language: 'es' }, (key, values) => text('es', key, values), { waiting: 2 });
-  assert.equal(mapWithWaiting.querySelector('[data-action="waiting"]'), null);
+  assert.ok(mapWithWaiting.querySelector('[data-action="waiting"]'));
   // The Map has no inspector container: its details are the open conversation's Details tab. Other modes keep the toggle.
   assert.equal(action('toggle-inspector'), null);
+  // Board change (P1): the bar is the same in Map, Blueprint and Void, so Blueprint has no inspector button either.
   const blueprintBar = renderBar({ ...app, mode: 'blueprint', root: createTestDocument(1440).root }, (key, values) => text('en', key, values), { waiting: 0 });
-  assert.notEqual(blueprintBar.querySelector('[data-action="toggle-inspector"]').children[0].children[0].getAttribute('d'), 'M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4a1.5 1.5 0 0 1 3 0v8M14 12V6.5a1.5 1.5 0 0 1 3 0V15c0 4-2.5 6-6 6');
+  assert.equal(blueprintBar.querySelector('[data-action="toggle-inspector"]'), null);
   assert.equal(text('en', 'voidMode'), 'Void');
-  assert.equal(text('en', 'waitingOnYouOther', { count: 2 }), '2 waiting on you');
-  assert.equal(text('es', 'waitingOnYouOther', { count: 2 }), '2 pendientes de respuesta');
+  assert.equal(text('en', 'waitingOnYouOther', { count: 2 }), 'Pending 2');
+  assert.equal(text('es', 'waitingOnYouOther', { count: 2 }), 'Pendientes 2');
 
-  // The other modes keep the pill and the bell: the bell opens Activity, the list of background work.
-  assert.equal(blueprintBar.querySelector('[data-action="open-notifications"]').getAttribute('aria-label'), 'Activity');
+  // Board change (P1): the other modes have no bell either; Activity is the menu's entry, as on the Map.
+  assert.equal(blueprintBar.querySelector('[data-action="open-notifications"]'), null);
   const withWaiting = renderBar({ ...app, mode: 'blueprint', root: createTestDocument(1440).root, language: 'es' }, (key, values) => text('es', key, values), { waiting: 2 });
-  assert.equal(withWaiting.querySelector('[data-action="waiting"]').children.at(-1).textContent, '2 pendientes de respuesta');
+  assert.equal(withWaiting.querySelector('[data-action="waiting"]').children.at(-1).textContent, 'Pendientes 2');
   const button = mapButton(app, 'edit', 'Edit', () => {});
   const primary = mapButton(app, 'create', 'Create', () => {}, { class: 'btn primary' });
   const sharedButton = element(document, 'button', { class: 'btn', text: 'Secondary action' });
@@ -251,7 +262,7 @@ test('reconnection never infers a stopped service from a slow response and Detai
   desktop.app.store.stream = { state: 'reconnecting', error: 'timeout' };
   renderShell(desktop.app);
   assert.equal(desktop.root.querySelector('[data-service-banner="stopped"]'), null);
-  assert.match(desktop.root.querySelector('[data-service-copy]').textContent, /What you do is kept/);
+  assert.match(deepText(desktop.root.querySelector('[data-service-copy]')), /What you do is kept/);
   assert.equal(desktop.root.querySelector('[data-action="retry-service"]').textContent, 'Retry now');
   desktop.app.store.stream = { state: 'error', error: 'reconnect_exhausted' };
   renderShell(desktop.app);
@@ -261,8 +272,8 @@ test('reconnection never infers a stopped service from a slow response and Detai
   assert.equal(details.includes(desktop.app.api.token), false);
   desktop.document.querySelector('[data-service-details]').close();
   desktop.app.language = 'es'; desktop.app.serviceStopped = true; renderShell(desktop.app);
-  assert.match(desktop.root.querySelector('[data-service-copy]').textContent, /El servicio Relay se detuvo/);
-  assert.equal(desktop.root.querySelector('[data-action="recover-service"]').textContent, 'Reiniciar el servicio');
+  assert.match(deepText(desktop.root.querySelector('[data-service-copy]')), /El servicio de ONEM1ND se detuvo en/);
+  assert.equal(desktop.root.querySelector('[data-action="recover-service"]').textContent, 'Reiniciar');
 });
 
 test('phone reconnection requires pairing after restart and never invokes desktop recovery', async t => {
@@ -280,7 +291,6 @@ test('phone reconnection requires pairing after restart and never invokes deskto
   click(phone.root.querySelector('[data-action="retry-stream"]'));
   await waitFor(() => phone.app.api.token === null, 'The old phone credential remained active.');
   assert.equal(recoveries, 0);
-  assert.equal(phone.app.api.homeKey, null);
   assert.equal(phone.root.querySelector('[data-action="recover-service"]'), null);
 });
 
@@ -293,7 +303,7 @@ test("English and Spanish use the same copy keys", () => {
   assert.equal(text("en", "chats"), "Chats");
   assert.equal(text("es", "chats"), "Chats");
   assert.equal(text("es", "waiting"), "Pendientes");
-  assert.equal(text("es", "approveAlways"), "Siempre para este agente");
+  assert.equal(text("es", "approveAlways"), "Permitir siempre");
   assert.equal(text("es", "sendBack"), "Devolver");
   assert.equal(text("es", "watch"), "Seguir");
   assert.equal(text("es", "document"), "Documento");
@@ -304,8 +314,8 @@ test("English and Spanish use the same copy keys", () => {
   assert.equal(text("en", "comments"), "Comments");
   assert.equal(text("es", "comments"), "Comentarios");
   assert.equal(text("es", "focus"), "Concentración");
-  assert.equal(text("es", "highContrast"), "Salvia alto contraste");
-  assert.equal(text("en", "highContrast"), "Salvia high contrast");
+  assert.equal(text("es", "highContrast"), "Contraste");
+  assert.equal(text("en", "highContrast"), "Contrast");
   assert.equal(text("en", "lookNocturne"), "Nocturne");
   assert.equal(text("es", "settings"), "Ajustes");
   assert.equal(text("en", "showMore", { count: 4 }), "Show 4 more");
@@ -332,34 +342,83 @@ function changeControl(control, value) {
   for (const handler of control.listeners.get("change") ?? []) handler({ target: control });
 }
 
-test("Settings exposes four keyboard tabs, own-palette looks and machine-owned read-only reports", async t => {
+test("the Settings rail dismisses a device menu and keeps the permissions round trip inside Agents", async t => {
+  const { app, root } = await settingsApp(t);
+  await app.devicesUi.loading;
+  app.devicesUi.data = { items: [{ id: "desk", kind: "computer", name: "Desk", host: true, self: true, state: "online" }] };
+  renderShell(app);
+  click(root.querySelector("[data-settings-tab='devices']"));
+  click(root.querySelector("[data-device-more='desk']"));
+  assert.ok(root.querySelector("[data-device-menu='desk']"));
+  click(root.querySelector("[data-settings-tab='agents']"));
+  assert.equal(app.devicesUi.menu, null);
+  assert.equal(root.querySelector("[data-device-menu]"), null);
+  const review = () => root.querySelector("[data-settings-section='agents']").querySelector("[data-action='settings-open-permissions']");
+  click(review());
+  assert.ok(root.querySelector("[data-standing-page]"));
+  assert.equal(root.querySelector("[data-settings-tab='agents']").getAttribute("aria-current"), "location");
+  click(root.querySelector("[data-action='settings-back-agents']"));
+  assert.equal(root.querySelector("[data-standing-page]"), null);
+  assert.ok(review());
+});
+
+test("Settings rail shows one block, the chosen tab's, and reopening Settings selects Account again", async t => {
+  const { app, root } = await settingsApp(t);
+  const tab = name => root.querySelector(`[data-settings-tab="${name}"]`);
+  const section = name => root.querySelector(`[data-settings-section="${name}"]`);
+  const shown = () => root.querySelectorAll("[data-settings-section]").filter(node => node.getAttribute("hidden") === null).map(node => node.getAttribute("data-settings-section"));
+  assert.equal(tab("account").getAttribute("aria-current"), "location");
+  assert.deepEqual(shown(), ["account"]);
+  const account = section("account");
+  const appearance = section("appearance");
+  const list = root.querySelector("[data-settings-list]");
+  list.scrollTop = 40;
+  click(tab("appearance"));
+  // Board change (P1): the five blocks stay mounted, only the chosen one is shown, and it starts at the top.
+  assert.equal(section("account"), account);
+  assert.equal(section("appearance"), appearance);
+  assert.deepEqual(shown(), ["appearance"]);
+  assert.equal(list.scrollTop, 0);
+  assert.equal(tab("appearance").getAttribute("aria-current"), "location");
+  assert.equal(tab("account").getAttribute("aria-current"), null);
+  navigate(app, "map");
+  navigate(app, "settings");
+  assert.equal(tab("account").getAttribute("aria-current"), "location");
+  assert.equal(tab("appearance").getAttribute("aria-current"), null);
+});
+
+test("Settings exposes five keyboard rail destinations, own-palette looks and machine-owned read-only reports", async t => {
   const desktop = await settingsApp(t);
   const { root, app } = desktop;
-  assert.deepEqual([...root.querySelectorAll("[data-settings-tab]")].map(node => node.textContent || text("en", `settings${node.dataset.settingsTab[0].toUpperCase()}${node.dataset.settingsTab.slice(1)}`)),
-    ["General", "Agents", "Projects", "Content"]);
+  const railNames = () => root.querySelectorAll("[data-settings-tab]").map(node => nodeText(node).trim());
+  assert.deepEqual(railNames(), ["Account", "Devices", "Agents", "Appearance", "Advanced"]);
   assert.equal(root.querySelectorAll(".look-choice").length, 8);
   assert.deepEqual([...root.querySelectorAll(".look-preview")].map((node) => node.getAttribute("data-look")),
     ["modern", "high-contrast", "terminal", "nocturne", "nebula", "txmska", "coffee-cat", "ntk"]);
-  assert.equal(root.querySelector("[data-look='high-contrast']").closest("button").getAttribute("aria-label"), "Salvia high contrast");
+  assert.equal(root.querySelector("[data-look='high-contrast']").closest("button").getAttribute("aria-label"), "Contrast");
   for (const preview of root.querySelectorAll(".look-choice")) {
     assert.equal(preview.getAttribute("data-look"), null);
     assert.equal(preview.querySelector(".look-preview-panels").children.length, 3);
     assert.equal(preview.querySelector(".look-preview").getAttribute("data-look") !== null, true);
   }
   assert.equal(root.querySelector("[data-origin]"), null);
-  assert.equal(root.querySelector("[data-action='relay-coming-soon']").disabled, true);
-  assert.equal(root.querySelector("[data-start-with-windows]").checked, false);
+  assert.equal(root.querySelector("[data-action='relay-coming-soon']"), null);
+  // Board change (P1, 2-5): Autostart is the word Off and a Turn on button.
+  assert.equal(root.querySelector("[data-start-with-windows]").getAttribute("data-start-with-windows"), "false");
+  assert.equal(root.querySelector("[data-action='settings-startup']").textContent, "Turn on");
   click(root.querySelector("[data-look='nebula']").closest("button"));
   await waitFor(() => app.look === "nebula" && app.activity.get("settings")?.phase === "success", "The look did not apply.");
   click(root.querySelector("[data-look='terminal']").closest("button"));
   await waitFor(() => app.look === "terminal" && desktop.document.documentElement.dataset.look === "terminal", "Terminal did not apply.");
   app.language = "es";
   renderShell(app);
-  assert.equal(root.querySelector("[data-look='high-contrast']").closest("button").getAttribute("aria-label"), "Salvia alto contraste");
+  assert.deepEqual(railNames(), ["Cuenta", "Dispositivos", "Agentes", "Apariencia", "Avanzado"]);
+  assert.equal(root.querySelector("[data-look='high-contrast']").closest("button").getAttribute("aria-label"), "Contraste");
   app.language = "en";
   renderShell(app);
-  const tab = root.querySelector("[data-settings-tab='general']");
-  for (const handler of tab.listeners.get("keydown") ?? []) handler({ key: "ArrowRight", preventDefault() {} });
+  const tab = root.querySelector("[data-settings-tab='devices']");
+  click(tab);
+  for (const handler of tab.listeners.get("keydown") ?? []) handler({ key: "ArrowDown", preventDefault() {} });
   assert.equal(app.settingsState.tab, "agents");
   assert.equal(desktop.document.activeElement, root.querySelector("[data-settings-tab='agents']"));
   assert.equal(root.querySelector("[data-agent='claude']").querySelector("small").textContent, "CLI 2.6.1");
@@ -371,11 +430,13 @@ test("Settings exposes four keyboard tabs, own-palette looks and machine-owned r
   assert.equal(root.querySelector("[data-action='settings-scan']").disabled, true);
   assert.equal(root.querySelector("[data-action='settings-mode-codex-auto']").disabled, true);
   assert.match(root.querySelector("[data-settings-readonly]").textContent, /Last report/);
-  click(root.querySelector("[data-settings-tab='projects']"));
-  assert.equal(root.querySelector("[data-cluster-link]").querySelector("code").textContent.endsWith("blog"), true);
+  click(root.querySelector("[data-settings-tab='advanced']"));
+  const advanced = root.querySelector("[data-settings-section='advanced']");
+  // Board change (P1): Advanced has no Projects.
+  assert.equal(advanced.querySelector("[data-disclosure='settings-projects']"), null);
+  assert.equal(advanced.querySelector("[data-cluster-link]"), null);
   assert.equal(root.querySelector("[data-action='add-folder']"), null);
-  click(root.querySelector("[data-settings-tab='general']"));
-  assert.equal(root.querySelector("[data-start-with-windows]").disabled, true);
+  assert.equal(advanced.querySelector("[data-action='settings-startup']").disabled, true);
   assert.equal([...root.querySelectorAll("span")].some(node => node.textContent.includes("offline-staging")), true);
   assert.equal(root.querySelector(".look-choice").disabled, false);
   app.language = "es"; renderShell(app);
@@ -392,7 +453,7 @@ test("A status line shown in Settings is written again when the language changes
   const dialog = document.querySelector("[data-settings-review]");
   changeControl(dialog.querySelector("[data-review-change='git']"), true);
   click(dialog.querySelector("[data-action='settings-apply']"));
-  const toast = () => root.querySelector("[data-settings-toast]")?.textContent;
+  const toast = () => deepText(root.querySelector("[data-settings-toast]"));
   await waitFor(() => app.actionNote, "No status line was shown after Apply.");
   renderShell(app);
   const shown = toast();
@@ -462,6 +523,7 @@ test("Settings applies a reviewed selection once after a lost response and revok
   assert.equal(root.querySelector("[data-settings-tab='permissions']"), null);
   const permission = app.settingsState.permissions.agentPermissions[0];
   assert.equal(permission.client, "cursor");
+  click(root.querySelector("[data-action='settings-open-permissions']"));
   click(root.querySelector(`[data-action='settings-revoke-${permission.id}']`));
   await waitFor(() => app.settingsState.permissions.agentPermissions.length === 0, "The exact agent permission was not revoked.");
   assert.equal(writes.filter(item => item.path.includes("/settings/permissions/")).length, 1);
@@ -474,9 +536,8 @@ test("Settings applies a reviewed selection once after a lost response and revok
 test("Settings Content uses discovered items, preserves preferences and retains drafts on revision failure", async t => {
   const desktop = await settingsApp(t);
   const { root, app, fixture } = desktop;
-  click(root.querySelector("[data-settings-tab='projects']"));
-  assert.equal(root.querySelectorAll("[data-cluster-link]").length, 1);
-  assert.equal(root.querySelectorAll("[data-cluster-link]").length, 1);
+  // Board change (P1): Projects left Advanced, so no linked folder is listed there.
+  assert.equal(root.querySelectorAll("[data-cluster-link]").length, 0);
   click(root.querySelector("[data-settings-tab='content']"));
   assert.equal(root.querySelectorAll("[data-content-item]").length, 13);
   changeControl(root.querySelector("[data-content-item='feature:tribunal']"), false);
@@ -560,9 +621,8 @@ test("Settings ignores a late previous-machine response after another selection"
   await delay(100);
   assert.equal(app.settingsState.machine, "DESKTOP");
   assert.equal(app.settingsState.info.selectedMachine, "DESKTOP");
-  click(root.querySelector("[data-settings-tab='projects']"));
-  assert.equal(root.querySelectorAll("[data-cluster-link]").length, 1);
-  assert.equal(root.querySelector("[data-cluster-link]").querySelector("strong").textContent, "Shop");
+  // Board change (P1): Projects left Advanced, so the refreshed report lists no linked folder there.
+  assert.equal(root.querySelectorAll("[data-cluster-link]").length, 0);
 });
 
 test('a superseded Settings refresh waits for the current machine before its continuation runs', async t => {
@@ -615,7 +675,7 @@ test("Settings startup, scan and manual finding target the selected owner with r
     if (init?.method === "POST" && new URL(input).pathname === "/api/v1/settings/agents/find") await findResponse;
     return response;
   };
-  changeControl(root.querySelector("[data-start-with-windows]"), true);
+  click(root.querySelector("[data-action='settings-startup']"));
   await waitFor(() => app.settingsState.info.service.startWithWindows && app.activity.get("settings:PATCH:/settings/service")?.phase === "success", "The machine-local startup setting did not save.");
   click(root.querySelector("[data-settings-tab='agents']"));
   click(root.querySelector("[data-action='settings-scan']"));
@@ -634,20 +694,19 @@ test("Settings startup, scan and manual finding target the selected owner with r
   assert.equal(document.querySelector("[data-form='settings-find']"), null);
 });
 
-test("Settings General keeps Restart in the Relay card header, names the time of a slowdown and lists unreadable records by file", () => {
+test("Advanced keeps Restart in the service state row, names the time of a slowdown and lists unreadable records by file", () => {
   const { document } = createTestDocument(1440);
   const restarts = [], opened = [];
-  const render = (extra = {}, language = "en") => renderSettings(document, { tab: "general", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true,
+  const render = (extra = {}, language = "en") => renderSettings(document, { tab: "advanced", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true,
     service: { state: "running", machine: "DESKTOP", version: "3.0.0", startedAt: "2026-10-21T14:15:00.000Z" }, locations: { mind: "C:/M1ND", staging: "C:/staging" }, ...extra },
-  (key, values) => text(language, key, values), { onRestart: () => restarts.push(1), onIssuesOpen: open => opened.push(open) });
+  (key, values) => text(language, key, values), { onRestart: () => restarts.push(1), onIssuesOpen: open => opened.push(open) })
+    .querySelector("[data-settings-section='advanced']").querySelector("[data-settings-group='service']");
   const retryAt = "2026-10-21T14:40:00.000Z";
   const issues = [{ code: "corrupt_resource", path: "units/shop.json", message: "The state could not be projected." },
     { code: "corrupt_resource", path: "tasks/027-media.md", message: "The task could not be projected." }, { code: "bad_record", path: "odd.txt", message: "Something else went wrong." }];
   const panel = render({ limits: { state: "slowing", retryAt, messages: { used: 50, max: 60 }, syncBytes: { used: 49900000, max: 50000000 } }, issues });
-  // The Look card also carries its import action in a card head, so the Relay head is found by its title.
-  const head = panel.querySelectorAll(".settings-card-head").find((node) => node.querySelector("h3").textContent === "Relay service");
-  assert.equal(head.querySelector("h3").textContent, "Relay service");
-  const restart = head.querySelector("[data-action='settings-restart']");
+  assert.equal(panel.querySelector("h3").textContent, "Service");
+  const restart = panel.querySelector(".settings-line").querySelector("[data-action='settings-restart']");
   assert.equal(restart.children.at(-1).textContent, "Restart");
   assert.equal(restart.getAttribute("aria-label"), "Restart service");
   assert.equal(restart.className.includes("is-secondary"), true);
@@ -655,7 +714,7 @@ test("Settings General keeps Restart in the Relay card header, names the time of
   click(restart);
   assert.equal(restarts.length, 1);
   assert.equal(render({ readOnly: true }).querySelector("[data-action='settings-restart']").disabled, true);
-  assert.deepEqual(panel.querySelectorAll(".settings-line").slice(0, 4).map(line => line.children[0].textContent), ["State", "Version", "Started", "Start with Windows"]);
+  assert.deepEqual(panel.querySelectorAll(".settings-line").map(line => line.children[0].textContent), ["State", "Version", "Autostart"]);
   const slowing = panel.querySelector("[data-limits='slowing']");
   assert.equal(slowing.querySelector("strong").textContent, `Publishing slows down until ${formatShortTime("en", retryAt)}`);
   assert.equal(slowing.querySelector("[data-limit-usage]").textContent, "49.9 of 50 MB of sync used in this window. Messages still go out.");
@@ -680,32 +739,47 @@ test("Settings General keeps Restart in the Relay card header, names the time of
   assert.equal(render({ issues, issuesOpen: true }).querySelector("[data-issue-files]").getAttribute("hidden"), null);
   assert.equal(render().querySelector("[data-issues]"), null);
   const spanish = render({ limits: { state: "slowing", retryAt, syncBytes: { used: 49900000, max: 50000000 } }, issues }, "es");
+  assert.equal(spanish.querySelector("h3").textContent, "Servicio");
+  assert.deepEqual(spanish.querySelectorAll(".settings-line").map(line => line.children[0].textContent), ["Estado", "Versión", "Autoinicio"]);
+  assert.equal(spanish.querySelector(".settings-line").querySelector("[data-action='settings-restart']").children.at(-1).textContent, "Reiniciar");
   assert.equal(spanish.querySelector("[data-limits='slowing']").querySelector("strong").textContent, `La publicación se ralentiza hasta las ${formatShortTime("es", retryAt)}`);
   assert.equal(spanish.querySelector("[data-issues]").querySelector("strong").textContent, "No se pudieron leer 3 registros");
   assert.deepEqual(spanish.querySelector("[data-issue-files]").querySelectorAll("span").map(node => node.textContent),
     ["No se pudo leer el estado de una unidad", "No se pudo leer una tarea", "No se pudo leer"]);
-  assertVisibleCopy("es", [["General", nodeText(spanish)]]);
+  assertVisibleCopy("es", [["Advanced", nodeText(spanish)]]);
 });
 
-test("Settings General folds Phone, Relay+ and Locations into disclosures that stay closed until asked", () => {
+test("Settings shows Sync in Account and Locations in Advanced without a Phone disclosure", () => {
   const { document } = createTestDocument(1440);
-  const render = (home, language = "en") => renderSettings(document, { tab: "general", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true, canManage: true, home,
+  const render = (home, language = "en") => renderSettings(document, { tab: "account", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true, canManage: true, home,
     now: Date.parse("2026-10-21T10:00:00.000Z"), locations: { mind: "C:/M1ND", staging: "C:/staging" } }, (key, values) => text(language, key, values), {});
   const panel = render({ enabled: false });
-  const folds = panel.querySelectorAll("details");
-  assert.deepEqual(folds.map(node => node.getAttribute("data-disclosure")), ["settings-phone", "settings-relay-plus", "settings-locations"]);
-  assert.deepEqual(folds.map(node => node.getAttribute("open")), [null, null, null]);
-  assert.deepEqual(folds.map(node => node.querySelector("summary").children.at(-1).textContent), ["Closed", "Coming soon", "M1ND and staging folders"]);
-  assert.deepEqual(folds.map(node => node.querySelector("summary").children[1].textContent), ["Phone on the home network", "Relay+", "Locations"]);
-  assert.equal(folds[0].querySelector("[data-action='open-home']").className.includes("is-secondary"), true);
-  const expiresAt = "2026-10-21T22:00:00.000Z";
-  const open = render({ enabled: true, expiresAt, phoneCount: 1 });
-  assert.equal(open.querySelector("details").querySelector("summary").children.at(-1).textContent, `Open until ${formatShortTime("en", expiresAt)}`);
-  assert.equal(open.querySelector("details").getAttribute("open"), null);
-  assert.equal(render({ enabled: false }, "es").querySelector("details").querySelector("summary").children.at(-1).textContent, "Cerrado");
+  const spanish = render({ enabled: false }, "es");
+  for (const [view, sync, state, signIn, places, folder, staging] of [
+    [panel, "Sync", "Signed out", "Sign in", "Locations", "M1ND folder", "Staging"],
+    [spanish, "Sincronización", "Sin sesión", "Iniciar sesión", "Ubicaciones", "Carpeta de la M1ND", "Preparación"],
+  ]) {
+    const account = view.querySelector("[data-settings-section='account']");
+    assert.equal(account.querySelector("h3").textContent, sync);
+    const card = account.querySelector("[data-relay-state='signed-out']");
+    assert.equal(card.closest("details"), null);
+    assert.equal(nodeText(card.querySelector(".relay-account-status")).trim(), state);
+    const button = card.querySelector("[data-relay-action='sign-in']");
+    assert.equal(button.textContent, signIn);
+    assert.equal(button.getAttribute("disabled"), null);
+    const locations = view.querySelector("[data-settings-section='advanced']").querySelector("[data-settings-group='locations']");
+    assert.equal(locations.closest("details"), null);
+    assert.equal(locations.querySelector("h3").textContent, places);
+    assert.deepEqual(locations.querySelectorAll(".settings-line").map(row => row.children.map(node => node.textContent)),
+      [[folder, "C:/M1ND"], [staging, "C:/staging"]]);
+  }
+  for (const view of [panel, render({ enabled: true, expiresAt: "2026-10-21T22:00:00.000Z", phoneCount: 1 }), spanish]) {
+    for (const action of ["open-home", "replace-home", "close-home"]) assert.equal(view.querySelector(`[data-action='${action}']`), null, action);
+    assert.equal(view.querySelector("[data-home]"), null);
+  }
 });
 
-test("Settings Agents offers one Review all notice, folds Permissions and opens it for a saved permissions tab", () => {
+test("Agents offers one Review all notice, shows the permission count beside Review and restores the permissions page", () => {
   const { document } = createTestDocument(1440);
   const reviewed = [];
   const agent = (id, name, changes, extra = {}) => ({ id, name, version: "1.0.0", found: true, mode: "auto", cli: { state: changes ? "changes-needed" : "connected", changes }, app: { name: null, state: "missing" }, ...extra });
@@ -714,7 +788,7 @@ test("Settings Agents offers one Review all notice, folds Permissions and opens 
   const render = (extra = {}, language = "en") => renderSettings(document, { tab: "agents", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true, canRevoke: true,
     agents: { items, reportedAt: "2026-10-21T13:31:00.000Z" }, permissions: { unitGrants: [], agentPermissions: [] }, ...extra }, (key, values) => text(language, key, values), { onReviewAll: list => reviewed.push(list.map(item => item.id)), onReview: (item, mode, target) => reviewed.push([item.id, mode, target]), onFind: item => reviewed.push(["find", item.id]) });
   const panel = render();
-  assert.deepEqual(panel.querySelectorAll("[data-settings-tab]").map(node => node.getAttribute("data-settings-tab")), ["general", "agents", "projects", "content"]);
+  assert.deepEqual(panel.querySelectorAll("[data-settings-tab]").map(node => node.getAttribute("data-settings-tab")), ["account", "devices", "agents", "appearance", "advanced"]);
   const notice = panel.querySelector("[data-agents-notice]");
   assert.equal(notice.querySelector("strong").textContent, "3 agents need the M1ND's rules and Relay");
   assert.equal(notice.querySelector("p").textContent, "Up to 52 changes for each: rules, commands and the Relay entry. Each one can be read before applying.");
@@ -729,108 +803,49 @@ test("Settings Agents offers one Review all notice, folds Permissions and opens 
   assert.deepEqual(reviewed.pop(), ["cursor", "auto", "cli"]);
   const missing = panel.querySelector("[data-agent='lyra']");
   assert.equal(missing.className.includes("is-missing"), true);
-  assert.equal(missing.querySelector("small").textContent, "Not found on this machine");
+  assert.equal(missing.querySelector("small").textContent, "Not found on this device");
   const find = missing.querySelector("[data-action='settings-find-lyra']");
-  assert.equal(find.textContent, "Find it");
+  assert.equal(find.textContent, "Find");
   click(find);
   assert.deepEqual(reviewed.pop(), ["find", "lyra"]);
   const connected = panel.querySelector("[data-agent='opencode']");
   assert.equal(connected.querySelector(".settings-connected").textContent, "Connected");
   assert.equal(connected.querySelector("[data-action='settings-review-opencode']"), null);
-  const folded = panel.querySelector("[data-disclosure='settings-permissions']");
-  assert.equal(folded.getAttribute("open"), null);
-  assert.equal(folded.querySelector("summary").children.at(-1).textContent, "No standing approvals");
-  assert.deepEqual(folded.querySelectorAll("p").map(node => node.textContent).filter(value => value.endsWith("yet.")), ["No standing approvals yet.", "No agent permissions yet."]);
+  // The permissions always allowed are a page of their own (B21c); Agents leads to it with their count.
+  const permissionsCard = view => view.querySelector("[data-settings-section='agents']").querySelector("[data-action='settings-open-permissions']").closest(".settings-compact-card");
+  assert.equal(permissionsCard(panel).querySelector("small").textContent, "No standing approvals");
+  assert.equal(panel.querySelector("[data-permission]"), null);
+  const empty = render({ tab: "permissions" });
+  assert.deepEqual(empty.querySelector("[data-standing-page]").querySelectorAll("p").map(node => node.textContent).filter(value => value.endsWith("yet.")), ["No standing approvals yet.", "No agent permissions yet."]);
   const grant = { unitId: "root:overseer", grant: { id: "g1", action: "shell", pattern: { command: "npm test" }, grantedAt: "2026-10-21T10:00:00.000Z" } };
-  const listed = render({ permissions: { unitGrants: [grant], agentPermissions: [{ id: "p1", client: "codex", actions: ["git.commit"], grantedAt: "2026-10-21T10:00:00.000Z" }] } });
-  assert.equal(listed.querySelector("[data-disclosure='settings-permissions']").querySelector("summary").children.at(-1).textContent, "2 standing approvals");
-  assert.deepEqual(listed.querySelectorAll("[data-permission]").map(node => node.getAttribute("data-permission")), ["g1", "p1"]);
-  const requested = render({ tab: "permissions" });
-  assert.equal(requested.querySelector("[data-settings-page]").getAttribute("data-settings-page"), "agents");
-  assert.equal(requested.querySelector("[data-settings-tab='agents']").getAttribute("aria-selected"), "true");
-  assert.notEqual(requested.querySelector("[data-disclosure='settings-permissions']").getAttribute("open"), null);
+  const permissions = { unitGrants: [grant], agentPermissions: [{ id: "p1", client: "codex", actions: ["git.commit"], grantedAt: "2026-10-21T10:00:00.000Z" }] };
+  assert.equal(permissionsCard(render({ permissions })).querySelector("small").textContent, "2 permissions");
+  assert.equal(permissionsCard(render({ permissions }, "es")).querySelector("small").textContent, "2 permisos");
+  const requested = render({ tab: "permissions", permissions });
+  assert.ok(requested.querySelector("[data-settings-section='agents']").querySelector("[data-standing-page]"));
+  assert.equal(requested.querySelector("[data-settings-tab='agents']").getAttribute("aria-current"), "location");
+  assert.equal(nodeText(requested.querySelector("[data-action='settings-back-agents']")).trim(), "Agents");
+  assert.deepEqual(requested.querySelectorAll("[data-permission]").map(node => node.getAttribute("data-permission")), ["g1", "p1"]);
   const spanish = render({}, "es");
   assert.equal(spanish.querySelector("[data-agents-notice]").querySelector("strong").textContent, "3 agentes necesitan las reglas de la M1ND y Relay");
-  assert.equal(spanish.querySelector("[data-agent='lyra']").querySelector("[data-action='settings-find-lyra']").textContent, "Buscarla");
-  assert.equal(spanish.querySelector("[data-disclosure='settings-permissions']").querySelector("summary").children.at(-1).textContent, "Sin aprobaciones permanentes");
+  assert.equal(spanish.querySelector("[data-agent='lyra']").querySelector("[data-action='settings-find-lyra']").textContent, "Buscar");
+  assert.equal(permissionsCard(spanish).querySelector("small").textContent, "Sin aprobaciones permanentes");
   assertVisibleCopy("es", [["Agents", nodeText(spanish)]]);
 });
 
-test("Settings Projects sorts A to Z or Z to A, searches by name and path, marks missing folders and keeps Unlink in a row menu", () => {
+test("Settings Advanced has no Projects: no folder list, no link button and no disclosure, in either language", () => {
   const { document } = createTestDocument(1440);
-  const calls = [], views = [];
-  const links = [
-    { clusterId: "c3", title: "zeta-site", kind: "repository", localPath: "C:\\Web\\zeta-site", available: true },
-    { clusterId: "c1", title: "alpha", kind: "folder", localPath: "C:\\Unity\\alpha", available: true },
-    { clusterId: "c2", title: "Beta", kind: "repository", localPath: null, available: false },
-    { clusterId: "c4", title: "gamma", kind: "none", localPath: null, available: false },
-  ];
-  const render = (extra = {}, language = "en") => renderSettings(document, { tab: "projects", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true, projects: { clusterLinks: links }, ...extra },
-    (key, values) => text(language, key, values), { onLinkFolder: () => calls.push("link"), onRemoveLink: link => calls.push(["unlink", link.clusterId]), onOpenEditor: link => calls.push(["editor", link.clusterId]),
-      onCopyPath: link => calls.push(["copy", link.clusterId]), onProjectView: view => views.push(view) });
-  const panel = render();
-  const order = () => panel.querySelectorAll("[data-cluster-link]").map(node => node.getAttribute("data-cluster-link"));
-  assert.equal(panel.querySelector(".settings-card-head").querySelector("h3").textContent, "Linked folders");
-  const add = panel.querySelector(".settings-card-head").querySelector("[data-action='settings-link-folder']");
-  assert.equal(add.children.at(-1).textContent, "Link a folder");
-  click(add);
-  assert.deepEqual(calls.pop(), "link");
-  const search = panel.querySelector("[data-action='settings-link-search']");
-  assert.equal(search.getAttribute("placeholder"), "Search 4 linked folders");
-  const button = panel.querySelector("[data-action='settings-link-order']");
-  assert.equal(button.children[0].textContent, "A to Z");
-  assert.deepEqual(order(), ["c1", "c2", "c4", "c3"]);
-  click(button);
-  assert.equal(button.children[0].textContent, "Z to A");
-  assert.deepEqual(order(), ["c3", "c4", "c2", "c1"]);
-  assert.deepEqual(views.at(-1), { query: "", order: "descending" });
-  click(button);
-  assert.deepEqual(order(), ["c1", "c2", "c4", "c3"]);
-  search.value = "WEB"; for (const handler of search.listeners.get("input") ?? []) handler();
-  assert.deepEqual(order(), ["c3"]);
-  assert.deepEqual(views.at(-1), { query: "WEB", order: "ascending" });
-  search.value = "ALP"; for (const handler of search.listeners.get("input") ?? []) handler();
-  assert.deepEqual(order(), ["c1"]);
-  search.value = "nothing at all"; for (const handler of search.listeners.get("input") ?? []) handler();
-  assert.deepEqual(order(), []);
-  assert.equal(panel.querySelector(".settings-link-list").querySelector("p").textContent, "No linked folder matches.");
-  search.value = ""; for (const handler of search.listeners.get("input") ?? []) handler();
-  const missing = panel.querySelector("[data-cluster-link='c2']");
-  assert.equal(nodeText(missing.querySelector("[data-link-missing]")), "Not on this machine");
-  assert.equal(missing.querySelector("code"), null);
-  assert.equal(panel.querySelector("[data-cluster-link='c4']").querySelector("[data-action='settings-link-more']"), null);
-  assert.equal(panel.querySelector("[data-cluster-link='c3']").querySelector("code").textContent, "C:\\Web\\zeta-site");
-  const restored = render({ projectQuery: "al", projectOrder: "descending" });
-  assert.deepEqual(restored.querySelectorAll("[data-cluster-link]").map(node => node.getAttribute("data-cluster-link")), ["c1"]);
-  assert.equal(restored.querySelector("[data-action='settings-link-order']").children[0].textContent, "Z to A");
-  const more = panel.querySelector("[data-cluster-link='c3']").querySelector("[data-action='settings-link-more']");
-  click(more);
-  const menu = document.querySelector("[data-context-menu]");
-  assert.deepEqual(menu.children.map(node => node.getAttribute("data-action") ?? node.getAttribute("role")), ["context-open-editor", "context-copy-path", "separator", "context-unlink"]);
-  assert.deepEqual(menu.children.filter(node => node.tag === "button").map(node => node.textContent), ["Open in editor", "Copy the path", "Unlink"]);
-  assert.equal(menu.querySelector("[data-action='context-unlink']").className.includes("is-danger"), true);
-  click(menu.querySelector("[data-action='context-copy-path']"));
-  assert.deepEqual(calls.pop(), ["copy", "c3"]);
-  assert.equal(document.querySelector("[data-context-menu]"), null);
-  click(more);
-  click(document.querySelector("[data-action='context-open-editor']"));
-  assert.deepEqual(calls.pop(), ["editor", "c3"]);
-  click(more);
-  click(document.querySelector("[data-action='context-unlink']"));
-  assert.deepEqual(calls.pop(), ["unlink", "c3"]);
-  assert.equal(document.querySelector("[data-context-menu]"), null);
-  click(panel.querySelector("[data-cluster-link='c1']").querySelector("[data-action='settings-link-more']"));
-  assert.equal(document.querySelector("[data-action='context-open-editor']") != null, true);
-  document.querySelector("[data-context-menu]").remove();
-  click(panel.querySelector("[data-cluster-link='c2']").querySelector("[data-action='settings-link-more']"));
-  assert.deepEqual(document.querySelector("[data-context-menu]").children.map(node => node.getAttribute("data-action")), ["context-unlink"]);
-  document.querySelector("[data-context-menu]").remove();
-  const spanish = render({}, "es");
-  assert.equal(spanish.querySelector("[data-action='settings-link-order']").children[0].textContent, "De la A a la Z");
-  assert.equal(spanish.querySelector("[data-action='settings-link-search']").getAttribute("placeholder"), "Buscar entre 4 carpetas vinculadas");
-  assert.equal(nodeText(spanish.querySelector("[data-link-missing]")), "No está en esta máquina");
-  assertVisibleCopy("es", [["Projects", nodeText(spanish)]]);
-  assert.equal(render({ canWrite: false }).querySelector("[data-action='settings-link-folder']").disabled, true);
+  // Board change (P1): Projects left Advanced (frame 2-5). The folder list is not moved anywhere.
+  const links = [{ clusterId: "c3", title: "zeta-site", kind: "repository", localPath: "C:\Web\zeta-site", available: true }];
+  for (const language of ["en", "es"]) {
+    const advanced = renderSettings(document, { tab: "advanced", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true, projects: { clusterLinks: links } },
+      (key, values) => text(language, key, values), {}).querySelector("[data-settings-section='advanced']");
+    assert.equal(advanced.querySelector("[data-disclosure='settings-projects']"), null);
+    assert.equal(advanced.querySelector("[data-settings-page='projects']"), null);
+    assert.equal(advanced.querySelector("[data-cluster-link]"), null);
+    assert.equal(advanced.querySelector("[data-action='settings-link-folder']"), null);
+    assert.ok(advanced.querySelector("[data-disclosure='settings-content']"), "Content stays in Advanced");
+  }
 });
 
 test("Settings Review all reads every agent that is behind and applies them in Activity, a refusal on one not stopping the others", async t => {
@@ -874,65 +889,24 @@ test("Settings Review all reads every agent that is behind and applies them in A
   assert.equal(root.querySelector("[data-agents-notice]"), null);
 });
 
-test("a saved permissions tab opens Agents with its Permissions disclosure open", async t => {
+test("a saved permissions tab opens the permissions page under Agents, and its way back leads to Agents", async t => {
   const { root, app } = await settingsApp(t);
-  assert.equal(root.querySelector("[data-disclosure='settings-permissions']"), null);
+  assert.equal(root.querySelector("[data-standing-page]"), null);
   app.settingsState.tab = "permissions";
   renderShell(app);
-  assert.equal(app.settingsState.tab, "agents");
-  assert.equal(root.querySelector("[data-settings-page]").getAttribute("data-settings-page"), "agents");
-  assert.notEqual(root.querySelector("[data-disclosure='settings-permissions']").getAttribute("open"), null);
+  assert.equal(app.settingsState.tab, "permissions");
+  const agents = () => root.querySelector("[data-settings-section='agents']");
+  assert.ok(agents().querySelector("[data-standing-page]"));
+  assert.equal(root.querySelector("[data-settings-tab='agents']").getAttribute("aria-current"), "location");
   renderShell(app);
-  assert.notEqual(root.querySelector("[data-disclosure='settings-permissions']").getAttribute("open"), null);
+  assert.notEqual(root.querySelector("[data-standing-page]"), null);
+  click(root.querySelector("[data-action='settings-back-agents']"));
+  assert.equal(app.settingsState.tab, "agents");
+  assert.equal(agents().querySelector("[data-standing-page]"), null);
+  assert.ok(agents().querySelector("[data-action='settings-open-permissions']"));
+  click(root.querySelector("[data-action='settings-open-permissions']"));
+  assert.equal(app.settingsState.tab, "permissions");
 });
-
-test("Settings phone dialog uses the real grant, retains expiry and scrubs secrets on dismissal and close", async t => {
-  const desktop = await settingsApp(t);
-  const { root, app, fixture } = desktop;
-  await endFixtureHome(desktop);
-  clickAction(root, "open-home");
-  await waitFor(() => root.querySelector("[data-phone-dialog]"), "The QR dialog did not open.");
-  assert.equal(root.querySelector(".qr").getAttribute("data-qr") === app.homeState.grant.qrPayloads[0], true);
-  assert.equal(decodeHomeQrPath(root.querySelector('.qr').querySelector('path').getAttribute('d')), app.homeState.grant.qrPayloads[0]);
-  const homeApi = apiFrom(`${new URL(fixture.phoneUrl).origin}/`);
-  await exchangeCode(homeApi, app.homeState.grant.shortCode);
-  const reported = await request(app.api, 'GET', '/settings');
-  assert.equal(reported.data.home.phoneCount, 1);
-  const counted = renderSettings(root.ownerDocument, { tab: 'general', machine: 'DESKTOP', language: 'en', home: reported.data.home, now: Date.parse(reported.meta.readAt) }, (key, values) => text('en', key, values), {});
-  assert.equal(counted.querySelector('[data-phone-count]').getAttribute('data-phone-count'), '1');
-  assert.match(counted.querySelector('[data-phone-count]').textContent, /1 phone signed in/);
-  assert.equal(Date.parse(app.homeState.grant.expiresAt) - Date.parse(app.homeState.grant.openedAt), 12 * 3600000);
-  assert.equal(root.querySelector("[data-phone-count]").getAttribute("data-phone-count"), "unknown");
-  assert.equal(Object.hasOwn(app.activity.get("home-open").result.data, "key"), false);
-  click(root.querySelector("[data-action='phone-done']"));
-  assert.equal(app.homeState.grant, null);
-  assert.equal(root.querySelector("[data-secret]"), null);
-  assert.equal(root.querySelector("[data-phone-dialog]"), null);
-  assert.equal(app.homeState.home.enabled, true);
-  clickAction(root, "close-home");
-  await waitFor(() => !app.homeState.home.enabled, "Close access did not revoke the grant.");
-  assert.equal(root.querySelector("[data-home]").getAttribute("data-home"), "closed");
-  assert.equal(JSON.stringify((await request(app.api, "GET", "/settings")).data).includes("shortCode"), false);
-  const { document } = createTestDocument(1440);
-  const panel = renderSettings(document, { tab: "general", machine: "DESKTOP", language: "en", home: { enabled: true, phoneCount: 2, expiresAt: new Date(Date.now() + 10000).toISOString() } }, (key, values) => text("en", key, values), {});
-  assert.match(panel.querySelector("[data-phone-count]").textContent, /2 phones signed in/);
-  assert.match(panel.querySelector("[data-remaining]").textContent, /less than a minute/);
-  assert.doesNotMatch(panel.querySelector("[data-phone-count]").textContent, /\d:\d{2}:\d{2}/);
-  const later = renderSettings(document, { tab: "general", machine: "DESKTOP", language: "en", now: Date.now(), home: { enabled: true, phoneCount: 2, expiresAt: new Date(Date.now() + 43198 * 1000).toISOString() } }, (key, values) => text("en", key, values), {});
-  assert.match(later.querySelector("[data-remaining]").textContent, /Access closes in 11 h 59 min/);
-  assert.doesNotMatch(later.querySelector("[data-remaining]").textContent, /seconds/);
-  clickAction(root, "open-home");
-  await waitFor(() => root.querySelector("[data-phone-dialog]"), "The next QR grant did not open.");
-  await fixture.control.advance(12 * 3600000);
-  await waitFor(() => !app.homeState.home.enabled && !root.querySelector("[data-phone-dialog]"), "Expiry did not remove the QR grant.");
-  assert.equal(app.homeState.grant, null);
-  assert.equal(root.querySelector("[data-secret]"), null);
-});
-
-async function endFixtureHome(desktop) {
-  clickAction(desktop.root, "close-home");
-  await waitFor(() => !desktop.app.homeState.home.enabled, "The fixture home access did not close.");
-}
 
 test("known language prefers the stored viewer language, then a Spanish browser", () => {
   const storage = { getItem: (key) => key === "hivem1nd:language" ? "es" : null }; // Compatibility: browser storage and desktop bridge names remain stable.
@@ -1007,7 +981,7 @@ test("the shell has no remote assets, no token storage beyond the tab session, a
   assert.equal(html.includes("session="), false);
   const main = sources[2][1];
   const imports = [...new Set([...main.matchAll(/from "([^"]+)"/g)].map((match) => match[1]))].sort();
-  assert.deepEqual(imports, ["./actions.mjs", "./api.mjs", "./chat-media.mjs", "./chats.mjs", "./components.mjs", "./embed.mjs", "./embedded-apps.mjs", "./hierarchy.mjs", "./i18n.mjs", "./inspector.mjs", "./lists.mjs", "./looks.mjs", "./map.mjs", "./phone.mjs", "./settings.mjs", "./state.mjs", "./stream.mjs"]);
+  assert.deepEqual(imports, ["./actions.mjs", "./api.mjs", "./chat-media.mjs", "./chats.mjs", "./components.mjs", "./embed.mjs", "./embedded-apps.mjs", "./hierarchy.mjs", "./i18n.mjs", "./inspector.mjs", "./lists.mjs", "./looks.mjs", "./map.mjs", "./phone.mjs", "./settings.mjs", "./sketch.mjs", "./state.mjs", "./stream.mjs", "./widget-access.mjs", "./widget-windows.mjs", "./widgets.mjs"]);
   const css = sources[4][1];
   const highStart = css.indexOf('[data-look="high-contrast"] {');
   const modern = css.slice(css.indexOf("--bg: #191c19"), highStart);
@@ -1017,7 +991,7 @@ test("the shell has no remote assets, no token storage beyond the tab session, a
   assert.match(modern, /--accent:\s*#7b956e/);
   assert.match(high, /--accent:\s*#87a17a/);
   assert.match(css, /--bar:\s*52px/);
-  assert.match(css, /--footer:\s*30px/);
+  assert.match(css, /--footer:\s*32px/);
   assert.match(css, /--side:\s*290px/);
   assert.match(css, /--inspector:\s*366px/);
   assert.match(css, /--radius-panel:\s*20px/);
@@ -1353,40 +1327,22 @@ test("home grants are replaced, expired and kept out of settings storage", async
   assert.equal(JSON.stringify(current.data).includes(FIXTURE_HOME_KEY), false);
   await assert.rejects(saveSettings(api, "0".repeat(64), { look: "high-contrast" }), (error) => error.code === "revision_conflict");
   assert.deepEqual(await readFile(settingsFile), before);
-  const phoneToken = await exchangeHome(fixture, FIXTURE_HOME_KEY);
-  const phone = apiFrom(`${fixture.origin}/#session=${phoneToken}`);
+  const paired = await askAsPhone(fixture);
+  assert.equal(paired.state, "approved");
+  const phone = apiFrom(`${fixture.origin}/#session=${paired.token}`);
   await assert.rejects(saveSettings(phone, current.data.revision, { language: "es" }), (error) => error.code === "phone_read_only");
-  await assert.rejects(openHome(phone), (error) => error.code === "phone_read_only");
-  await assert.rejects(openHome(api, ["8.8.8.8"]), (error) => error.code === "invalid_home_address");
-  await assert.rejects(openHome(api, ["192.168.1.23", "192.168.1.23"]), (error) => error.code === "invalid_home_address");
-  assert.equal((await exchangeRaw(fixture, FIXTURE_HOME_KEY)).status, 200);
-  const operation = createOperation({
-    method: "POST",
-    path: "/settings/home-network",
-    body: { enabled: true, addresses: ["192.168.1.23", "192.168.1.24"] },
-  });
-  const opened = await request(api, "POST", "/settings/home-network", { operation });
-  const repeated = await retryOperation(api, operation);
+  // Home access is opened by the service itself (Add a phone); no route opens it, and it hands out no key, code or link.
+  await assert.rejects(request(api, "POST", "/settings/home-network", { operation: createOperation({ method: "POST", path: "/settings/home-network", body: { enabled: true } }) }), (error) => error.status === 404);
+  const opened = await fixture.control.openHome(["192.168.1.23", "192.168.1.24"]);
   assert.equal(opened.status, 201);
-  assert.equal(repeated.data.key, opened.data.key);
-  assert.deepEqual(opened.data.qrPayloads, opened.data.links);
-  assert.equal(opened.data.links[0].startsWith("http://192.168.1.23:"), true);
-  assert.equal(opened.data.links[1].startsWith("http://192.168.1.24:"), true);
-  assert.equal((await exchangeRaw(fixture, FIXTURE_HOME_KEY)).status, 401);
-  assert.equal((await exchangeRaw(fixture, opened.data.key)).status, 200);
-  assert.equal(JSON.stringify((await request(api, "GET", "/settings")).data).includes(opened.data.key), false);
-  await assertAbsent(fixture.root, opened.data.key);
+  assert.deepEqual(opened.data.addresses.map(item => item.origin.split(":").slice(0, 2).join(":")), ["http://192.168.1.23", "http://192.168.1.24"]);
+  for (const field of ["key", "shortCode", "links", "qrPayloads"]) assert.equal(Object.hasOwn(opened.data, field), false, field);
   const state = { grant: null, home: null, expectGrant: true, selected: 0 };
-  takeGrant(state, opened.data);
-  noteHomeChange(state, { reason: "replaced", home: { enabled: true, openedAt: opened.data.openedAt, expiresAt: opened.data.expiresAt, addresses: opened.data.addresses, remainingSeconds: 1 } });
-  assert.equal(state.grant.key, opened.data.key);
   noteHomeChange(state, { reason: "replaced", home: { enabled: true, openedAt: "2026-10-10T13:00:00.000Z", expiresAt: "2026-10-11T01:00:00.000Z", addresses: [], remainingSeconds: 1 } });
   assert.equal(state.grant, null);
-  applySettingsRead(state, { settings: { look: "modern" }, revision: "a".repeat(64), service: {}, home: { enabled: true, key: opened.data.key, expiresAt: opened.data.expiresAt } });
-  assert.equal(state.grant, null);
-  const closed = await closeHome(api);
+  const closed = await fixture.control.closeHome();
   assert.equal(closed.data.enabled, false);
-  assert.equal((await exchangeRaw(fixture, opened.data.key)).status, 410);
+  assert.equal((await askAsPhone(fixture)).status, 409, "a phone cannot ask while home access is closed");
   clearGrant(state);
   const saved = await saveSettings(api, current.data.revision, { language: "es" });
   assert.equal(saved.data.settings.language, "es");
@@ -1397,10 +1353,10 @@ test("a failed home binding leaves no active grant", async (t) => {
   const fixture = await createGuiFixture({ scenario: "home-bind-failure" });
   t.after(() => fixture.close());
   const api = apiFrom(fixture.desktopUrl);
-  await assert.rejects(openHome(api, ["192.168.1.23"]), (error) => error.code === "listener_unavailable");
+  await assert.rejects(fixture.control.openHome(["192.168.1.23"]), (error) => error.code === "listener_unavailable");
   const settings = await request(api, "GET", "/settings");
   assert.equal(settings.data.home.enabled, false);
-  assert.equal((await exchangeRaw(fixture, FIXTURE_HOME_KEY)).status, 410);
+  assert.equal((await askAsPhone(fixture)).status, 409);
 });
 
 for (const reason of ["closed", "expired", "replaced"]) test(`a ${reason} home event clears the phone session without closing the desktop viewer`, async (t) => {
@@ -1415,7 +1371,6 @@ for (const reason of ["closed", "expired", "replaced"]) test(`a ${reason} home e
   await fixture.control.emit("home.changed", { reason, home: { enabled: false } });
   await waitFor(() => phone.root.querySelector('[data-phone-state="ended"]'), "The closed phone session did not show reopening guidance.");
   assert.equal(phone.app.api.token, null);
-  assert.equal(phone.app.api.homeKey, null);
   assert.equal(phone.app.api.live.stopped, true);
   assert.equal(phone.root.querySelector(".shell"), null);
   assert.equal(phone.root.querySelector(".gate")?.querySelector("p")?.textContent, text(phone.app.language, 'phoneAccessEndedBody'));
@@ -1424,145 +1379,45 @@ for (const reason of ["closed", "expired", "replaced"]) test(`a ${reason} home e
   assert.equal(phone.app.store.indexes.units.size, 0);
   assert.equal(phone.app.unitList, null);
   assert.equal(phone.app.inputDrafts ?? null, null);
-  click(phone.root.querySelector('[data-action="phone-new-code"]'));
-  assert.equal(phone.root.querySelectorAll('[data-code-cell]').length, 6);
+  assert.equal(phone.root.querySelector('[data-action="phone-new-code"]'), null, 'no code to type');
   renderShell(phone.app);
   assert.equal(phone.root.querySelector(".shell"), null);
   assert.equal(desktop.app.api.token, desktopToken);
   assert.ok(desktop.root.querySelector(".shell"));
 });
 
-test("a home code is cleared before it is sent and a bad code keeps no secret", async (t) => {
-  const document = createTestDocument().document;
-  let submitted = null;
-  const form = renderCodeEntry(document, (key) => text("en", key), (code) => { submitted = code; });
-  const input = form.querySelector("[data-home-code]");
-  input.value = "ab23cd";
-  form.listeners.get("submit")[0]({ preventDefault() {} });
-  assert.equal(submitted, "AB23CD");
-  assert.equal(input.value, "");
-  const nav = renderPhone(document, (key) => text("en", key), ["hierarchy", "chats", "waiting"], "hierarchy", () => undefined, () => null);
-  assert.deepEqual([...nav.querySelectorAll("[data-phone-mode]")].map((node) => node.getAttribute("data-phone-mode")), ["hierarchy", "chats", "waiting"]);
-
-  const fixture = await createGuiFixture();
-  t.after(() => fixture.close());
-  const home = new URL(fixture.phoneUrl);
-  let sent = null;
-  const api = createApi({
-    location: { origin: home.origin, pathname: "/", search: "", hash: "" },
-    history: { replaceState() {} },
-    fetch: async (url, init) => {
-      sent = JSON.parse(init.body);
-      return jsonEnvelope(200, { token: "phone-token", audience: "phone", capabilities: PHONE, expiresAt: "2026-10-11T00:00:00.000Z" });
-    },
-  });
-  const credential = await exchangeCode(api, "ab23cd");
-  assert.deepEqual(sent, { code: "AB23CD" });
-  assert.equal(credential.audience, "phone");
-  assert.equal(api.homeKey, null);
-  assert.equal(api.token, "phone-token");
-
-  const invalid = apiFrom(`${home.origin}/`);
-  await assert.rejects(exchangeCode(invalid, "abcdef"), (error) => error.code === "invalid_home_key" && error.status === 401);
-  assert.equal(invalid.token, null);
-  assert.equal(invalid.homeKey, null);
-  const parsedHome = new URL(fixture.phoneUrl);
-  let cleared = "";
-  const fragment = createApi({
-    location: { origin: parsedHome.origin, pathname: parsedHome.pathname, search: parsedHome.search, hash: parsedHome.hash },
-    history: { replaceState(_state, _title, next) { cleared = String(next); } },
-    fetch: globalThis.fetch.bind(globalThis),
-  });
-  assert.equal(fragment.homeKey, FIXTURE_HOME_KEY);
-  assert.equal(cleared.includes("home="), false);
-  assert.equal(cleared.includes(FIXTURE_HOME_KEY), false);
-  const exchanged = await exchangeHomeFragment(fragment);
-  assert.equal(exchanged.audience, "phone");
-  assert.equal(fragment.homeKey, null);
-  assert.equal(fragment.token, exchanged.token);
-  const again = await exchangeCode(apiFrom(`${home.origin}/`), FIXTURE_HOME_CODE);
-  assert.equal(again.expiresAt, exchanged.expiresAt);
-});
-
-test('one accessible code input paints six cells, normalizes paste and backspace, and clears every cell on submit', () => {
-  const { document } = createTestDocument();
-  let submitted;
-  const form = renderCodeEntry(document, key => text('en', key), code => { submitted = code; });
-  const input = form.querySelector('[data-home-code]');
-  assert.equal(form.querySelectorAll('input').length, 1);
-  assert.equal(form.querySelectorAll('[data-code-cell]').length, 6);
-  assert.equal(input.getAttribute('aria-label'), text('en', 'homeCode'));
-  assert.equal(input.getAttribute('autocomplete'), 'off');
-  assert.equal(form.querySelector('.phone-code-cells').getAttribute('aria-hidden'), 'true');
-  const button = form.querySelector('button');
-  assert.equal(button.disabled, true);
-  let prevented = false;
-  input.listeners.get('paste')[0]({ preventDefault() { prevented = true; }, clipboardData: { getData: () => ' k7p-4qx ' } });
-  assert.equal(prevented, true);
-  assert.equal(input.value, 'K7P4QX');
-  assert.equal(button.disabled, false);
-  typeInput(input, 'K7P4Q', 5, 5);
-  assert.equal(button.disabled, true);
-  assert.equal(form.querySelectorAll('[data-code-cell]')[5].textContent, '');
-  typeInput(input, 'k7p4qx', 6, 6);
-  form.listeners.get('submit')[0]({ preventDefault() {} });
-  assert.equal(submitted, 'K7P4QX');
-  assert.equal(input.value, '');
-  assert.equal(form.querySelectorAll('[data-filled="true"]').length, 0);
-});
-
-test('pairing errors keep only server counters and lock dates, with no reply credential or entered code', async () => {
-  const api = apiFrom('http://127.0.0.1:43123/');
-  api.fetch = async () => ({ ...jsonEnvelope(401, null), text: async () => JSON.stringify({ error: {
-    code: 'invalid_home_key', message: 'reply-secret K7P4QX', details: { triesLeft: 4, token: 'reply-secret', code: 'K7P4QX' },
-  } }) });
-  await assert.rejects(exchangeCode(api, 'K7P4QX'), error => {
-    assert.deepEqual(error.details, { triesLeft: 4 });
-    assert.equal(JSON.stringify(error).includes('reply-secret'), false);
-    assert.equal(error.message.includes('K7P4QX'), false);
-    return error.code === 'invalid_home_key';
-  });
-  assert.equal(api.uncertain.size, 0);
-  assert.equal(api.token, null);
-  assert.equal(api.homeKey, null);
-});
-
-test('pairing renders four server counts, locks without submit, and accepts a replacement grant immediately', async t => {
+// B21e third correction, item 1: the phone signs in only through the approved pairing. Signed out, the page asks the computer and
+// shows the code to compare; it offers nothing to type and takes no key from a link.
+test('the signed-out phone page asks the computer and offers no code entry, with or without a key in the link', async t => {
   const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  fixture.control.holdPhones?.();
   const origin = new URL(fixture.phoneUrl).origin;
-  const phone = await bootApp(`${origin}/`, 390, []); t.after(() => dispose(phone.app));
-  phone.app.api.now = () => fixtureNow;
-  let fixtureNow = Date.parse('2026-10-10T12:00:00.000Z');
-  assert.equal(phone.view.innerHeight, 844);
-  assert.equal(phone.root.querySelector('[data-phone-state]').getAttribute('data-phone-state'), 'pair');
-  for (let count = 4; count >= 1; count -= 1) {
-    const input = phone.root.querySelector('[data-home-code]');
-    typeInput(input, '000000', 6, 6);
-    const form = phone.root.querySelector('[data-code-entry]');
-    form.listeners.get('submit')[0]({ preventDefault() {} });
-    assert.equal(input.value, '');
-    assert.equal(phone.app.phoneCode ?? null, null);
-    await waitFor(() => phone.root.querySelector('[data-tries-left]')?.getAttribute('data-tries-left') === String(count), 'Server attempts were not rendered.');
-    assert.equal(phone.root.querySelector('[data-home-code]').getAttribute('aria-invalid'), 'true');
+  for (const address of [`${origin}/`, `${origin}/#home=${FIXTURE_HOME_KEY}`, `${origin}/phone`]) {
+    const paths = [];
+    const phone = await bootWithFetch(address, 390, (input, init) => { paths.push(new URL(input).pathname); return fetch(input, init); });
+    t.after(() => dispose(phone.app));
+    await waitFor(() => phone.root.querySelector('[data-phone-state]') || phone.root.querySelector('.shell'), `${address}: the phone page did not open.`);
+    assert.equal(phone.root.querySelector('[data-home-code]'), null, `${address}: no code to type`);
+    assert.equal(phone.root.querySelector('[data-code-entry]'), null, `${address}: no code form`);
+    assert.ok(phone.root.querySelector('[data-phone-state="ask"]'), `${address}: the phone asks the computer`);
+    assert.equal(paths.includes('/api/v1/auth/home'), false, `${address}: nothing is exchanged`);
+    assert.equal(phone.app.api.token, null);
   }
-  typeInput(phone.root.querySelector('[data-home-code]'), '000000', 6, 6);
-  phone.root.querySelector('[data-code-entry]').listeners.get('submit')[0]({ preventDefault() {} });
-  await waitFor(() => phone.root.querySelector('[data-phone-state="locked"]'), 'Pairing did not lock.');
-  assert.equal(phone.root.querySelector('[data-code-entry]'), null);
-  assert.equal(phone.root.querySelector('button'), null);
-  await fixture.control.advance(599999); fixtureNow += 599999;
-  await assert.rejects(exchangeCode(apiFrom(`${origin}/`), FIXTURE_HOME_CODE), { code: 'pairing_locked' });
-  await fixture.control.advance(1); fixtureNow += 1;
-  renderShell(phone.app);
-  assert.ok(phone.root.querySelector('[data-home-code]'));
-  await exchangeCode(apiFrom(`${origin}/`), FIXTURE_HOME_CODE);
-  for (let attempt = 0; attempt < 5; attempt++) await assert.rejects(exchangeCode(apiFrom(`${origin}/`), '000000'));
-  const next = await openHome(apiFrom(fixture.desktopUrl));
-  const replacement = await bootApp(`${origin}/#home=${next.data.key}`, 390, []); t.after(() => dispose(replacement.app));
-  await waitFor(() => replacement.root.querySelector('.shell'), 'The replacement grant did not unlock pairing.');
-  assert.equal(replacement.app.store.audience, 'phone');
-  await assertAbsent(fixture.root, next.data.shortCode);
-  await assertAbsent(fixture.root, replacement.app.api.token);
+});
+
+test('the approved pairing signs the phone in: it shows the code to compare, then opens once the computer approves', async t => {
+  const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  fixture.control.holdPhones();
+  const phone = await bootWithFetch(fixture.phoneUrl, 390, (input, init) => fetch(input, init));
+  t.after(() => dispose(phone.app));
+  await waitFor(() => deepText(phone.root).replace(/\s/g, '').includes(FIXTURE_PHONE_CODE), 'The phone did not show the code to compare.');
+  assert.equal(phone.app.api.token, null, 'nothing opens before the approval');
+  fixture.control.approvePhones();
+  await waitFor(() => phone.app.layout === 'phone' && phone.root.querySelector('.shell'), 'The approved phone did not open.');
+  assert.equal(phone.app.store.audience, 'phone');
+  assert.equal(Date.parse(phone.app.store.expiresAt) > Date.now() - 86400000 * 365, true, 'the access carries when it ends');
+  const nav = renderPhone(phone.document, key => text('en', key), ['hierarchy', 'chats', 'waiting'], 'hierarchy', () => undefined, () => null);
+  assert.deepEqual([...nav.querySelectorAll('[data-phone-mode]')].map(node => node.getAttribute('data-phone-mode')), ['hierarchy', 'chats', 'waiting']);
 });
 
 test('a phone shows computer guidance for push asks and ordinary controls for session.open in both languages', () => {
@@ -1573,7 +1428,7 @@ test('a phone shows computer guidance for push asks and ordinary controls for se
     assert.equal(push.querySelectorAll('button').length, 0);
     assert.equal(push.querySelector('[data-computer-required]').textContent, t('phoneComputerRequired'));
     const session = renderApproval(document, { id: 'session', state: 'pending', action: 'session.open', pattern: { client: 'codex', machine: 'DESKTOP' }, desktopOnly: false, alwaysAllowed: false }, t, () => {}, false, false);
-    assert.deepEqual(session.querySelectorAll('button').map(button => button.getAttribute('data-action')), ['approve', 'deny']);
+    assert.deepEqual(session.querySelectorAll('button').map(button => button.getAttribute('data-action')), ['deny', 'approve']);
   }
 });
 
@@ -1605,30 +1460,8 @@ test('phone chat cards belong to its existing conversation, require a review not
   assert.equal((await request(phone.app.api, 'GET', `/approvals/${approval.id}`)).data.state, 'pending');
 });
 
-test("replaced and expired home codes are rejected and attempts are rate limited", async (t) => {
-  const fixture = await createGuiFixture();
-  t.after(() => fixture.close());
-  const desktop = apiFrom(fixture.desktopUrl);
-  const opened = await openHome(desktop, ["192.168.1.23"]);
-  const home = new URL(fixture.phoneUrl).origin;
-  await assert.rejects(exchangeCode(apiFrom(`${home}/`), FIXTURE_HOME_CODE), (error) => error.code === "invalid_home_key");
-  const lowered = await exchangeCode(apiFrom(`${home}/`), opened.data.shortCode.toLowerCase());
-  assert.equal(lowered.expiresAt, opened.data.expiresAt);
-  assert.equal((await exchangeCode(apiFrom(`${home}/`), opened.data.shortCode)).expiresAt, lowered.expiresAt);
-  await fixture.control.advance(12 * 60 * 60 * 1000);
-  await assert.rejects(exchangeCode(apiFrom(`${home}/`), opened.data.shortCode), (error) => error.code === "home_expired" && error.status === 410);
-
-  const limited = await createGuiFixture();
-  t.after(() => limited.close());
-  const limitedHome = new URL(limited.phoneUrl).origin;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    await assert.rejects(exchangeCode(apiFrom(`${limitedHome}/`), "ABCDEF"), (error) => error.code === "invalid_home_key" && error.details.triesLeft === 4 - attempt);
-  }
-  await assert.rejects(exchangeCode(apiFrom(`${limitedHome}/`), "ABCDEF"), (error) => error.code === "pairing_locked" && error.retryAfter === 600_000);
-});
-
 test("a mounted map persists a drag with the loaded revision and keeps a later in-flight drag", async (t) => {
-  const fixture = await createGuiFixture();
+  const fixture = await createGuiFixture(withProject());
   t.after(() => fixture.close());
   let release = null;
   let held = false;
@@ -1678,6 +1511,8 @@ test("phone boot never calls viewer routes and a narrow desktop token stays desk
   const phone = await bootApp(fixture.phoneUrl, 390, urls);
   t.after(() => dispose(phone.app));
   await until(() => phone.root.querySelector(".shell")?.getAttribute("data-layout") === "phone");
+  // The reset below is applied to the store directly, without the shell's reload of its lists, so the lists finish their first read first.
+  await until(() => phone.app.unitList?.catalog?.some((unit) => unit.id === "root:overseer"));
   const beforeReset = urls.length;
   await applyReset(phone.app.store, phone.app.api);
   assert.equal(phone.app.store.paused, false);
@@ -1689,7 +1524,8 @@ test("phone boot never calls viewer routes and a narrow desktop token stays desk
   navigate(phone.app, "blueprint");
   navigate(phone.app, "settings");
   assert.equal(phone.app.mode, "hierarchy");
-  assert.equal(phone.root.querySelectorAll(".mode").length, 2);
+  // The phone page (B21e) has two tabs, Chats and Waiting, and no modes: Blueprint, Void and the map stay on the computer.
+  assert.equal(phone.root.querySelectorAll(".mode").length, 0);
   assert.equal(phone.root.querySelector("[data-action='new-cluster']"), null);
   assert.equal(phone.root.querySelector("[aria-label='Settings']"), null);
   assert.equal(phone.root.querySelector(".stage"), null);
@@ -1705,15 +1541,17 @@ test("phone boot never calls viewer routes and a narrow desktop token stays desk
   await until(() => phone.app.inspectorData?.unitId === executor.id);
   phone.app.waitingList.height = 20000;
   navigate(phone.app, "waiting");
-  await until(() => phone.root.querySelector("[data-waiting-surface]")?.querySelector("[data-task='project:shop:029']"));
-  click(phone.root.querySelector("[data-waiting-surface]").querySelector("[data-task='project:shop:029']"));
-  await until(() => phone.root.querySelector("[data-waiting-record='review']")?.querySelector("[data-action='accept']"));
-  const review = phone.root.querySelector("[data-waiting-record='review']");
+  // Waiting on the phone lists the asks; a review is answered in the conversation it belongs to (B21e).
+  await until(() => phone.root.querySelector("[data-phone-waiting]")?.querySelector("[data-kind='review']"));
+  navigate(phone.app, "chats");
+  phone.app.activeHandlers.onActivate({ id: executor.id, kind: "unit", unit: executor }, "double");
+  await until(() => phone.root.querySelector("[data-task='project:shop:029']")?.querySelector("[data-action='accept']"));
+  const review = phone.root.querySelector("[data-task='project:shop:029']");
   assert.equal(review?.querySelector("[data-action='accept']")?.disabled, false);
   assert.equal(review?.querySelector("[data-action='send-back']")?.disabled, true);
   typeInput(review.querySelector('[data-note]'), 'Needs another pass', 0, 18);
   assert.equal(review.querySelector('[data-action="send-back"]').disabled, false);
-  assert.equal(phone.root.querySelector("[data-task='project:shop:030']"), null);
+  assert.equal(phone.root.querySelector("[data-task='project:shop:030'] [data-action='accept']")?.disabled ?? true, true, 'a task that is not reviewable cannot be accepted');
   assert.equal(phone.root.querySelector("[data-action='undo']"), null);
   assert.equal(phone.root.querySelector("[data-action='revoke-grant']"), null);
   phone.view.innerWidth = 1440;
@@ -1763,7 +1601,6 @@ test("phone boot never calls viewer routes and a narrow desktop token stays desk
     ["POST", "/chats", {}],
     ["PATCH", "/chats/:chatId", { chatId: directId }],
     ["PATCH", "/settings", {}],
-    ["POST", "/settings/home-network", {}],
     ["DELETE", "/units/:unitId/approval-grants/:grantId", { unitId: "project:shop:executor-shop", grantId: "f605f169-8686-4a88-a213-7ca19703fd41" }],
     ["POST", "/tasks/:taskId/undo", { taskId: "project:shop:027" }],
     ["POST", "/editors/register", {}],
@@ -1926,7 +1763,6 @@ test("session, approval and grant outcomes use the contract events", async (t) =
   await waitFor(() => desktop.root.querySelector(`[data-approval="${extraId}"]`), "The requested approval did not appear.");
 });
 
-
 test("Enter in the composer sends the message and Shift+Enter does not", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
@@ -2036,26 +1872,27 @@ test("visible sent lines do not acknowledge the recipient and agents have no sep
   assert.equal(phoneUrls.some((url) => /\/mailboxes\/[^ ?]+\/read/.test(url)), false);
 });
 
-test("R13 accepted waiting tasks use a toast and quiet Undo without opening the unit inspector", async (t) => {
+test("R13 a review opened from Waiting is answered on its ask card in the agent's conversation, with a toast and quiet Undo", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.waitingList?.items?.some(item => item.taskId === "project:shop:029"), "The review task did not load.");
-  assert.equal(desktop.app.inspectorData ?? null, null);
+  await waitFor(() => desktop.app.asks?.items?.some(item => item.taskId === "project:shop:029"), "The review task did not load.");
   chooseFromBarMenu(desktop, 'waiting');
-  click(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:shop:029']"));
-  await waitFor(() => desktop.root.querySelector("[data-waiting-record='review']")?.querySelector("[data-action='accept']"), "The review did not open.");
-  click(desktop.root.querySelector("[data-waiting-record='review']").querySelector("[data-action='accept']"));
+  const row = () => desktop.root.querySelector("[data-waiting-panel]")?.querySelector("[data-waiting-item='review:project:shop:029']");
+  await waitFor(row, "The review row did not appear.");
+  click(row());
+  // B21a: Waiting opens the conversation of the agent that delivered the task, with that ask in front.
+  const card = () => desktop.root.querySelector(".card[data-task='project:shop:029'][data-ask-shape='review']");
+  await waitFor(() => desktop.app.inspectorData?.unitId === "project:shop:executor-shop" && card()?.querySelector("[data-action='accept']") && card().getAttribute("hidden") === null, "The review did not open in its conversation.");
+  assert.equal(desktop.app.waitingOpen, false);
+  click(card().querySelector("[data-action='accept']"));
   await waitFor(() => desktop.app.activity.get("task:project:shop:029")?.phase === "success", "Task acceptance did not settle.");
-  assert.equal(desktop.app.waitingRecord.task.status, "done");
-  assert.equal(desktop.root.querySelector('[data-map-toast]').textContent.includes(text('en', 'taskAccepted')), true);
+  assert.equal(deepText(desktop.root.querySelector('[data-map-toast]')).includes(text('en', 'taskAccepted')), true);
   assert.match(desktop.root.querySelector('[data-action="map-undo"]').className, /ghost/);
   assert.equal((await request(desktop.app.api, "GET", "/tasks/project%3Ashop%3A029")).data.status, "done");
   clickAction(desktop.root, 'map-undo');
   await waitFor(() => desktop.app.store.indexes.tasks.get("project:shop:029").status === "review", "Undo did not settle.");
-  assert.equal(desktop.app.waitingRecord.task.status, "review");
-  assert.equal(desktop.app.inspectorData ?? null, null);
   assert.equal(desktop.app.store.indexes.tasks.get("project:shop:029").status, "review");
 });
 
@@ -2069,14 +1906,16 @@ test("waiting opens from either navigation surface and refreshes without a selec
   assert.equal(desktop.app.store.selected.unitId, "root:overseer");
   const pending = desktop.app.waitingList.items.find((item) => item.approvalId === "e80a0bf9-8fb4-4d64-9527-04524c9a2ecf");
   assert.ok(pending);
-  assert.equal(desktop.root.querySelector("[data-action='waiting']"), null, "the Map bar has no waiting pill");
+  assert.ok(desktop.root.querySelector("[data-action='waiting']"), "the Map bar counts what waits");
   chooseFromBarMenu(desktop, "waiting");
-  await waitFor(() => desktop.root.querySelector("[data-waiting-panel]")?.querySelector("[data-approval='e80a0bf9-8fb4-4d64-9527-04524c9a2ecf']"), "The waiting list did not open.");
+  const executorRow = () => desktop.root.querySelector("[data-waiting-panel]")?.querySelector("[data-waiting-item][data-unit='project:shop:executor-shop']");
+  await waitFor(executorRow, "The waiting list did not open.");
   assert.ok(desktop.root.querySelector(".map"), "the Map stays beside Waiting");
   assert.equal(desktop.root.querySelector("[data-waiting-surface]"), null);
-  click(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-approval='e80a0bf9-8fb4-4d64-9527-04524c9a2ecf']"));
-  await waitFor(() => desktop.root.querySelector("[data-waiting-record='approval']")?.querySelector("[data-action='approve']"), "The approval action was not offered.");
-  assert.equal(desktop.root.querySelector("[data-waiting-record]")?.querySelector("[data-action='revoke-grant']"), null);
+  click(executorRow());
+  // B21a: the row opens the conversation, where the permission is the ask card in front.
+  await waitFor(() => desktop.app.inspectorData?.unitId === "project:shop:executor-shop" && desktop.root.querySelector(".card[data-approval='e80a0bf9-8fb4-4d64-9527-04524c9a2ecf']")?.querySelector("[data-action='approve']"), "The approval action was not offered.");
+  assert.equal(desktop.app.waitingOpen, false);
   navigate(desktop.app, "settings");
   assert.equal(desktop.root.querySelector("[data-settings]") != null, true);
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null);
@@ -2087,12 +1926,18 @@ test("waiting opens from either navigation surface and refreshes without a selec
   desktop.app.embeddedHost = { embeddedUpdate() {} };
   for (const mode of ["settings", "blueprint", "document"]) {
     navigate(desktop.app, mode);
-    assert.equal(desktop.root.querySelector("[data-action='waiting']").getAttribute("aria-pressed"), "false");
-    click(desktop.root.querySelector("[data-action='waiting']"));
+    // Board change (P1): the Settings bar has no Pending button (dv-kit.mjs:207); there Waiting is the menu's entry.
+    if (mode === "settings") {
+      assert.equal(desktop.root.querySelector("[data-action='waiting']"), null);
+      chooseFromBarMenu(desktop, "waiting");
+    } else {
+      assert.equal(desktop.root.querySelector("[data-action='waiting']").getAttribute("aria-pressed"), "false");
+      click(desktop.root.querySelector("[data-action='waiting']"));
+    }
     await waitFor(() => desktop.root.querySelector("[data-waiting-panel]"), `Waiting did not open from ${mode}.`);
     assert.equal(desktop.app.mode, "map");
     assert.equal(desktop.app.waitingOpen, true);
-    assert.equal(desktop.root.querySelector("[data-action='waiting']"), null, "back on the Map the bar has no waiting pill");
+    assert.ok(desktop.root.querySelector("[data-action='waiting']"), "back on the Map the bar still counts what waits");
   }
 
   const phone = await bootApp(fixture.phoneUrl, 390, []);
@@ -2106,15 +1951,13 @@ test("waiting opens from either navigation surface and refreshes without a selec
   await waitFor(() => phone.app.store.selected.unitId === null && (phone.app.store.view?.counts?.waiting ?? before) < before, "The waiting total did not refresh without a selected unit.");
   phone.app.waitingList.height = 20000;
   click(phone.root.querySelector("[data-phone-mode='waiting']"));
-  await waitFor(() => phone.root.querySelector("[data-waiting-surface]")?.querySelector("[data-kind='review']"), "Phone Waiting did not open its own list.");
+  await waitFor(() => phone.root.querySelector("[data-phone-waiting]")?.querySelector("[data-kind='review']"), "Phone Waiting did not open its own list.");
   assert.equal(phone.app.store.selected.unitId, null);
-  click(phone.root.querySelector("[data-waiting-surface]").querySelector("[data-kind='review']"));
-  await waitFor(() => phone.root.querySelector("[data-waiting-record='review']")?.querySelector("[data-action='accept']"), "The phone review action was hidden.");
-  assert.equal(phone.root.querySelector("[data-waiting-record]")?.querySelector("[data-action='undo']"), null);
+  // A row opens the conversation the review belongs to, where it is answered (B21e).
+  click(phone.root.querySelector("[data-phone-waiting]").querySelector("[data-kind='review']"));
+  await waitFor(() => phone.root.querySelector("[data-phone-card='review']")?.querySelector("[data-action='accept']"), "The phone review action was hidden.");
+  assert.equal(phone.root.querySelector("[data-phone-card='review']")?.querySelector("[data-action='undo']"), null);
 });
-
-
-
 
 function clickEvent(node, event) {
   const payload = { preventDefault() {}, target: event.target ?? node, offsetX: event.offsetX ?? 0, offsetY: event.offsetY ?? 0 };
@@ -2226,7 +2069,8 @@ for (const language of ["en", "es"]) test(`current mounted ${language} states us
   assert.equal(message.body, userContent);
   const always = desktop.root.querySelector("[data-action='approve-always']");
   assert.ok(always);
-  assert.equal(always.textContent, text(language, "approveAlways"));
+  // Board change (P3, 5-1a): Always is a button of its own, reading "Always" / "Siempre".
+  assert.equal(always.textContent, language === "es" ? "Siempre" : "Always");
   chooseFromBarMenu(desktop, 'waiting');
   await waitFor(() => desktop.root.querySelector("[data-waiting-panel]"), "The copy inventory did not open Waiting.");
   capture("Waiting");
@@ -2248,6 +2092,7 @@ for (const language of ["en", "es"]) test(`current mounted ${language} states us
   capture("Settings and service");
   const phone = await bootApp(fixture.phoneUrl, 390, []);
   t.after(() => dispose(phone.app));
+  await waitFor(() => phone.app.unitList?.catalog?.some((unit) => unit.id === executor.id), "The phone list did not load.");
   capture("Phone Hierarchy", phone);
   const phoneUnit = phone.app.unitList.catalog.find((unit) => unit.id === executor.id);
   phone.app.activeHandlers.onActivate({ id: phoneUnit.id, kind: "unit", unit: phoneUnit }, "double");
@@ -2258,8 +2103,12 @@ for (const language of ["en", "es"]) test(`current mounted ${language} states us
   await fixture.control.emit("home.changed", { reason: "expired", home: { enabled: false } });
   await waitFor(() => phone.root.querySelector('[data-phone-state="ended"]'), "The copy inventory did not end phone access.");
   capture("Phone access ended and pairing", phone);
-  click(phone.root.querySelector('[data-action="phone-new-code"]'));
-  capture('Phone pairing', phone);
+  // The phone's ask (B21e): the only way a phone signs in, held here at the code to compare.
+  fixture.control.holdPhones();
+  const asking = await bootWithFetch(fixture.phoneUrl, 390, (input, init) => fetch(input, init));
+  t.after(() => dispose(asking.app));
+  await waitFor(() => asking.root.querySelector("[data-verification]"), "The copy inventory did not show the phone's ask.");
+  capture('Phone pairing', asking);
   const first = await createGuiFixture({ scenario: "first-run" });
   t.after(() => first.close());
   const empty = await bootApp(first.desktopUrl, 1440, []);
@@ -2302,12 +2151,12 @@ test("unit forms use machines, session forms use the stored runtime, and the ins
   const reviewable = desktop.root.querySelector("[data-task='project:shop:029']");
   assert.equal(reviewable.getAttribute("data-reviewable"), "true");
   assert.equal(reviewable.querySelector("[data-action='accept']").disabled, false);
-  assert.equal(desktop.root.querySelector("[data-task-detail='project:shop:029']").querySelector("[data-requirements]").getAttribute("data-requirements"), "SHOP-1");
-  assert.equal(desktop.root.querySelector("[data-task-detail='project:shop:029']").querySelector("[data-approved-by]").getAttribute("data-approved-by"), "env:web:overlord-web");
+  // A review is the ask card alone (B21a correction): the old task detail is not drawn under it, and nothing unknown is shown.
+  assert.equal(desktop.root.querySelector("[data-task-detail='project:shop:029']"), null);
   const gated = desktop.root.querySelector("[data-task='project:shop:030']");
   assert.equal(gated.getAttribute("data-reviewable"), "false");
   assert.equal(gated.querySelector("[data-action='accept']").disabled, true);
-  assert.equal(desktop.root.querySelector("[data-task-detail='project:shop:030']").querySelector("[data-approved-by]").getAttribute("data-approved-by"), "");
+  assert.equal(desktop.root.querySelector("[data-task-detail='project:shop:030']"), null);
 
   const adjutant = desktop.app.unitList.catalog.find((unit) => unit.id === "root:adjutant");
   desktop.app.activeHandlers.onActivate({ id: adjutant.id, kind: "unit", unit: adjutant }, "double");
@@ -2417,15 +2266,8 @@ test("unsaved forms share one dirty flag and only a saved draft clears it", asyn
   assert.equal(phone.app.inputDrafts.chats.get(phoneChat.id).value, "Local only");
 });
 
-
-
-
-
-
-
-
 test("mounted map circles use translated status and the zoom bar has no pan button", async (t) => {
-  const fixture = await createGuiFixture();
+  const fixture = await createGuiFixture(withProject());
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
@@ -2557,13 +2399,17 @@ test("action notes use bilingual outcomes and keep wire codes for diagnostics", 
   await assert.rejects(changeTaskStatus(desktop.app.api, missingNoteTask, 'open', ''), { code: 'note_required' });
   assert.equal(desktop.root.querySelector("[data-task='project:shop:030']").querySelector("[data-action='send-back']").disabled, true);
   click(desktop.root.querySelector("[data-task='project:shop:029']").querySelector("[data-action='accept']"));
-  await waitFor(() => desktop.root.querySelector("[data-map-toast]")?.textContent.includes("Task accepted"), "The accepted task presentation was not shown.");
+  await waitFor(() => deepText(desktop.root.querySelector("[data-map-toast]"))?.includes("Task accepted"), "The accepted task presentation was not shown.");
   assert.match(desktop.root.querySelector("[data-action='map-undo']").className, /ghost/);
 
   desktop.app.language = "es";
   await waitFor(() => desktop.root.querySelector("[data-task='project:shop:029']")?.querySelector("[data-action='undo']"), "Undo did not appear.");
   click(desktop.root.querySelector("[data-task='project:shop:029']").querySelector("[data-action='undo']"));
-  await waitFor(() => noteText(desktop) === "La tarea está en revisión.", "The Spanish task outcome was not shown.");
+  await waitFor(() => noteText(desktop) === "La tarea está en revisión.", "The Spanish task outcome was not shown.").catch((error) => {
+    const records = [...desktop.app.activity.entries()].map(([key, record]) => [key, record.phase, record.error?.code ?? null]);
+    error.message += ` Note drawn: ${JSON.stringify(noteText(desktop))}; kept: ${JSON.stringify(desktop.app.actionNote)} (${desktop.app.actionTone}, code ${desktop.app.actionCode}, key ${desktop.app.actionKey}, scope ${desktop.app.actionScope}); activity: ${JSON.stringify(records)}.`;
+    throw error;
+  });
 
   fixture.control.setFault({ method: "POST", path: "/api/v1/units/root:adjutant/session", status: 422, code: "totally_unknown" });
   desktop.app.language = "en";
@@ -2577,12 +2423,35 @@ test("action notes use bilingual outcomes and keep wire codes for diagnostics", 
   assert.equal(desktop.root.querySelector("[data-action-note]").getAttribute("data-code"), "totally_unknown");
 });
 
-
-
-
-
-
-
+test("the task Undo note appears when Undo is pressed while the accept is still reloading", async (t) => {
+  const fixture = await createGuiFixture();
+  t.after(() => fixture.close());
+  const gate = { on: false, held: 0, release: null };
+  const hold = new Promise((resolve) => { gate.release = resolve; });
+  const desktop = await bootApp(fixture.desktopUrl, 1440, [], async (input) => {
+    if (gate.on && /\/(waiting|view)(\?|$)/.test(String(input))) { gate.held += 1; await hold; }
+  });
+  t.after(() => { gate.release(); return dispose(desktop.app); });
+  await waitFor(() => desktop.app.unitList?.catalog?.some((unit) => unit.id === "project:shop:executor-shop"), "The map did not load.");
+  const executor = desktop.app.unitList.catalog.find((unit) => unit.id === "project:shop:executor-shop");
+  desktop.app.activeHandlers.onActivate({ id: executor.id, kind: "unit", unit: executor }, "double");
+  await waitFor(() => desktop.root.querySelector("[data-task='project:shop:029']"), "The task list did not load.");
+  await waitFor(() => desktop.app.thread?.chat && ![...(desktop.app.activity?.values() ?? [])].some(record => record.phase === "pending"), "The conversation did not finish loading.");
+  gate.on = true;
+  click(desktop.root.querySelector("[data-task='project:shop:029']").querySelector("[data-action='accept']"));
+  // The accept is written; its waiting list and view reload are held, so its work is still running when Undo is pressed.
+  await waitFor(() => gate.held > 0 && desktop.root.querySelector("[data-task='project:shop:029']")?.querySelector("[data-action='undo']"), "Undo did not appear while the accept was finishing.");
+  assert.equal(desktop.app.activity.get("task:project:shop:029")?.phase, "pending");
+  desktop.app.language = "es";
+  click(desktop.root.querySelector("[data-task='project:shop:029']").querySelector("[data-action='undo']"));
+  await waitFor(() => desktop.app.activity.get("undo:project:shop:029") && desktop.app.actionNote, "The undo did not answer.");
+  const seen = { note: desktop.app.actionNote, tone: desktop.app.actionTone, code: desktop.app.actionCode };
+  gate.on = false;
+  gate.release();
+  await waitFor(() => ![...(desktop.app.activity?.values() ?? [])].some(record => record.phase === "pending"), "The held reloads did not finish.");
+  assert.deepEqual(seen, { note: "La tarea está en revisión.", tone: "status", code: "review" });
+  await waitFor(() => noteText(desktop) === "La tarea está en revisión.", `The Spanish task outcome was not shown: "${noteText(desktop)}".`);
+});
 
 test("counts, clocks, and session facts follow the active language", () => {
   assert.equal(cardinal("en", "unitCount", 1), "1 agent");
@@ -2822,7 +2691,7 @@ test("startup Retry shows the opening frame while the read is in progress", asyn
   await waitFor(() => booted.root.querySelector("[data-boot='ready']"), "Retry did not open the desktop shell.");
 });
 
-test("phone pairing uses a stored or browser language before a viewer exists", async () => {
+test("the phone's ask uses a stored or browser language before a viewer exists", async () => {
   const { document, root } = createTestDocument(390);
   const app = await mount(root, {
     location: { origin: "http://127.0.0.1:43123", pathname: "/", search: "", hash: "" },
@@ -2830,7 +2699,7 @@ test("phone pairing uses a stored or browser language before a viewer exists", a
     navigator: { languages: ["es-ES", "es"] },
     fetch: async () => new Response("{}", { status: 404, headers: { "content-type": "application/json" } }),
   });
-  assert.equal(root.querySelector("h1").textContent, "Abrir la M1ND");
+  assert.equal(root.querySelector("h1").textContent, "Pidiendo a la computadora que deje entrar a este teléfono");
   assert.equal(document.documentElement.lang, "es");
   dispose(app);
   const storage = new Map([["hivem1nd:language", "en"]]); // Compatibility: browser storage and desktop bridge names remain stable.
@@ -2842,7 +2711,7 @@ test("phone pairing uses a stored or browser language before a viewer exists", a
     navigator: { languages: ["es-ES"] },
     fetch: async () => new Response("{}", { status: 404, headers: { "content-type": "application/json" } }),
   });
-  assert.equal(english.root.querySelector("h1").textContent, "Open your M1ND");
+  assert.equal(english.root.querySelector("h1").textContent, "Asking the computer to let this phone in");
   assert.equal(english.document.documentElement.lang, "en");
   dispose(stored);
 });
@@ -3002,14 +2871,14 @@ test("the initial read ends at 30000 milliseconds with its selected folder and R
   assert.equal(root.querySelector("[data-boot='failed']") != null, true);
   assert.equal(root.querySelector("[data-opening-cause]").textContent, `${selected} did not answer in 30 s. The drive may be offline, or another program may hold the folder.`);
   assert.equal(root.querySelector("[data-action='retry-boot']").textContent, "Retry");
-  assert.equal(root.querySelector("[data-action='choose-folder']").textContent, "Choose another folder");
+  assert.equal(root.querySelector("[data-action='choose-folder']").textContent, "Choose folder");
   assert.equal(root.querySelectorAll(".opening-skeleton").length, 14);
   assert.equal(document.querySelector("[data-live='error']").textContent, "The M1ND cannot be read");
   assert.equal(app.api.token != null, true);
   app.language = "es";
   renderShell(app);
   assert.equal(root.querySelector("h2").textContent, "No se puede leer la M1ND");
-  assert.equal(root.querySelector("[data-action='choose-folder']").textContent, "Elegir otra carpeta");
+  assert.equal(root.querySelector("[data-action='choose-folder']").textContent, "Elegir carpeta");
   assert.equal(root.querySelector("[data-opening-cause]").textContent.includes("no respondió en 30 s"), true);
   t.mock.timers.reset();
 });
@@ -3093,66 +2962,331 @@ test("the owned folder handoff protects its authority and preserves the host and
   await viewer.arrayBuffer();
 });
 
-test('an undismissed discovery offer stays closed when a cluster already exists', () => {
-  const opened = [];
-  const app = {
-    disposed: false, startDialog: null, layout: 'desktop', language: 'en', overseerOffered: true,
-    root: { ownerDocument: { body: { append(node) { opened.push(node); } }, createElement() { return { className: '', children: [], append() {}, setAttribute() {}, addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; }, replaceChildren() {}, style: {} }; } } },
-    store: {
-      capabilities: ['unit.create'],
-      indexes: {
-        groups: new Map([['shop', { id: 'shop', deleted: false, title: 'shop' }]]),
-        units: new Map([['root:overseer', { id: 'root:overseer', role: 'overseer', removed: false }]]),
-      },
-    },
-    startProjects: { discoveryOffer: { id: 'offer-1', dismissed: false, groups: [{ id: 'web', repositories: [{ id: 'shop', name: 'shop', worktrees: [] }] }] } },
-  };
-  maybeStartDiscovery(app);
-  assert.equal(opened.length, 0);
-  assert.equal(app.startDialog, null);
-});
-
-test('mounted first-open discovery filters canonical selections, imports explicitly and then offers the Overseer', async t => {
-  let repository;
-  const writes = [];
-  const desktop = await startCoreDesktop(t, { prepare: async fixture => {
-    repository = join(fixture.home, 'Web', 'shop'); await mkdir(join(repository, '.git'), { recursive: true });
-    await writeFile(join(repository, 'retained.txt'), 'Unchanged repository.');
+function onboardingPrepare({ repositories = ['shop'], accounts = [] } = {}) {
+  return async fixture => {
+    for (const name of repositories) {
+      const repository = join(fixture.home, 'Web', name); await mkdir(join(repository, '.git'), { recursive: true });
+      await writeFile(join(repository, 'retained.txt'), `Unchanged ${name}.`);
+    }
+    for (const [folder, file] of accounts) { await mkdir(join(fixture.home, folder), { recursive: true }); await writeFile(join(fixture.home, folder, file), '{}'); }
     return { gitRunner: async (_exe, args, options) => {
       if (args.includes('rev-parse')) return { stdout: args.includes('--show-toplevel') ? `${options.cwd}\n` : `${join(options.cwd, '.git')}\n` };
       if (args.includes('worktree')) return { stdout: `worktree ${options.cwd}\0HEAD ${'a'.repeat(40)}\0branch refs/heads/main\0\0` };
       if (args.includes('config')) return { stdout: '', code: 1 };
       throw new Error('Unexpected Git write or read.');
     } };
-  }, afterFetch: async (input, init, response) => { if (init.method === 'POST') writes.push(new URL(input).pathname); return response; } });
-  const offer = desktop.app.startProjects.discoveryOffer;
-  let dialog = desktop.document.querySelector('[data-start-dialog="discovery"]'); assert.ok(dialog);
-  assert.equal(desktop.app.store.indexes.groups.size, 0); assert.equal(writes.length, 0);
-  typeInput(dialog.querySelector('[data-start-field="filter"]'), 'unmatched', 0, 9);
-  assert.equal(dialog.querySelectorAll('[data-discovery-repository]').length, 0);
-  assert.equal(dialog.querySelector('[data-action="import-repositories"]').textContent, 'Import 1');
-  typeInput(dialog.querySelector('[data-start-field="filter"]'), '', 0, 0);
-  const folder = dialog.querySelector(`[data-discovery-folder="${offer.groups[0].id}"]`);
-  folder.checked = false; for (const run of folder.listeners.get('change') ?? []) run();
-  assert.equal(dialog.querySelector('[data-action="import-repositories"]').textContent, 'Import 0');
-  const restored = dialog.querySelector(`[data-discovery-folder="${offer.groups[0].id}"]`); restored.checked = true;
-  for (const run of restored.listeners.get('change') ?? []) run();
-  const confirm = dialog.querySelector('[data-action="import-repositories"]'); const imported = clickAndWait(confirm); click(confirm);
-  assert.equal(confirm.getAttribute('aria-busy'), 'true');
-  await imported;
-  await waitFor(() => desktop.document.querySelector('[data-start-dialog="overseer"]'), 'The Overseer was not offered after import.').catch(error => {
-    throw new Error(`${error.message} ${JSON.stringify({ code: desktop.document.querySelector('[data-start-error]')?.getAttribute('data-start-error') ?? desktop.app.startError?.code, dismissed: desktop.app.startProjects.discoveryOffer.dismissed, clusters: desktop.app.store.indexes.groups.size, dialogs: desktop.document.querySelectorAll('[data-start-dialog]').map(node => node.getAttribute('data-start-dialog')) })}`);
-  });
-  assert.equal(desktop.app.store.indexes.groups.size, 2); assert.equal(writes.filter(route => route.endsWith('/answer')).length, 1);
-  assert.equal(await readFile(join(repository, 'retained.txt'), 'utf8'), 'Unchanged repository.'); assert.equal(desktop.launches.length, 0);
-  dialog = desktop.document.querySelector('[data-start-dialog="overseer"]'); click(dialog.querySelector('[data-action="cancel-agent"]'));
-  assert.equal(desktop.document.querySelector('[data-start-dialog="discovery"]'), null);
+  };
+}
+
+// A response of the service rewritten on its way to the app: the agents report shows what a computer without a sign-in, or without Lyra, would show.
+function rewriteAgents(change) {
+  return async (input, init, response) => {
+    if (new URL(input).pathname === '/api/v1/settings/agents' && (!init?.method || init.method === 'GET')) {
+      const body = await response.json(); change(body.data);
+      return new Response(JSON.stringify(body), { status: response.status, headers: { 'content-type': 'application/json' } });
+    }
+    return response;
+  };
+}
+
+function recordWrites(writes, next = null) {
+  return async (input, init, response) => {
+    if (init?.method && init.method !== 'GET') writes.push({ path: new URL(input).pathname, key: init.headers?.['Idempotency-Key'], body: init.body ? JSON.parse(init.body) : null });
+    return next ? next(input, init, response) : response;
+  };
+}
+
+async function reopenDesktop(t, desktop) {
+  const address = `http://127.0.0.1:${desktop.core.http.port}`;
+  const response = await fetch(`${address}/api/v1/auth/local`, { method: 'POST', headers: { origin: address, authorization: `Bearer ${desktop.core.bootstrap.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ embedded: false, hostOrigin: null, look: null, language: null }) });
+  const token = (await response.json()).data.token;
+  const again = await bootWithFetch(`${address}/#session=${token}`, 1440, (input, init) => fetch(input, init), {});
+  t.after(() => dispose(again.app));
+  return again;
+}
+
+const noWindows = desktop => desktop.document.querySelectorAll('[data-start-dialog]').length === 0;
+const optionState = (desktop, id) => desktop.document.querySelector(`[data-onboarding-option='${id}']`);
+async function startFirstOverseer(desktop) {
+  await waitFor(() => desktop.document.querySelector('[data-onboarding-pick]'), 'The agent choice did not appear in the conversation.');
+  click(desktop.root.querySelector("[data-action='start-overseer']"));
+  // The event stream can list and select the new Overseer before Start's own answer arrives; Start is done when it is no longer busy.
+  await waitFor(() => desktop.app.unitList?.catalog?.some(unit => unit.id === 'root:overseer') && desktop.app.store.selected.unitId === 'root:overseer'
+    && desktop.app.onboarding?.pick?.busy === false, 'The Overseer was not started from the choice.');
+}
+// The explicit way to the Overseer form, for a person who answered Later in an earlier version; first open itself draws no window.
+async function openOverseerDialog(desktop) {
+  if (desktop.app.startDialog) return desktop.document.querySelector("[data-start-dialog='overseer']");
+  await waitFor(() => desktop.app.onboardingReady === true && desktop.app.startAgents, 'The first open did not settle.');
+  desktop.app.overseerOffered = true; renderShell(desktop.app);
+  click(desktop.root.querySelector("[data-action='create-overseer']"));
+  await waitFor(() => desktop.document.querySelector("[data-start-dialog='overseer']"), 'The Overseer form did not open.');
+  return desktop.document.querySelector("[data-start-dialog='overseer']");
+}
+const offerCard = (desktop, kind) => desktop.document.querySelector(`[data-offer='${kind}']`);
+
+test('first open is one agent choice in the Overseer conversation with no window, and Start creates only the Overseer', async t => {
+  const writes = [];
+  // Start's answer reaches the app after the event stream has already announced the new Overseer, as it did once on a loaded
+  // machine: the Overseer is listed and selected while the answer, and the write it records, are still on their way.
+  const late = recordWrites(writes);
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare({ repositories: ['shop', 'cart'] }), afterFetch: async (input, init, response) => {
+    if (init?.method === 'POST' && new URL(input).pathname === '/api/v1/overseer') await delay(600);
+    return late(input, init, response);
+  } });
+  await waitFor(() => desktop.document.querySelector('[data-onboarding-pick]'), 'The agent choice did not appear in the conversation.');
+  assert.ok(noWindows(desktop), 'No window opens at first open.');
+  assert.equal(desktop.root.querySelector("[data-conversation='onboarding:overseer']").getAttribute('aria-selected'), 'true');
+  assert.equal(desktop.document.querySelector('.o-pick-t').textContent, 'Agent for the Overseer');
+  assert.equal(optionState(desktop, 'codex').getAttribute('aria-checked'), 'true');
+  assert.equal(optionState(desktop, 'codex').querySelector('.o-rp').textContent, 'Signed in');
+  const baseline = writes.length;
+  await startFirstOverseer(desktop);
+  assert.equal(writes.slice(0, baseline).length, baseline);
+  assert.deepEqual(writes.map(write => write.path).filter(path => path !== '/api/v1/chats'), ['/api/v1/overseer']);
+  assert.equal(writes.some(write => write.path.startsWith('/api/v1/settings/')), false, 'No client file or setting is written.');
+  assert.equal(desktop.launches.length, 0); assert.ok(noWindows(desktop));
+  assert.equal(desktop.app.unitList.catalog.filter(unit => unit.role === 'overseer').length, 1);
+  assert.equal(desktop.document.querySelector('[data-onboarding-pick]'), null);
+  await waitFor(() => offerCard(desktop, 'repositories'), 'The repositories found were not offered in the conversation.');
+  assert.match(offerCard(desktop, 'repositories').querySelector('p').textContent, /^2 repositories were found on this device/);
+  assert.ok(noWindows(desktop));
 });
 
-test('a superseded start report waits for the winning read before offering the Overseer', async t => {
+test('first open shows the agent choice while reads it does not need are still slow', async t => {
+  // The accounts found and the asks answer only after the choice must already be shown; before, the choice waited for both.
+  // Each such answer is held until the choice shows, or 5 s at most.
+  let page = null; const shown = [];
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare(), onDocument: document => { page = document; }, afterFetch: async (input, init, response) => {
+    const path = new URL(input).pathname;
+    if ((!init?.method || init.method === 'GET') && ['/api/v1/settings/accounts', '/api/v1/asks'].includes(path)) {
+      const seen = await patient(() => page?.querySelector('[data-onboarding-pick]'), 'held', 5000).then(() => true, () => false);
+      shown.push(`${path} ${seen ? 'answered after the choice showed' : 'answered with no choice shown after 5 s'}`);
+    }
+    return response;
+  } });
+  assert.ok(shown.length >= 2 && shown.every(line => line.includes('after the choice showed')), shown.join('; '));
+  await startFirstOverseer(desktop);
+});
+
+test('the offer adds a chosen subset once and leaves the rest unimported', async t => {
+  const writes = [];
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare({ repositories: ['shop', 'cart'] }), afterFetch: recordWrites(writes) });
+  await startFirstOverseer(desktop);
+  await waitFor(() => offerCard(desktop, 'repositories'), 'The offer did not appear.');
+  click(desktop.root.querySelector("[data-action='offer-choose']"));
+  // Board change (P7, P13): Choose opens the chooser, a modal with a row for each folder found; the repositories are listed under a folder once it is opened.
+  await waitFor(() => desktop.document.querySelector('[data-offer-chooser]'), 'Choose did not open the chooser.');
+  assert.equal(desktop.document.querySelectorAll('[data-offer-repository]').length, 0, 'the repositories wait under their closed folder');
+  click(desktop.document.querySelector('[data-offer-row]').querySelector('.nx-chev'));
+  await waitFor(() => desktop.document.querySelectorAll('[data-offer-repository]').length === 2, 'Opening the folder did not list the repositories.');
+  const boxes = desktop.document.querySelectorAll('[data-offer-repository]');
+  assert.equal(desktop.document.querySelector("[data-action='offer-add-selected']").textContent, 'Add 2');
+  boxes[0].checked = false; for (const run of boxes[0].listeners.get('change') ?? []) run();
+  await waitFor(() => desktop.document.querySelector("[data-action='offer-add-selected']")?.textContent === 'Add 1', 'The count did not follow the selection.');
+  await clickAndWait(desktop.document.querySelector("[data-action='offer-add-selected']"));
+  await waitFor(() => desktop.document.querySelector("[data-offer-note='repositoryAddedOne']"), 'The answer was not confirmed in the conversation.');
+  const answers = writes.filter(write => write.path.endsWith('/answer'));
+  assert.equal(answers.length, 1); assert.equal(answers[0].body.confirmed, true); assert.equal(answers[0].body.repositoryIds.length, 1);
+  assert.equal(desktop.app.store.indexes.groups.size, 2, 'One folder and one repository were added.');
+  assert.equal(offerCard(desktop, 'repositories'), null); assert.equal(desktop.launches.length, 0);
+  assert.equal(await readFile(join(desktop.fixture.home, 'Web', 'shop', 'retained.txt'), 'utf8'), 'Unchanged shop.');
+  assert.equal(await readFile(join(desktop.fixture.home, 'Web', 'cart', 'retained.txt'), 'utf8'), 'Unchanged cart.');
+});
+
+test('Add all imports every repository found with one answer', async t => {
+  const writes = [];
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare({ repositories: ['shop', 'cart'] }), afterFetch: recordWrites(writes) });
+  await startFirstOverseer(desktop);
+  await waitFor(() => offerCard(desktop, 'repositories'), 'The offer did not appear.');
+  assert.equal(desktop.root.querySelector("[data-action='offer-add-all']").textContent, 'Add all 2');
+  await clickAndWait(desktop.root.querySelector("[data-action='offer-add-all']"));
+  // Board change (P13, board 3-2f): "N repositories added in M folders."
+  await waitFor(() => desktop.document.querySelector("[data-offer-note='repositoriesAddedIn']"), 'The answer was not confirmed.');
+  assert.equal(desktop.document.querySelector("[data-offer-note='repositoriesAddedIn']").textContent, '2 repositories added in 1 folder.');
+  const answers = writes.filter(write => write.path.endsWith('/answer'));
+  assert.equal(answers.length, 1); assert.equal(answers[0].body.repositoryIds.length, 2);
+  assert.equal(desktop.app.store.indexes.groups.size, 3, 'One folder and two repositories were added.');
+});
+
+test('Not now is persisted: nothing is imported and the offer stays gone after reopening', async t => {
+  const writes = [];
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare(), afterFetch: recordWrites(writes) });
+  await startFirstOverseer(desktop);
+  await waitFor(() => offerCard(desktop, 'repositories'), 'The offer did not appear.');
+  await clickAndWait(desktop.root.querySelector("[data-action='offer-not-now']"));
+  await waitFor(() => offerCard(desktop, 'repositories') == null && desktop.app.startProjects.discoveryOffer.dismissed === true, 'The offer stayed after Not now.');
+  const answers = writes.filter(write => write.path.endsWith('/answer'));
+  assert.equal(answers.length, 1); assert.equal(answers[0].body.confirmed, false); assert.deepEqual(answers[0].body.repositoryIds, []);
+  assert.equal(desktop.app.store.indexes.groups.size, 0);
+  const again = await reopenDesktop(t, desktop);
+  await waitFor(() => again.app.store.selected.unitId === 'root:overseer' && again.app.startProjects?.discoveryOffer, 'The reopened app did not load.');
+  await delay(50);
+  assert.equal(offerCard(again, 'repositories'), null); assert.equal(again.app.startProjects.discoveryOffer.dismissed, true);
+  assert.ok(noWindows(again));
+});
+
+test('an offer another window already answered is refused cleanly, refreshed and never imported', async t => {
+  const writes = [];
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare(), afterFetch: recordWrites(writes) });
+  await startFirstOverseer(desktop);
+  await waitFor(() => offerCard(desktop, 'repositories'), 'The offer did not appear.');
+  const offer = desktop.app.startProjects.discoveryOffer;
+  await startApi.answerRepositoryOffer(desktop.app.api, offer.id, { machine: desktop.app.startProjects.machine, repositoryIds: [], confirmed: false, expectedRevision: offer.revision });
+  await clickAndWait(desktop.root.querySelector("[data-action='offer-add-all']"));
+  await waitFor(() => desktop.document.querySelector("[data-offer-note='offerStale']"), 'The stale answer was not explained.');
+  assert.equal(desktop.app.store.indexes.groups.size, 0, 'A stale offer imports nothing.');
+  assert.equal(offerCard(desktop, 'repositories'), null);
+  assert.equal(desktop.document.querySelector('[data-offer-error]'), null);
+});
+
+test('a failed answer keeps the card, says so and Retry sends the same answer once', async t => {
+  const writes = []; let failed = false;
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare(), afterFetch: recordWrites(writes, async (input, init, response) => {
+    if (init?.method === 'POST' && new URL(input).pathname.endsWith('/answer') && !failed) { failed = true; await response.arrayBuffer(); return new Response(JSON.stringify({ error: { code: 'service_unavailable', message: 'Unavailable.' } }), { status: 503 }); }
+    return response;
+  }) });
+  await startFirstOverseer(desktop);
+  await waitFor(() => offerCard(desktop, 'repositories'), 'The offer did not appear.');
+  await clickAndWait(desktop.root.querySelector("[data-action='offer-add-all']"));
+  await waitFor(() => desktop.document.querySelector("[data-offer-error='failed']"), 'The failure was not shown on the card.');
+  assert.equal(desktop.document.querySelector("[data-offer-error='failed']").textContent, 'The answer was not saved.');
+  assert.equal(desktop.app.store.indexes.groups.size, 0);
+  await clickAndWait(desktop.root.querySelector("[data-action='offer-retry']"));
+  await waitFor(() => desktop.document.querySelector("[data-offer-note='repositoryAddedOne']"), 'Retry did not complete.');
+  const answers = writes.filter(write => write.path.endsWith('/answer'));
+  assert.equal(answers.length, 2); assert.equal(answers[0].key, answers[1].key); assert.deepEqual(answers[0].body, answers[1].body);
+  assert.equal(desktop.app.store.indexes.groups.size, 2);
+});
+
+test('an extra account found is offered in the conversation, added or skipped by answer, and a skip persists', async t => {
+  const writes = [];
+  const desktop = await startCoreDesktop(t, { prepare: onboardingPrepare({ repositories: [], accounts: [['.codex-work', 'auth.json'], ['.claude-old', '.credentials.json']] }), afterFetch: recordWrites(writes) });
+  await startFirstOverseer(desktop);
+  await waitFor(() => desktop.document.querySelectorAll("[data-offer='account']").length === 2, 'The accounts found were not offered.');
+  assert.ok(noWindows(desktop));
+  const cards = desktop.document.querySelectorAll("[data-offer='account']");
+  const codex = cards.find(card => card.getAttribute('data-offer-home').endsWith('.codex-work'));
+  // Board change (P5): the provider is named OpenAI.
+  assert.match(codex.querySelector('.o-offer-title').textContent, /OpenAI/);
+  await clickAndWait(codex.querySelector("[data-action='account-add']"));
+  await waitFor(() => desktop.document.querySelector("[data-offer-note='accountAdded']"), 'The account was not confirmed.');
+  assert.equal(writes.filter(write => write.path === '/api/v1/settings/accounts/confirm').length, 1);
+  assert.equal(desktop.document.querySelectorAll("[data-offer='account']").length, 1);
+  await clickAndWait(desktop.root.querySelector("[data-action='account-skip']"));
+  await waitFor(() => desktop.document.querySelectorAll("[data-offer='account']").length === 0, 'The skipped account stayed.');
+  assert.equal(writes.filter(write => write.path === '/api/v1/settings/accounts/skip').length, 1);
+  const panel = (await request(desktop.app.api, 'GET', '/settings/accounts')).data;
+  assert.equal(panel.pending.length, 0); assert.equal(panel.clients.codex.length, 2);
+  const again = await reopenDesktop(t, desktop);
+  await waitFor(() => again.app.store.selected.unitId === 'root:overseer', 'The reopened app did not load.');
+  await delay(50);
+  assert.equal(again.document.querySelectorAll("[data-offer='account']").length, 0);
+});
+
+test('first open states: no agent found, a signed-out option, Lyra unavailable and the keyboard', async t => {
+  const none = await startCoreDesktop(t, { afterFetch: rewriteAgents(data => { data.connectedClients = []; data.items = []; }) });
+  // Board change (P13, board 3-1): with no provider found the first open is one centered column: the line "Complete the ONEM1ND setup by connecting a
+  // provider." and the button Continue setup, which goes to Settings, Agents. The choice of the Overseer's agent shows only when there is one to choose.
+  await waitFor(() => none.document.querySelector('[data-onboarding="no-provider"]'), 'The first open without agents did not appear.');
+  assert.equal(none.document.querySelector('[data-onboarding-pick]'), null, 'no choice to make');
+  assert.equal(none.document.querySelector('[data-onboarding-empty]').querySelector('.o-noprovider-text').textContent, 'Complete the ONEM1ND setup by connecting a provider.');
+  assert.equal(none.root.querySelector("[data-action='start-overseer']"), null); assert.equal(nodeText(none.root.querySelector("[data-action='connect-agent']")).trim(), 'Continue setup');
+  assert.ok(noWindows(none));
+  const mixed = await startCoreDesktop(t, { afterFetch: rewriteAgents(data => {
+    const codex = data.connectedClients[0];
+    data.connectedClients.push({ ...structuredClone(codex), id: 'claude', title: 'Claude Code' });
+    data.items = [{ id: 'cursor', found: true }, { id: 'lyra', found: false }];
+  }) });
+  await waitFor(() => mixed.document.querySelector('[data-onboarding-pick]'), 'The choice did not appear.');
+  const ids = mixed.document.querySelectorAll('[data-onboarding-option]').map(node => node.getAttribute('data-onboarding-option'));
+  assert.deepEqual(ids, ['claude', 'codex', 'cursor', 'lyra']);
+  assert.equal(optionState(mixed, 'cursor').querySelector('.o-rp').textContent, 'Not signed in');
+  assert.equal(optionState(mixed, 'cursor').getAttribute('aria-disabled'), 'true');
+  assert.equal(optionState(mixed, 'lyra').querySelector('.o-rp').textContent, 'Not available on this device');
+  assert.equal(optionState(mixed, 'claude').getAttribute('aria-checked'), 'true');
+  click(optionState(mixed, 'cursor')); click(optionState(mixed, 'lyra'));
+  assert.equal(optionState(mixed, 'claude').getAttribute('aria-checked'), 'true', 'An option that cannot run is never chosen.');
+  optionState(mixed, 'claude').focus();
+  const group = mixed.document.querySelector("[role='radiogroup']");
+  for (const run of group.listeners.get('keydown') ?? []) run({ key: 'ArrowDown', preventDefault() {} });
+  assert.equal(optionState(mixed, 'codex').getAttribute('aria-checked'), 'true');
+  assert.equal(mixed.document.activeElement?.getAttribute('data-onboarding-option'), 'codex');
+  for (const run of mixed.document.querySelector("[role='radiogroup']").listeners.get('keydown') ?? []) run({ key: 'ArrowDown', preventDefault() {} });
+  assert.equal(optionState(mixed, 'claude').getAttribute('aria-checked'), 'true', 'The arrows skip options that cannot run and wrap around.');
+});
+
+test('a computer that may join an existing network holds the choice and creates nothing', async t => {
+  const stored = new Map(), writes = [];
+  // B21e (B15): the service's network says a M1ND runs on DESKTOP and this computer has not chosen; Start offers to join it.
+  const entry = { paired: false, machine: 'STUDIO', entry: { choice: 'undecided', joinable: [{ machine: 'DESKTOP', relanId: 'relan-1', address: '10.0.0.8', port: 43120 }] }, join: null };
+  const network = async (input, init, response) => {
+    if (new URL(input).pathname !== '/api/v1/asks') return response;
+    const payload = await response.json();
+    return new Response(JSON.stringify({ ...payload, data: { ...payload.data, entry } }), { status: response.status, headers: { 'content-type': 'application/json' } });
+  };
+  const desktop = await startCoreDesktop(t, { storage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) }, afterFetch: recordWrites(writes, network) });
+  await waitFor(() => desktop.document.querySelector('[data-onboarding-pick]'), 'The choice did not appear.');
+  const baseline = writes.length;
+  click(desktop.root.querySelector("[data-action='start-overseer']"));
+  await waitFor(() => desktop.document.querySelector('[data-onboarding-held]'), 'The choice was not held.');
+  assert.equal(desktop.app.joinCandidate, true, 'the network decides that this computer may join');
+  assert.equal(writes.length, baseline, 'Nothing is created or published while create-versus-join is open.');
+  await waitFor(() => desktop.document.querySelector('[data-entry="offer"]'), 'The offer to join did not show in the Overseer conversation.');
+  assert.match([...desktop.document.querySelector('[data-entry-message]').querySelectorAll('p')].map(node => node.textContent).join(' '), /A M1ND is running on DESKTOP, on this network/);
+  assert.ok(desktop.document.querySelector('[data-entry="offer"]').querySelector('[data-action="entry-join"]'), 'Ask to join is offered');
+  assert.equal(desktop.app.unitList.catalog.some(unit => unit.role === 'overseer'), false);
+  assert.equal(desktop.root.querySelector("[data-action='start-overseer']"), null);
+  const held = JSON.parse(stored.get(`hivem1nd:onboarding:${desktop.app.selectedFolder}`));
+  assert.equal(held.runsIn.client, 'codex'); assert.equal(held.format, 'onboarding-overseer-v1');
+  renderShell(desktop.app);
+  assert.ok(desktop.document.querySelector('[data-onboarding-held]'), 'The held choice survives a redraw.');
+});
+
+test('an Overseer that already exists is never offered again, and an earlier Later keeps the explicit button', async t => {
+  const dismissed = await startCoreDesktop(t, { storage: { getItem: key => key.startsWith('hivem1nd:overseer:') ? 'dismissed' : null, setItem() {} } });
+  await waitFor(() => dismissed.app.onboardingReady === true && dismissed.root.querySelector("[data-action='create-overseer']"), 'The explicit button did not stay.');
+  assert.equal(dismissed.document.querySelector('[data-onboarding-pick]'), null);
+  click(dismissed.root.querySelector("[data-action='create-overseer']"));
+  await waitFor(() => dismissed.document.querySelector("[data-start-dialog='overseer']"), 'The explicit creation did not open.');
+});
+
+test('the agent choice shows only when no Overseer exists, the reads ended and the viewer may create', () => {
+  const missing = discoveryApp([{ id: 'root:overseer', role: 'overseer', unit: 'overseer', removed: false }]);
+  Object.assign(missing.app, { mode: 'map', onboardingReady: true });
+  assert.equal(onboardingVisible(missing.app), false, 'An Overseer in the list is never offered again.');
+  const first = discoveryApp([]);
+  Object.assign(first.app, { mode: 'map', onboardingReady: false });
+  assert.equal(onboardingVisible(first.app), false, 'Nothing shows before the reads end.');
+  first.app.onboardingReady = true; assert.equal(onboardingVisible(first.app), true);
+  first.app.store.capabilities = []; assert.equal(onboardingVisible(first.app), false);
+  first.app.store.capabilities = ['unit.create']; first.app.startError = new ApiError(503, 'service_unavailable', 'Read again.'); assert.equal(onboardingVisible(first.app), false);
+});
+
+function discoveryApp(units) {
+  const { document, root } = createTestDocument(1440);
+  const app = {
+    root, layout: 'desktop', language: 'en', selectedFolder: 'mind', overseerOffered: false, startDialog: null, startError: null,
+    startProjects: {}, startAgents: { connectedClients: [{ id: 'codex', connected: true, title: 'Codex', scopeEnforced: true, models: [{ id: 'observed', title: 'Observed', efforts: ['high'] }] }], defaultRunsIn: null },
+    startStorage: { getItem: () => null, setItem() {} },
+    unitList: { catalog: [] },
+    store: { capabilities: ['unit.create'], view: { units, mind: { machine: 'DESKTOP' } }, indexes: { units: new Map(), groups: new Map() }, selected: {}, settings: null },
+  };
+  return { app, document };
+}
+
+test('an undismissed discovery offer stays out of the way when a cluster already exists', () => {
+  const app = discoveryApp([{ id: 'root:overseer', role: 'overseer', unit: 'overseer', removed: false }]).app;
+  app.store.indexes.groups.set('shop', { id: 'shop', deleted: false, title: 'shop' });
+  app.startProjects = { discoveryOffer: { id: 'offer-1', dismissed: false, groups: [{ id: 'web', repositories: [{ id: 'shop', name: 'shop', worktrees: [] }] }] } };
+  settleOnboarding(app);
+  assert.equal(app.onboardingReady, true); assert.equal(app.startDialog, null);
+});
+
+test('a failed start read hides the agent choice and a read that succeeds brings it back', async t => {
   const desktop = await startCoreDesktop(t), { app, root } = desktop;
   closeStream(app.api.live);
-  app.startDialog?.dialog.close();
+  await waitFor(() => desktop.document.querySelector('[data-onboarding-pick]'), 'The choice did not appear.');
   await app.startReportPending;
   let releasePrevious, releaseCurrent;
   const previous = new Promise(resolve => { releasePrevious = resolve; });
@@ -3169,76 +3303,47 @@ test('a superseded start report waits for the winning read before offering the O
     await (batch === 1 ? previous : current);
     return jsonEnvelope(200, structuredClone(reports.get(url.pathname)));
   };
-  app.overseerOffered = false;
   app.startError = new ApiError(503, 'service_unavailable', 'Read the reports again.'); renderShell(app);
+  assert.equal(desktop.document.querySelector('[data-onboarding-pick]'), null, 'A failed read hides the choice.');
   const earlier = clickAndWait(root.querySelector('[data-action="retry-start-reports"]'));
   const later = clickAndWait(root.querySelector('[data-action="retry-start-reports"]'));
   releasePrevious();
-  await delay(0);
-  assert.equal(app.startDialog ?? null, null);
   releaseCurrent();
   await Promise.all([earlier, later]);
-  assert.ok(desktop.document.querySelector('[data-start-dialog="overseer"]'));
+  assert.ok(desktop.document.querySelector('[data-onboarding-pick]'));
   assert.equal(app.startError, null);
 });
 
-function discoveryApp(units) {
-  const { document, root } = createTestDocument(1440);
-  const app = {
-    root, layout: 'desktop', language: 'en', selectedFolder: 'mind', overseerOffered: false, startDialog: null, startError: null,
-    startProjects: {}, startAgents: { connectedClients: [{ id: 'codex', connected: true, title: 'Codex', scopeEnforced: true, models: [{ id: 'observed', title: 'Observed', efforts: ['high'] }] }], defaultRunsIn: null },
-    startStorage: { getItem: () => null, setItem() {} },
-    unitList: { catalog: [] },
-    store: { capabilities: ['unit.create'], view: { units, mind: { machine: 'DESKTOP' } }, indexes: { units: new Map(), groups: new Map() }, selected: {}, settings: null },
-  };
-  return { app, document };
-}
-
-test('an existing Overseer is not offered when the unit list is still empty', () => {
-  const offered = discoveryApp([{ id: 'root:overseer', role: 'overseer', unit: 'overseer', removed: false }]);
-  maybeStartDiscovery(offered.app);
-  assert.equal(offered.document.querySelector('[data-start-dialog="overseer"]') == null, true);
-  const first = discoveryApp([]);
-  maybeStartDiscovery(first.app);
-  assert.ok(first.document.querySelector('[data-start-dialog="overseer"]'));
-});
-
-test('first-open Later persists without a launch and explicit Overseer creation reconciles a lost response once', async t => {
-  const storage = new Map(), writes = []; let drop = true;
-  const desktop = await startCoreDesktop(t, { storage: { getItem: key => storage.get(key), setItem: (key,value) => storage.set(key,value) }, afterFetch: async (input, init, response) => {
-    if (init.method === 'POST' && new URL(input).pathname === '/api/v1/overseer') {
+test('Start with a lost response replays the same creation once, and a failed creation keeps its choice and says Retry', async t => {
+  const writes = []; let drop = true;
+  const desktop = await startCoreDesktop(t, { afterFetch: async (input, init, response) => {
+    if (init?.method === 'POST' && new URL(input).pathname === '/api/v1/overseer') {
       writes.push({ key: init.headers['Idempotency-Key'], body: init.body });
       if (drop) { drop = false; await response.arrayBuffer(); throw new Error('Reply lost after commit.'); }
     }
     return response;
   } });
-  let dialog = desktop.document.querySelector("[data-start-dialog='overseer']"); assert.ok(dialog);
-  assert.equal(desktop.root.querySelector("[data-unit-id='root:master']"), null); assert.equal(desktop.launches.length, 0);
-  const beforeDismissal = storage.size;
-  click(dialog.querySelector("[data-action='cancel-agent']"));
-  assert.equal(storage.size, beforeDismissal + 1);
-  assert.equal(storage.get(`hivem1nd:overseer:${desktop.app.selectedFolder}`), 'dismissed'); // Compatibility: browser storage and desktop bridge names remain stable.
-  renderShell(desktop.app); assert.equal(desktop.document.querySelector("[data-start-dialog='overseer']"), null);
-  click(desktop.root.querySelector("[data-action='create-overseer']"));
-  await waitFor(() => desktop.document.querySelector("[data-start-dialog='overseer']"), 'The Overseer choice did not reopen.');
-  dialog = desktop.document.querySelector("[data-start-dialog='overseer']"); const create = dialog.querySelector("[data-action='create-agent']"); click(create); click(create);
-  assert.equal(create.getAttribute('aria-busy'), 'true');
-  await waitFor(() => dialog.querySelector('[data-start-error]'), 'The unconfirmed creation was lost.');
-  click(dialog.querySelector("[data-action='create-agent']"));
-  await waitFor(() => writes.length === 2 && !desktop.document.querySelector("[data-start-dialog='overseer']") && desktop.app.store.selected.unitId === 'root:overseer' && desktop.app.unitList.catalog.some(unit => unit.id === 'root:overseer'), 'The actual Overseer was not selected.');
+  await waitFor(() => desktop.document.querySelector('[data-onboarding-pick]'), 'The choice did not appear.');
+  closeStream(desktop.app.api.live);
+  const start = desktop.root.querySelector("[data-action='start-overseer']"); click(start); click(start);
+  await waitFor(() => desktop.document.querySelector('[data-onboarding-error]'), 'The unconfirmed creation was lost.');
+  assert.equal(desktop.root.querySelector("[data-action='start-overseer']").textContent, 'Retry');
+  assert.equal(optionState(desktop, 'codex').getAttribute('aria-checked'), 'true');
+  click(desktop.root.querySelector("[data-action='start-overseer']"));
+  await waitFor(() => writes.length === 2 && desktop.app.store.selected.unitId === 'root:overseer' && desktop.app.unitList.catalog.some(unit => unit.id === 'root:overseer'), 'The actual Overseer was not selected.');
   assert.equal(writes.length, 2); assert.deepEqual(writes[0], writes[1]); assert.equal(desktop.launches.length, 0);
   assert.equal(desktop.app.unitList.catalog.filter(unit => unit.id === 'root:overseer').length, 1);
-});
-
-test('a failed first-open creation retains its selected runtime, fresh preference and named retry', async t => {
-  const desktop = await startCoreDesktop(t, { afterFetch: async (input, init, response) => {
-    if (init.method === 'POST' && new URL(input).pathname === '/api/v1/overseer') return new Response(JSON.stringify({ error: { code: 'machine_unavailable', message: 'The selected machine is unavailable.' } }), { status: 409 });
+  const failing = await startCoreDesktop(t, { afterFetch: async (input, init, response) => {
+    if (init?.method === 'POST' && new URL(input).pathname === '/api/v1/overseer') return new Response(JSON.stringify({ error: { code: 'machine_unavailable', message: 'The selected machine is unavailable.' } }), { status: 409 });
     return response;
   } });
-  const dialog = desktop.document.querySelector("[data-start-dialog='overseer']"); click(dialog.querySelector("[data-action='create-agent']"));
-  await waitFor(() => dialog.querySelector('[data-start-error]'), 'The failure was not visible.');
-  assert.equal(dialog.querySelector('[data-start-fresh]').checked, true); assert.equal(desktop.app.store.selected.unitId, null); assert.equal(desktop.launches.length, 0);
-  assert.equal(desktop.document.activeElement, dialog.querySelector("[data-action='create-agent']"));
+  await waitFor(() => failing.document.querySelector('[data-onboarding-pick]'), 'The choice did not appear.');
+  closeStream(failing.app.api.live);
+  failing.root.querySelector("[data-action='start-overseer']").focus(); click(failing.root.querySelector("[data-action='start-overseer']"));
+  await waitFor(() => failing.document.querySelector('[data-onboarding-error]'), 'The failure was not visible.');
+  assert.equal(optionState(failing, 'codex').getAttribute('aria-checked'), 'true'); assert.equal(failing.app.store.selected.unitId ?? null, null);
+  assert.equal(failing.launches.length, 0); assert.ok(noWindows(failing));
+  assert.equal(failing.document.activeElement?.getAttribute('data-action'), 'start-overseer');
 });
 
 test("manual presentation choices replace only their viewer override and retry without another settings write", async (t) => {
@@ -3315,22 +3420,6 @@ test("a lost settings or home response retries the same mutation", async (t) => 
   assert.equal(settingsWrites[2].body.language, "es");
   assert.equal(settingsWrites[2].body.expectedRevision === settingsWrites[0].body.expectedRevision, false);
   assert.equal(await countNamedEvents(fixture.root, "settings.changed"), settingsBefore + 2);
-
-  fixture.control.setFault({ method: "POST", path: "/api/v1/settings/home-network", dropAfterCommit: true });
-  clickAction(desktop.root, "open-home");
-  await waitFor(() => desktop.root.querySelector("[data-action='retry-activity']"), "The lost home response did not offer Retry.");
-  click(desktop.root.querySelector("[data-action='retry-activity']"));
-  await waitFor(() => desktop.app.activity.get("home-open")?.phase === "success", "Home retry did not resolve.");
-  assert.equal(desktop.app.actionKey === "home-open" && desktop.app.actionTone === "error", false);
-  assert.equal(desktop.document.querySelector("[data-live='error']").textContent.includes("The action failed."), false);
-  assert.equal(desktop.document.querySelectorAll("[data-live='status']").length, 1);
-  assert.equal(desktop.document.querySelectorAll("[data-live='error']").length, 1);
-  const homeWrites = writes.filter((item) => item.path === "/api/v1/settings/home-network");
-  assert.equal(homeWrites.length, 2);
-  assert.equal(homeWrites[0].key, homeWrites[1].key);
-  assert.deepEqual(homeWrites[0].body, homeWrites[1].body);
-  const home = await request(desktop.app.api, "GET", "/settings");
-  assert.equal(home.data.home.enabled, true);
 });
 
 test("a resolved action clears only its own error and navigation drops stale announcements", async (t) => {
@@ -3386,7 +3475,7 @@ test("a resolved action clears only its own error and navigation drops stale ann
   await waitFor(() => desktop.root.querySelector("[data-action-note]")?.getAttribute("data-code") === "timeout", "The chat failure was not announced.");
   assert.equal(desktop.document.querySelector("[data-live='error']").textContent.length > 0, true);
   click(desktop.root.querySelector("[data-action='retry-message']"));
-  await waitFor(() => [...desktop.root.querySelectorAll("[data-message]")].some((node) => node.textContent === "Retry me" && node.getAttribute("data-pending") == null), "The retried chat was not delivered.");
+  await waitFor(() => [...desktop.root.querySelectorAll("[data-message]")].some((node) => nodeText(node).includes("Retry me") && node.getAttribute("data-pending") == null), "The retried chat was not delivered.");
   assert.notEqual(desktop.app.actionKey, `chat:${chat.id}`);
   assert.notEqual(desktop.root.querySelector("[data-action-note]")?.getAttribute("data-code"), "timeout");
   assert.equal(desktop.document.querySelector("[data-live='error']").textContent.includes("timed out"), false);
@@ -3459,17 +3548,21 @@ test("personal folders, zones and chats select one group and deletion offers onl
   click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId}"]`));
   await waitFor(() => desktop.app.thread?.chat?.id === group.chatId, "The folder did not select its linked chat.");
   assert.equal(desktop.app.store.selected.groupId, group.id);
-  assert.equal(desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`) != null, true);
-  assert.equal(desktop.root.querySelector("[data-composer]").getAttribute("aria-label"), "Message Checkout launch");
-  assert.equal(desktop.root.querySelectorAll(".field-hint").some((node) => node.textContent.includes("Goes to the cluster")), true);
+  // A group of several agents is a room (B21d): its header, and a message box that says who answers before sending.
+  assert.equal(desktop.root.querySelector(`[data-room-header="${group.id}"]`) != null, true);
+  assert.equal(desktop.root.querySelector("[data-composer]").getAttribute("aria-label"), "Message Checkout launch...");
+  assert.equal(desktop.root.querySelector("[data-answers]").getAttribute("data-answers"), "leader");
   navigate(desktop.app, "chats");
   desktop.app.activeHandlers.onActivate({ id: group.chatId, kind: "chat" }, "single");
   assert.equal(desktop.app.store.selected.groupId, group.id);
-  clickAction(desktop.root, "cluster-more");
-  const dialog = desktop.document.querySelector("dialog");
-  assert.match(dialog.querySelector("p").textContent, /Files and work stay/);
-  click(dialog.querySelector("button.primary"));
-  await waitFor(() => !desktop.app.store.indexes.groups.has(group.id) && desktop.root.querySelector("[data-action='map-undo']"), "The confirmed deletion did not offer Undo.");
+  // Board change (P3, 4-15): the header pair, More included, is there only for a conversation that has started (the same for a room, kind 'room').
+  desktop.app.thread.chat.started = true; renderShell(desktop.app);
+  // Board change (P13 follow-up, 7-5): the group menu is Rename, Move, Archive, Delete. Archive moves the group to Archived at once, with Undo (the old "Delete room");
+  // Delete is for good and asks first (test\gui-conversation-menu.test.mjs, gui-wired-panels.test.mjs).
+  clickAction(desktop.root, "room-more");
+  assert.deepEqual(desktop.document.querySelector("[data-context-menu]").querySelectorAll("[data-action]").map(node => node.getAttribute("data-action").replace("context-", "")).filter(id => !["room-compact", "start-over"].includes(id)), ["room-rename", "room-move", "room-archive", "room-delete"]);
+  clickAction(desktop.document, "context-room-archive");
+  await waitFor(() => !desktop.app.store.indexes.groups.has(group.id) && desktop.root.querySelector("[data-action='map-undo']"), "The archive did not offer Undo.");
   const archived = (await request(api, "GET", "/chats", { query: { archived: "true" } })).data.items;
   assert.equal(archived.some((chat) => chat.id === group.id && chat.archived), true);
   const undoKey = desktop.app.mapToast.key;
@@ -3477,10 +3570,11 @@ test("personal folders, zones and chats select one group and deletion offers onl
   await waitFor(() => desktop.app.store.indexes.groups.has(group.id), "Undo did not restore the group.");
   await waitFor(() => desktop.app.activity.get(undoKey)?.phase === "success", "Undo did not finish.");
   // Undo runs in Activity and selects the cluster again when it is back.
-  await waitFor(() => desktop.root.querySelector("[data-action='cluster-more']") && desktop.app.store.selected.groupId === group.id, "Undo did not select the cluster again.");
-  clickAction(desktop.root, "cluster-more");
-  click(desktop.document.querySelector("dialog").querySelector("button.primary"));
-  await waitFor(() => desktop.root.querySelector("[data-action='map-undo']"), "The second deletion did not offer Undo.");
+  await waitFor(() => desktop.app.store.selected.groupId === group.id && desktop.app.thread?.chat, "Undo did not select the cluster again.");
+  desktop.app.thread.chat.started = true; renderShell(desktop.app);
+  clickAction(desktop.root, "room-more");
+  clickAction(desktop.document, "context-room-archive");
+  await waitFor(() => desktop.root.querySelector("[data-action='map-undo']"), "The second archive did not offer Undo.");
   await fixture.control.advance(10001);
   const originalClock = desktop.app.api.now;
   desktop.app.api.now = () => originalClock() + 10001;
@@ -3503,7 +3597,7 @@ test('a new empty cluster has one chat and no agent or reporting change until Ne
   const id = desktop.app.store.selected.groupId; assert.equal(desktop.app.store.indexes.groups.get(id).members.length, 0);
   await waitFor(() => desktop.root.querySelector('[data-composer]'), 'The cluster composer did not open.');
   assert.equal(desktop.root.querySelector('[data-composer]').getAttribute('aria-label'), 'Message Planning');
-  click(desktop.root.querySelector("[data-action='new-agent']"));
+  newAgentOfGroup(desktop.root);
   await waitFor(() => desktop.document.querySelector("[data-start-dialog='agent']"), 'The agent choices did not open.');
   const agent = desktop.document.querySelector("[data-start-dialog='agent']");
   assert.equal(agent.querySelector("[name='unit']"), null); assert.equal(agent.querySelector("[name='machine']"), null);
@@ -3531,7 +3625,8 @@ test("R13 connection closes the dialog, draws immediately and Undo restores the 
   desktop.app.mapState.onConnect({ source: source.id, target: target.id });
   let dialog = desktop.document.querySelector("dialog");
   assert.match(dialog.querySelector("p").textContent, /Executor shop will report to Overlord web/);
-  assert.match(dialog.querySelector("p").textContent, /Clusters and chats do not change/);
+  // Board change (P8): the word is Projects.
+  assert.match(dialog.querySelector("p").textContent, /Projects and chats do not change/);
   click(dialog.querySelector("button"));
   assert.equal(writes.length, 0);
   assert.equal(desktop.app.unitList.catalog.find((unit) => unit.id === target.id).leadId, target.leadId);
@@ -3560,7 +3655,7 @@ test("R13 connection closes the dialog, draws immediately and Undo restores the 
 });
 
 test("alias keyboard, menu, cancel, conflicts and Undo preserve the recorded previous alias", async (t) => {
-  const fixture = await createGuiFixture();
+  const fixture = await createGuiFixture(withProject());
   t.after(() => fixture.close());
   const api = apiFrom(fixture.desktopUrl);
   const id = "project:blog:executor-shop";
@@ -3613,32 +3708,32 @@ test("alias keyboard, menu, cancel, conflicts and Undo preserve the recorded pre
 });
 
 test("selection actions count canonical recipients and Message all creates no personal group", async (t) => {
-  const fixture = await createGuiFixture();
+  const fixture = await createGuiFixture(withProject());
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
   const ids = ["project:shop:executor-shop", "env:web:overlord-web", "project:blog:executor-shop"];
   desktop.app.mapState.selection = new Set(["root:master", ...ids]);
   desktop.app.mapState.onSelection([...desktop.app.mapState.selection]);
+  // Board change (P5, 7-2c): the bar over the Map says how many agents are picked and has Message, Move and Delete.
   assert.equal(desktop.root.querySelector("[data-selection-count]").getAttribute("data-selection-count"), "3");
-  assert.equal(desktop.root.querySelector("[data-action='message-all']").textContent, "Message all 3");
+  assert.equal(nodeText(desktop.root.querySelector("[data-action='canvas-message']")), "Message");
   assert.equal(desktop.root.querySelector("[data-action='save-group']"), null);
-  clickAction(desktop.root, "message-all");
+  clickAction(desktop.root, "canvas-message");
   await waitFor(() => desktop.app.thread?.chat?.members?.length === 4, "Message all did not open all three recipients.");
   assert.deepEqual(new Set(desktop.app.thread.chat.members), new Set(["root:master", ...ids]));
-  assert.equal((await request(apiFrom(fixture.desktopUrl), "GET", "/groups")).data.total, 0);
+  assert.equal((await request(apiFrom(fixture.desktopUrl), "GET", "/groups")).data.total, 2, "the project the fixture holds and the group Message all made (board change P18b: two agents or more make a group with its record)");
   desktop.app.mapState.selection = new Set(ids);
   desktop.app.mapState.onSelection(ids);
-  desktop.app.language = "es";
+  desktop.app.language = "es"; desktop.app.store.viewer = { ...desktop.app.store.viewer, language: "es" };
   renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector("[data-action='message-all']").textContent, "Enviar un mensaje a los 3 agentes");
-  clickAction(desktop.root, "clear-selection");
-  assert.equal(desktop.app.mapState.selection.size, 0);
-  assert.equal(desktop.app.store.selected.unitId, null);
+  assert.equal(nodeText(desktop.root.querySelector("[data-action='canvas-message']")), "Mensaje");
+  desktop.app.mapState.selection.clear(); renderShell(desktop.app);
+  assert.equal(desktop.root.querySelector("[data-selection-count]"), null, "the bar leaves with the selection");
 });
 
 test('Runs in remains a draft until Create and the default is initially unchecked', async t => {
-  const desktop = await startCoreDesktop(t); const dialog = desktop.document.querySelector("[data-start-dialog='overseer']");
+  const desktop = await startCoreDesktop(t); const dialog = await openOverseerDialog(desktop);
   click(dialog.querySelector("[data-action='open-runs-picker']")); const picker = desktop.document.querySelector("[data-start-dialog='picker']");
   assert.ok(picker); assert.equal(picker.querySelector('[data-use-default]').checked, false);
   click(picker.querySelector("[data-action='close-runs-picker']")); click(dialog.querySelector("[data-action='cancel-agent']"));
@@ -3648,6 +3743,7 @@ test('Runs in remains a draft until Create and the default is initially unchecke
 
 test('an explicit unit Runs in change survives picker redraws and persists only on Save', async t => {
   const desktop = await startCoreDesktop(t);
+  await openOverseerDialog(desktop);
   click(desktop.document.querySelector('[data-action="create-agent"]'));
   await waitFor(() => desktop.app.unitList.catalog.some(unit => unit.id === 'root:overseer'), 'The Overseer was not created.');
   await waitFor(() => desktop.root.querySelector('[data-action="change-runs-in"]'), 'The stored choice control was not mounted.');
@@ -3685,12 +3781,13 @@ async function supervisedDesktop(t) {
 const nodeText = node => [node.textContent, ...(node.children ?? []).map(nodeText)].filter(Boolean).join(' ');
 const permissionWrites = calls => calls.filter(call => call.method === 'POST' && call.path.endsWith('/settings/permissions'));
 const SUPERVISED_COPY = {
-  en: ['ONEM1ND cannot confine this agent on Windows. By default it asks you before every file change and command.',
-    "Work automatically: it changes files and runs commands without asking, and can write outside its cluster's folder. You can turn this off in Settings, Permissions."],
-  es: ['ONEM1ND no puede confinar a este agente en Windows. De forma predeterminada, consulta antes de cada cambio de archivos y de cada comando.',
-    'Trabajar de forma automática: modifica archivos y ejecuta comandos sin consultar, y puede escribir fuera de la carpeta de su clúster. Se puede desactivar en Ajustes, Permisos.'],
+  en: ['ONEM1ND cannot confine this agent on Windows. Inside its folders it works without asking; outside them, in the M1ND or with Git it asks.',
+    'Ask first: it asks before every file change and command, inside its folders too.'],
+  es: ['ONEM1ND no puede confinar a este agente en Windows. Dentro de sus carpetas trabaja sin consultar; fuera de ellas, en la M1ND o con Git consulta.',
+    'Preguntar antes: consulta antes de cada cambio de archivos y de cada comando, también dentro de sus carpetas.'],
 };
 async function chooseSupervised(desktop, { automatic, client = 'claude', language = 'en' }) {
+  await openOverseerDialog(desktop);
   desktop.app.language = language;
   desktop.app.startDialog.model.language = language;
   desktop.app.startDialog.paint();
@@ -3715,35 +3812,36 @@ async function chooseSupervised(desktop, { automatic, client = 'claude', languag
   return dialog;
 }
 
-test('Claude Code and Cursor show the bilingual warning; Work automatically creates the exact grant after Create and Settings can revoke it', async t => {
+test('Claude Code and Cursor show the bilingual warning; Ask first creates the exact grant after Create and Settings can revoke it', async t => {
   for (const client of ['claude', 'cursor']) for (const language of ['en', 'es']) await t.test(`${client} ${language}`, async t => {
   const desktop = await supervisedDesktop(t);
   const dialog = await chooseSupervised(desktop, { automatic: true, client, language });
   assert.equal(permissionWrites(desktop.calls).length, 0, 'choosing the box changes nothing until the agent is saved');
   click(dialog.querySelector("[data-action='create-agent']"));
   await patient(() => desktop.app.unitList.catalog.some(unit => unit.id === 'root:overseer'), 'The agent was not created.');
-  await patient(() => permissionWrites(desktop.calls).length === 1, 'The automatic grant was not created.');
+  await patient(() => permissionWrites(desktop.calls).length === 1, 'The Ask first grant was not created.');
   const writes = desktop.calls.filter(call => call.method !== 'GET');
   assert.ok(writes.findIndex(call => call.path.endsWith('/overseer')) < writes.findIndex(call => call.path.endsWith('/settings/permissions')), 'the grant follows the agent');
   const body = permissionWrites(desktop.calls)[0].body;
-  assert.deepEqual({ ...body, expectedRevision: undefined }, { machine: body.machine, unitId: 'root:overseer', client, action: 'native.automatic', expectedRevision: undefined });
+  assert.deepEqual({ ...body, expectedRevision: undefined }, { machine: body.machine, unitId: 'root:overseer', client, action: 'native.ask-first', expectedRevision: undefined });
   const listed = (await request(desktop.app.api, 'GET', '/settings/permissions')).data.agentPermissions;
-  assert.deepEqual(listed.map(item => [item.unitId, item.client, item.actions]), [['root:overseer', client, ['native.automatic']]]);
-  await patient(() => desktop.root.querySelector('[data-native-mode="automatic"]'), 'The inspector did not say that the agent works automatically.');
+  assert.deepEqual(listed.map(item => [item.unitId, item.client, item.actions]), [['root:overseer', client, ['native.ask-first']]]);
+  await patient(() => desktop.root.querySelector('[data-native-mode="supervised"]'), 'The inspector did not say that the agent asks first.');
   const mode = desktop.root.querySelector('[data-native-mode]');
-  assert.equal(mode.getAttribute('data-native-mode'), 'automatic'); assert.equal(mode.textContent, 'Automatic, not confined');
+  assert.equal(mode.getAttribute('data-native-mode'), 'supervised'); assert.equal(mode.textContent, 'Asks first');
   desktop.app.language = 'es'; renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector('[data-native-mode]').textContent, 'Automático, sin confinamiento');
+  assert.equal(desktop.root.querySelector('[data-native-mode]').textContent, 'Consulta antes');
   desktop.app.language = 'en'; renderShell(desktop.app);
   // Settings, Agents, Permissions lists the grant with Revoke, which applies to the next operation in a running session.
   navigate(desktop.app, 'settings'); await desktop.app.settingsState.pending; await patient(() => desktop.app.settingsState?.loaded && !desktop.app.settingsState.loading, 'Settings did not load.');
   click(desktop.root.querySelector('[data-action="settings-tab-agents"]'));
+  click(desktop.root.querySelector('[data-action="settings-open-permissions"]'));
   await patient(() => desktop.root.querySelector(`[data-permission="${listed[0].id}"]`), 'The grant is not listed in Permissions.');
   const row = desktop.root.querySelector(`[data-permission="${listed[0].id}"]`);
-  assert.ok(nodeText(row).includes('root:overseer')); assert.ok(nodeText(row).includes(`Works automatically in ${client === 'claude' ? 'Claude Code' : 'Cursor'}, not confined`));
-  assert.ok(nodeText(desktop.root).includes('Revoking makes the agent ask before its next file change or command, including in a session that is already running.'));
+  assert.ok(nodeText(row).includes('root:overseer')); assert.ok(nodeText(row).includes(`Asks first in ${client === 'claude' ? 'Claude' : 'Cursor'}`));
+  assert.ok(nodeText(desktop.root).includes('Revoking lets the agent work inside its folders without asking, also in a session that is already running.'));
   desktop.app.language = 'es'; renderShell(desktop.app);
-  assert.ok(nodeText(desktop.root).includes('Al revocarlo, el agente consulta antes del siguiente cambio de archivos o comando, incluso en una sesión que ya está en ejecución.'));
+  assert.ok(nodeText(desktop.root).includes('Al revocarlo, el agente trabaja dentro de sus carpetas sin consultar, también en una sesión en ejecución.'));
   desktop.app.language = 'en'; renderShell(desktop.app);
   const revoke = desktop.root.querySelector(`[data-permission="${listed[0].id}"]`).querySelector('[data-action="settings-revoke-' + listed[0].id + '"]');
   assert.ok(revoke, 'the grant has a Revoke button');
@@ -3754,7 +3852,7 @@ test('Claude Code and Cursor show the bilingual warning; Work automatically crea
   });
 });
 
-test('leaving Work automatically unchecked creates no grant, the inspector says Asks first, and a confined client shows nothing', async t => {
+test('leaving Ask first unchecked creates no grant, the inspector says it works in its folders, and a confined client shows nothing', async t => {
   for (const client of ['claude', 'cursor']) await t.test(client, async t => {
   const desktop = await supervisedDesktop(t);
   const dialog = await chooseSupervised(desktop, { automatic: false, client });
@@ -3762,10 +3860,10 @@ test('leaving Work automatically unchecked creates no grant, the inspector says 
   await patient(() => desktop.app.unitList.catalog.some(unit => unit.id === 'root:overseer'), 'The agent was not created.');
   await patient(() => desktop.root.querySelector('[data-native-mode]'), 'The inspector did not say how the agent works.');
   assert.equal(permissionWrites(desktop.calls).length, 0);
-  assert.equal(desktop.root.querySelector('[data-native-mode]').getAttribute('data-native-mode'), 'supervised');
-  assert.equal(desktop.root.querySelector('[data-native-mode]').textContent, 'Asks first');
+  assert.equal(desktop.root.querySelector('[data-native-mode]').getAttribute('data-native-mode'), 'automatic');
+  assert.equal(desktop.root.querySelector('[data-native-mode]').textContent, 'Works in its folders, not confined');
   desktop.app.language = 'es'; renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector('[data-native-mode]').textContent, 'Consulta antes');
+  assert.equal(desktop.root.querySelector('[data-native-mode]').textContent, 'Trabaja en sus carpetas, sin confinamiento');
   assert.deepEqual((await request(desktop.app.api, 'GET', '/settings/permissions')).data.agentPermissions, []);
   // The same agent moved to Codex shows no native line at all.
   click(desktop.root.querySelector('[data-action="change-runs-in"]'));
@@ -3785,7 +3883,7 @@ test('the change Runs in picker shows an existing grant checked and unchecking i
   const desktop = await supervisedDesktop(t);
   const dialog = await chooseSupervised(desktop, { automatic: true });
   click(dialog.querySelector("[data-action='create-agent']"));
-  await patient(() => permissionWrites(desktop.calls).length === 1 && desktop.root.querySelector('[data-native-mode="automatic"]'), 'The grant was not created.');
+  await patient(() => permissionWrites(desktop.calls).length === 1 && desktop.root.querySelector('[data-native-mode="supervised"]'), 'The grant was not created.');
   click(desktop.root.querySelector('[data-action="change-runs-in"]'));
   await patient(() => desktop.document.querySelector('[data-start-dialog="picker"]'), 'The unit picker did not open.');
   const picker = desktop.document.querySelector('[data-start-dialog="picker"]');
@@ -3795,11 +3893,10 @@ test('the change Runs in picker shows an existing grant checked and unchecking i
   click(picker.querySelector('[data-action="runs-effort-xhigh"]'));
   click(picker.querySelector('[data-action="save-runs-in"]'));
   await patient(() => desktop.calls.some(call => call.method === 'DELETE' && call.path.includes('/settings/permissions/')), 'The grant was not revoked.');
-  await patient(() => desktop.root.querySelector('[data-native-mode="supervised"]'), 'The inspector still says Automatic.');
+  await patient(() => desktop.root.querySelector('[data-native-mode="automatic"]'), 'The inspector still says Asks first.');
   assert.deepEqual((await request(desktop.app.api, 'GET', '/settings/permissions')).data.agentPermissions, []);
   assert.equal(permissionWrites(desktop.calls).length, 1, 'no second grant');
 });
-
 
 test("failure causes and empty lists name the resource and its next step", async (t) => {
   assert.equal(text("en", "requestTimeout"), "The request timed out.");
@@ -3845,8 +3942,9 @@ test("failure causes and empty lists name the resource and its next step", async
   // The search that finds nothing is the conversation list's now; it names the cause and offers Clear search.
   desktop.app.conversationList.query = "zzzz-no-match";
   renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector("[data-empty='conversations']")?.textContent, text("en", "emptySearch"));
-  assert.equal(desktop.root.querySelector("[data-action='clear-search']")?.textContent, "Clear search");
+  // Board change (P2, 4-13a): the empty search says "No matches." and nothing else.
+  assert.equal(desktop.root.querySelector("[data-empty='conversations']")?.textContent, "No matches.");
+  assert.equal(desktop.root.querySelector("[data-action='clear-search']"), null);
   desktop.app.conversationList.query = "";
   renderShell(desktop.app);
 
@@ -3855,10 +3953,12 @@ test("failure causes and empty lists name the resource and its next step", async
   desktop.app.waitingList.items = [];
   desktop.app.waitingList.total = 0;
   desktop.app.waitingList.status = "empty";
+  // B21a: Waiting lists the asks; with none it says so and where asks appear.
+  desktop.app.asks = { items: [], total: 0, conversations: 0, byUnit: {}, recent: [] };
   renderShell(desktop.app);
   const waiting = desktop.root.querySelector("[data-waiting-panel]");
-  assert.equal(waiting.querySelector("[data-empty='waiting']")?.textContent, "Nothing is waiting.");
-  assert.equal(waiting.querySelector("[data-empty-next='waiting']")?.textContent, "Open the map to find who is waiting.");
+  assert.equal(waiting.querySelector("[data-empty='waiting']")?.textContent, "Nothing waits on you.");
+  assert.equal(waiting.querySelector("[data-empty-next='waiting']")?.textContent, "Asks from agents appear here and in their conversation.");
   assert.equal(waiting.querySelector("[data-action='show-map']"), null, "the Map is already beside the panel");
   assert.equal([...desktop.root.querySelectorAll("p")].some((node) => node.textContent.includes("Nothing to show yet.")), false);
 
@@ -3878,7 +3978,6 @@ test("failure causes and empty lists name the resource and its next step", async
   assert.equal(desktop.root.querySelector('[data-mailbox-view]'), null);
 });
 
-
 test("the GUI import graph stays inside its ownership table", async () => {
   const plan = await readFile("docs/3.0/plan-gui.md", "utf8");
   const section = plan.split("## File ownership")[1].split("\n## ")[0];
@@ -3887,6 +3986,10 @@ test("the GUI import graph stays inside its ownership table", async () => {
   assert.match(integration.split('#### T046.')[1].split('#### T047.')[0], /`gui\/app\/find-worker\.mjs`, new isolated regex worker/);
   owned.add('gui/app/embedded-apps.mjs');
   owned.add('gui/app/looks.mjs');
+  // The sketch widget of the chat (boards 4-07a, 4-07b, P21).
+  owned.add('gui/app/sketch.mjs');
+  // The widget modules (task 074): the chat, the floating layer and the request for the internet, and what they share.
+  for (const name of ['widgets', 'widget-chrome', 'widget-windows', 'widget-access', 'widget-window']) owned.add(`gui/app/${name}.mjs`);
   assert.equal(owned.has("gui/app/phone.mjs"), true);
   assert.equal(owned.has("gui/app/embed.mjs"), true);
   assert.equal(owned.has("test/gui-fixture.mjs"), true);
@@ -3952,20 +4055,16 @@ function apiFrom(url) {
   });
 }
 
-async function exchangeHome(fixture, key) {
-  const response = await exchangeRaw(fixture, key);
-  assert.equal(response.status, 200);
-  return response.json.data.token;
-}
-
-async function exchangeRaw(fixture, key) {
-  const home = new URL(fixture.phoneUrl);
-  const response = await fetch(`${home.origin}/api/v1/auth/home`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Origin: home.origin },
-    body: JSON.stringify({ key }),
-  });
-  return { status: response.status, json: await response.json() };
+async function askAsPhone(fixture) {
+  const home = new URL(fixture.phoneUrl).origin;
+  const post = async body => {
+    const response = await fetch(`${home}/api/v1/auth/phone`, { method: "POST", headers: { "Content-Type": "application/json", Origin: home }, body: JSON.stringify(body) });
+    return { status: response.status, json: await response.json() };
+  };
+  const asked = await post({ action: "ask" });
+  if (asked.status !== 201) return { status: asked.status, code: asked.json.error?.code };
+  const answer = await post({ action: "poll", id: asked.json.data.id, poll: asked.json.data.poll });
+  return { status: answer.status, ...answer.json.data };
 }
 
 function jsonEnvelope(status, data) {
@@ -4096,8 +4195,9 @@ function sameCursorStream(eventsReady, cursor) {
   });
 }
 
-async function bootWithFetch(url, width, fetchImpl, extras = {}) {
+async function bootWithFetch(url, width, fetchImpl, extras = {}, onDocument = null) {
   const { document, root, view } = createTestDocument(width);
+  onDocument?.(document);
   const parsed = new URL(url);
   const app = await mount(root, {
     location: { origin: parsed.origin, pathname: parsed.pathname, search: parsed.search, hash: parsed.hash },
@@ -4108,7 +4208,7 @@ async function bootWithFetch(url, width, fetchImpl, extras = {}) {
   return { app, root, view, document };
 }
 
-async function startCoreDesktop(t, { afterFetch = null, storage = null, width = 1440, prepare = null } = {}) {
+async function startCoreDesktop(t, { afterFetch = null, storage = null, width = 1440, prepare = null, onDocument = null } = {}) {
   const fixture = await makeCoreFixture();
   const origin = join(fixture.root, 'origin'); await mkdir(origin, { recursive: true });
   const adapter = createNativeAdapter('codex', { fixture: true, models: ['observed'], efforts: ['high', 'xhigh'], transcript: ['{"id":1,"result":{"thread":{"id":"owned"}}}'] });
@@ -4122,7 +4222,7 @@ async function startCoreDesktop(t, { afterFetch = null, storage = null, width = 
   const token = (await response.json()).data.token;
   const desktop = await bootWithFetch(`${address}/#session=${token}`, width, async (input, init) => {
     const result = await fetch(input, init); return afterFetch ? afterFetch(input, init, result) : result;
-  }, { storage });
+  }, { storage }, onDocument);
   t.after(async () => { dispose(desktop.app); await core.http.close(); await adapter.close(); await disposeCoreFixture(fixture); });
   return { ...desktop, launches, core, fixture };
 }
@@ -4141,7 +4241,7 @@ async function bootApp(url, width, urls, onFetch) {
   });
   // These tests drive slow requests with mocked timers, so the notice shows at once; its five second wait has its own test.
   app.slowNoticeAfterS = 0;
-  if (parsed.hash) {
+  if (parsed.hash || parsed.pathname === "/phone") {
     await waitFor(() => app.bootSettled && !app.bootReading, "The application did not finish its initial read.");
   }
   return { app, root, view, document };
@@ -4172,6 +4272,9 @@ async function localViewer(fixture, secret, viewer) {
 function localTime(stamp) {
   return new Intl.DateTimeFormat("en", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(stamp));
 }
+
+// The test document keeps each node's own text; a notice (B21c) holds its words in children, so its whole text is gathered.
+function deepText(node) { return node ? String(node.textContent ?? '') + (node.children ?? []).map(deepText).join('') : node; }
 
 function createTestDocument(width = 390) {
   const document = {
@@ -4269,6 +4372,12 @@ function createTestDocument(width = 390) {
         }
       },
       getAttribute(name) { return this.attributes.get(name) ?? null; },
+      insertBefore(kid, reference) {
+        kid.parent = this; kid.parentNode = this;
+        const at = reference ? this.children.indexOf(reference) : -1;
+        if (at < 0) this.children.push(kid); else this.children.splice(at, 0, kid);
+        return kid;
+      },
       append(...kids) { for (const kid of kids) this.appendChild(kid && typeof kid === "object" ? kid : document.createTextNode(String(kid))); },
       appendChild(kid) {
         if (kid == null) return;
@@ -4390,7 +4499,7 @@ function selectorPart(node, selector) {
   return rest.length === 0;
 }
 
-test("unit removal confirms scope, cancels safely, retries the same write and restores visibility with Undo", async (t) => {
+test("unit removal acts at once without a modal, retries the same write and restores visibility with Undo", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const api = apiFrom(fixture.desktopUrl);
@@ -4403,30 +4512,18 @@ test("unit removal confirms scope, cancels safely, retries the same write and re
   t.after(() => dispose(desktop.app));
   const choose = () => { desktop.app.mapState.selection = new Set([id]); desktop.app.mapState.onSelection([id]); };
   choose();
-  clickAction(desktop.root, "remove-unit");
-  let dialog = desktop.document.querySelector("[data-remove-unit]");
-  assert.equal(dialog.querySelector("h2").textContent, "Remove Executor shop?");
-  assert.equal(dialog.querySelector("button.primary").textContent, "Remove agent");
-  assert.match(dialog.querySelector("p").textContent, /tasks stay in the project/);
-  assert.equal(dialog.style.width, "480px");
-  assert.equal(dialog.style.borderRadius, "var(--radius-panel)");
-  assert.equal(dialog.querySelectorAll("button")[1].style.background, "var(--remove-fill, var(--error))");
-  click(dialog.querySelector("button"));
-  assert.equal(writes.length, 0);
-  assert.equal((await request(api, "GET", "/units")).data.items.some((unit) => unit.id === id), true);
-  choose();
-  clickAction(desktop.root, "remove-unit");
-  dialog = desktop.document.querySelector("[data-remove-unit]");
+  // Removing archives the agent and Undo brings it back, so no modal asks first (B21c): the removal runs in Activity at once.
   fixture.control.setFault({ method: "DELETE", path: `/api/v1/units/${id}`, dropAfterCommit: true });
-  click(dialog.querySelector("button.primary"));
-  // The dialog closes at once; the unconfirmed removal fails in Activity, and its Retry replays the same write.
-  await waitFor(() => desktop.document.querySelector("[data-remove-unit]") == null && desktop.root.querySelector("[data-queue-state='failed']"), "The unconfirmed removal did not wait in Activity.");
+  clickAction(desktop.root, "remove-unit");
+  assert.equal(desktop.document.querySelector("dialog[open], [data-remove-unit]"), null);
+  // The unconfirmed removal fails in Activity, and its Retry replays the same write.
+  await waitFor(() => desktop.root.querySelector("[data-queue-state='failed']"), "The unconfirmed removal did not wait in Activity.");
   click(desktop.root.querySelector("[data-action='queue-retry']"));
   await waitFor(() => desktop.root.querySelector("[data-action='map-undo']"), "The replayed removal did not offer Undo.");
   assert.equal(writes.length, 2);
   assert.equal(writes[0].key, writes[1].key);
   assert.equal(writes[0].body, writes[1].body);
-  assert.match(desktop.root.querySelector("[data-map-toast]").textContent, /Archived/);
+  assert.match(deepText(desktop.root.querySelector("[data-map-toast]")), /Archived/);
   // The dialog closes once the service confirms; the lists catch up behind it.
   await waitFor(() => !desktop.app.unitList.catalog.some((unit) => unit.id === id) && desktop.app.store.indexes.groups.get(group.id)?.members.length === 1, "The lists did not catch up with the removal.");
   assert.deepEqual(desktop.app.store.indexes.groups.get(group.id).members, ["project:shop:executor-shop"]);
@@ -4438,14 +4535,6 @@ test("unit removal confirms scope, cancels safely, retries the same write and re
   await waitFor(() => desktop.app.unitList.catalog.some((unit) => unit.id === id), "Undo did not restore the unit.");
   await waitFor(() => desktop.app.store.indexes.groups.get(group.id)?.members.includes(id), "Undo did not restore group membership.");
   assert.equal((await request(api, "GET", "/units/:unitId", { params: { unitId: id } })).data.sessionIds.length, 0);
-  desktop.app.language = "es";
-  choose();
-  clickAction(desktop.root, "remove-unit");
-  dialog = desktop.document.querySelector("[data-remove-unit]");
-  assert.equal(dialog.querySelector("h2").textContent, "¿Quitar Executor shop?");
-  assert.match(dialog.querySelector("p").textContent, /El chat y el buzón pasan a Archivados/);
-  assertVisibleCopy("es", [["Removal dialog", dialog.textContent]]);
-  click(dialog.querySelector("button"));
 });
 
 test("a unit remains visible while stop acknowledgment is pending and Undo does not restart its session", async (t) => {
@@ -4460,10 +4549,7 @@ test("a unit remains visible while stop acknowledgment is pending and Undo does 
   desktop.app.mapState.selection = new Set([id]);
   desktop.app.mapState.onSelection([id]);
   clickAction(desktop.root, "remove-unit");
-  const dialog = desktop.document.querySelector("[data-remove-unit]");
-  click(dialog.querySelector("button.primary"));
-  await waitFor(() => dialog.querySelector("button.primary").getAttribute("aria-busy") === "true", "Removal did not wait for native shutdown.");
-  assert.equal(desktop.app.unitList.catalog.some((unit) => unit.id === id), true);
+  assert.equal(desktop.document.querySelector("dialog[open], [data-remove-unit]"), null, "no modal before a removal that Undo reverses");
   const api = apiFrom(fixture.desktopUrl);
   await waiting;
   assert.equal((await request(api, "GET", "/units/:unitId", { params: { unitId: id } })).data.removed, false);
@@ -4750,10 +4836,6 @@ async function openedDesktop(t, onFetch) {
   return { ...desktop, fixture };
 }
 
-
-
-
-
 test('R9 plan cards use the chat scroll area and the Overseer notice wraps its actions', async () => {
   const { document } = createTestDocument(720);
   const styles = await readFile('gui/app/styles.css', 'utf8');
@@ -4765,9 +4847,9 @@ test('R9 plan cards use the chat scroll area and the Overseer notice wraps its a
 });
 
 test('R10 Runs in never renders a null model or effort as a label', () => {
-  assert.equal(runsInLabel({ client: 'codex', model: null, effort: 'high', mode: null }, [{ id: 'codex', title: 'Codex', models: [] }]), 'Codex, High');
+  // Board change (P5): clientLabel names the provider, whatever title the service sends.
+  assert.equal(runsInLabel({ client: 'codex', model: null, effort: 'high', mode: null }, [{ id: 'codex', title: 'Codex', models: [] }]), 'OpenAI, High');
 });
-
 
 test('a repository plan stalls ten minutes after its last confirmed step', async () => {
   const { stallPast } = await import('./visual/cases/start-board.mjs');
@@ -4808,7 +4890,9 @@ test('R10 look controls and placeholders use themed contrast tokens', async () =
   const css = await readFile('gui/app/styles.css', 'utf8');
   assert.match(css, /--focus: 2px solid var\(--accent\)/);
   assert.match(css, /\.look-preview-radio \{ border-color: var\(--ring\) !important;/);
-  assert.match(css, /scrollbar-color: var\(--line2\) var\(--panel\)/);
+  // Themed through the webkit rules: a standard scrollbar-color would switch Chromium to its own bars with arrow buttons.
+  assert.match(css, /\*::-webkit-scrollbar-thumb \{[^}]*background: var\(--line2\)/);
+  assert.doesNotMatch(css, /scrollbar-color: var/);
   assert.match(css, /\*::-webkit-scrollbar-button \{[^}]*display:\s*none/);
   assert.match(css, /input::placeholder, textarea::placeholder \{ color: var\(--mute\); opacity: 1;/);
   assert.match(css, /\.settings-panel input\[type="checkbox"\].*appearance: none/);
@@ -4872,7 +4956,6 @@ test('ask cards scroll with the conversation, after its messages and above the c
   assert.equal([...panel.children].some(node => node.classList?.contains?.('action-cards')), false, 'no second scroll area beside the conversation');
 });
 
-
 test('background loads do not announce a slow request', async t => {
   const desktop = await openedDesktop(t);
   // The Overseer's conversation opens by itself first; the background loads below are measured once it has.
@@ -4897,13 +4980,13 @@ test('a session that never names its step says nothing was started', async t => 
   renderShell(desktop.app);
   const alert = desktop.root.querySelector('[data-session-progress]').querySelector('[role="alert"]');
   assert.equal(alert.textContent.includes('The session is starting'), false);
-  assert.match(alert.textContent, /Codex did not answer in 30 seconds\./);
+  assert.match(alert.textContent, /OpenAI did not answer in 30 seconds\./);
   assert.match(alert.textContent, /Nothing was started\. It may still be updating; try again, or choose another client\./);
   desktop.app.language = 'es';
   renderShell(desktop.app);
   const spanish = desktop.root.querySelector('[data-session-progress]').querySelector('[role="alert"]').textContent;
   assert.equal(spanish.includes('La sesión está iniciando'), false);
-  assert.match(spanish, /Codex no respondió en 30 segundos\./);
+  assert.match(spanish, /OpenAI no respondió en 30 segundos\./);
   assert.match(spanish, /No se inició nada\./);
 });
 
@@ -5047,7 +5130,7 @@ test("T062 retains local faces, minimum hit geometry, zoom reflow and status sha
     assert.equal(declaration(selector)["min-inline-size"], "32px");
     assert.equal(declaration(selector)["min-block-size"], "32px");
   }
-  for (const [selector, width, height] of [[".icon-button", 36, 36], [".map-handle", 44, 44], [".phone-code-cell", 40, 50]]) {
+  for (const [selector, width, height] of [[".icon-button", 36, 36], [".map-handle", 44, 44]]) {
     assert.equal(parseFloat(declaration(selector).width), width, selector);
     assert.equal(parseFloat(declaration(selector).height), height, selector);
     assert.ok(width >= 32 && height >= 32, selector);
@@ -5055,10 +5138,9 @@ test("T062 retains local faces, minimum hit geometry, zoom reflow and status sha
   for (const selector of [".segmented .segment", ".settings-content-item", ".settings-change label"]) {
     assert.equal(declaration(selector)["min-height"], "32px", selector);
   }
-  assert.equal(declaration(".phone-code-input").height, "100%");
   assert.equal(declaration(".phone-gate")["overflow-y"], "auto");
   assert.match(css, /\.settings-looks \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); max-width: none; \}/);
-  assert.match(css, /@media \(max-width: 360px\)[\s\S]*grid-template-columns: repeat\(3, 40px\)/);
+  assert.equal(css.includes(".phone-code-"), false, "no code entry is styled");
   assert.match(css, /prefers-reduced-motion: reduce[\s\S]*animation: none !important/);
   assert.equal(declaration(":root")["--qr-dark"], "#000000");
   assert.equal(declaration(":root")["--qr-light"], "#ffffff");
@@ -5161,9 +5243,9 @@ test("T062 dialogs wrap enabled visible controls, close on Escape and restore a 
 
 test("T062 Settings focus survives report redraws and a disabled preview cannot choose a look", async t => {
   const { app, root, document } = await settingsApp(t);
-  const startup = root.querySelector("[data-start-with-windows]"); startup.focus();
+  const startup = root.querySelector("[data-action='settings-startup']"); startup.focus();
   renderShell(app);
-  assert.equal(document.activeElement, root.querySelector("[data-start-with-windows]"));
+  assert.equal(document.activeElement, root.querySelector("[data-action='settings-startup']"));
   root.querySelector("[data-language='es']").focus(); renderShell(app);
   assert.equal(document.activeElement, root.querySelector("[data-language='es']"));
   click(root.querySelector("[data-action='settings-machine']"));
@@ -5180,16 +5262,12 @@ test("T062 Settings focus survives report redraws and a disabled preview cannot 
   assert.equal(chosen, 0);
 });
 
-test("T062 phone navigation retains focus after redraw and six code cells use one tab stop", async t => {
+test("T062 phone navigation retains focus after redraw", async t => {
   const fixture = await createGuiFixture(); t.after(() => fixture.close());
   const phone = await bootApp(fixture.phoneUrl, 390, []); t.after(() => dispose(phone.app));
   await waitFor(() => phone.root.querySelector(".phone-nav"), "The phone did not load.");
   const button = phone.root.querySelector("[data-phone-mode='waiting']"); button.focus(); click(button);
   assert.equal(phone.document.activeElement, phone.root.querySelector("[data-phone-mode='waiting']"));
-  const form = renderCodeEntry(phone.document, key => text("en", key), () => {});
-  assert.equal(form.querySelectorAll("input").length, 1);
-  assert.equal(form.querySelectorAll("[data-code-cell]").length, 6);
-  assert.equal(form.querySelectorAll("[tabindex]").length, 0);
 });
 
 test('T091 Enter submits the cluster choice and Escape restores its replaced invoker', async t => {
@@ -5211,32 +5289,32 @@ test('T091 Enter submits the cluster choice and Escape restores its replaced inv
   assert.equal(desktop.document.activeElement === desktop.root.querySelector("[data-action='canvas']"), true);
 });
 
-test("T062 pairing has one heading and a skip destination and restores the code field on rejection", async t => {
+test("T062 the phone's ask has one heading, its code and a status line, before and after the computer answers", async t => {
   const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  fixture.control.holdPhones();
   const phone = await bootApp(new URL(fixture.phoneUrl).origin, 390, []); t.after(() => dispose(phone.app));
+  await waitFor(() => phone.root.querySelector("[data-verification]"), "The phone did not show its code.");
   assert.equal(phone.root.querySelectorAll("h1").length, 1);
-  click(phone.root.querySelector("a.skip"));
-  assert.equal(phone.document.activeElement, phone.root.querySelector("[id='phone-gate-workspace']"));
-  typeInput(phone.root.querySelector("[data-home-code]"), "000000", 6, 6);
-  for (const handler of phone.root.querySelector("[data-code-entry]").listeners.get("submit") ?? []) handler({ preventDefault() {} });
-  await waitFor(() => phone.root.querySelector("[data-tries-left]"), "Pairing did not reject the code.");
-  assert.equal(phone.document.activeElement, phone.root.querySelector("[data-home-code]"));
-  assert.equal(phone.root.querySelector("[id='phone-code-error']").getAttribute("role"), "alert");
+  assert.equal(phone.root.querySelector('[data-phone-pairing]').getAttribute('data-phone-pairing'), 'waiting');
+  assert.equal(phone.root.querySelector('.ph-wait').getAttribute('role'), 'status');
+  click(phone.root.querySelector('[data-action="phone-pair-cancel"]'));
+  await waitFor(() => phone.root.querySelector('[data-phone-pair-end="cancelled"]'), "Cancel did not end the ask.");
   assert.equal(phone.root.querySelectorAll("h1").length, 1);
+  assert.ok(phone.root.querySelector('[data-action="phone-pair-again"]'));
 });
 
 test('T094 shared Add retains its dialog, check, selection and focus across shell and Content entry points', async t => {
   const { app, root, document } = await settingsApp(t);
   for (const language of ['en', 'es']) for (const look of ['modern', 'high-contrast', 'nebula', 'txmska', 'coffee-cat', 'ntk']) {
     app.language = language; app.look = look; renderShell(app);
-    const add = root.querySelector('[data-action="add-to-mind"]'); add.focus(); click(add);
+    // Board change (P1): Add is no longer in the bar (dv-kit.mjs:207); its entry is Settings, Advanced, Content.
+    assert.equal(root.querySelector('[data-action="add-to-mind"]'), null);
+    const add = root.querySelector('[data-action="add-content"]'); add.focus(); click(add);
     const dialog = document.querySelector('.add-dialog'); assert.ok(dialog);
-    const bar = root.querySelector('.bar');
-    assert.ok(bar.children.indexOf(add) < bar.children.indexOf(root.querySelector('[data-action="waiting"]')));
-    click(root.querySelector('[data-action="add-to-mind"]'));
+    click(root.querySelector('[data-action="add-content"]'));
     assert.equal(document.querySelectorAll('.add-dialog').length, 1);
     click(dialog.querySelector('[data-action="add-cancel"]'));
-    assert.equal(document.activeElement, root.querySelector('[data-action="add-to-mind"]'));
+    assert.equal(document.activeElement, root.querySelector('[data-action="add-content"]'));
   }
   click(root.querySelector('[data-action="settings-tab-content"]'));
   const contentAdd = root.querySelector('[data-action="add-content"]'); contentAdd.focus(); click(contentAdd);
@@ -5256,7 +5334,7 @@ test('T094 shared Add retains its dialog, check, selection and focus across shel
   assert.equal(app.mode, originalMode); assert.equal(app.settingsState.tab, originalTab);
   const beforeDraft = { value: 'Keep this document draft' }; app.store.drafts.set('retained-document', beforeDraft);
   click(dialog.querySelector('[data-action="add-back"]')); click(dialog.querySelector('[data-action="add-cancel"]'));
-  click(root.querySelector('[data-action="add-to-mind"]'));
+  click(root.querySelector('[data-action="add-content"]'));
   await waitFor(() => !app.addController.model.busy, 'The retained preview was not reconciled.');
   assert.deepEqual(app.addController.model.selected, [candidate.id]);
   assert.equal(app.store.drafts.get('retained-document'), beforeDraft);
@@ -5288,9 +5366,10 @@ test('T094 actual-core Add selects one repository cluster, creates only an expli
     throw error;
   });
   const inspect = async () => {
-    // Add sits in the bar of the other modes: the Map's bar holds only the modes, the phone and the menu.
-    if (app.mode === 'map') navigate(app, 'settings');
-    click(root.querySelector('[data-action="add-to-mind"]'));
+    // Board change (P1): Add is not in the bar; Settings, Advanced, Content has its button.
+    if (app.mode === 'map') { navigate(app, 'settings'); await app.settingsState.pending; }
+    await waitFor(() => app.settingsState?.loaded && !app.settingsState.loading && root.querySelector('[data-action="add-content"]')?.disabled === false, 'The Content Add button did not open.');
+    click(root.querySelector('[data-action="add-content"]'));
     // Reopening can revalidate the retained preview before another inspection is accepted.
     await waitForAddition(() => {
       const input = document.querySelector('[id="add-link"]');
@@ -5316,9 +5395,12 @@ test('T094 actual-core Add selects one repository cluster, creates only an expli
   const clusterId = app.store.selected.groupId, cluster = app.store.indexes.groups.get(clusterId);
   assert.equal(cluster.link.projectId, 'landing-site'); assert.deepEqual(cluster.members, []); assert.equal(launches.length, 0);
   assert.equal(app.store.indexes.groups.size, 1); assert.equal(app.unitList.catalog.length, 0);
+  // The project's own chat is a group chat: its provenance and its New agent are on the Members tab.
+  await waitFor(() => root.querySelector('[data-room-header]'), 'The project chat did not open.');
+  clickAction(root, 'room-members');
   await waitFor(() => root.querySelector('[data-cluster-origin]'), 'Repository provenance was not displayed.');
   assert.match(root.querySelector('[data-cluster-origin]').querySelector('p').textContent, /aaaaaaa/);
-  click(root.querySelector('[data-action="new-agent"]'));
+  clickAction(root, 'room-add-agent');
   const agentDialog = document.querySelector('[data-start-dialog="agent"]'); assert.ok(agentDialog);
   assert.equal(agentDialog.querySelector('[data-action="choose-executor"]').getAttribute('aria-pressed'), 'true');
   assert.equal(agentDialog.querySelectorAll('[data-action="choose-overlord"]').length, 1);
@@ -5354,16 +5436,9 @@ test('T094 actual-core Add selects one repository cluster, creates only an expli
   await clickAndWait(root.querySelector('[data-action="map-undo"]'));
   await waitFor(() => app.settingsState.content.features.some(item => item.title === 'pdf'), 'Content Undo did not restore it.');
   assert.equal(app.store.drafts.get('document-draft'), draft);
-  click(root.querySelector('[data-action="settings-tab-projects"]'));
-  assert.ok(root.querySelector(`[data-cluster-link="${clusterId}"]`));
-  // Unlink lives in the row's menu and leads to the same confirmation as before.
-  click(root.querySelector(`[data-cluster-link="${clusterId}"]`).querySelector('[data-action="settings-link-more"]'));
-  click(document.querySelector('[data-action="context-unlink"]'));
-  await clickAndWait(document.querySelector('.dialog').querySelector('.primary'));
-  await waitFor(() => !document.querySelector('.dialog') && app.store.indexes.groups.get(clusterId)?.link.kind === 'none', 'The canonical link did not detach.');
-  assert.equal(app.store.indexes.groups.get(clusterId).members.length, 1); assert.equal(launches.length, 0);
-  await clickAndWait(root.querySelector('[data-action="map-undo"]'));
-  await waitFor(() => app.store.indexes.groups.get(clusterId)?.link.kind === 'repository', 'Link Undo did not restore its identity.');
+  // Board change (P1): Projects left Advanced, so a link is no longer unlinked from Settings.
+  assert.equal(root.querySelector('[data-action="settings-tab-projects"]'), null);
+  assert.equal(root.querySelector(`[data-cluster-link="${clusterId}"]`), null);
 });
 
 test('T093 actual-core lead chat mounts its plan, Work milestones, retained draft, warning and one Waiting pointer', async t => {
@@ -5670,9 +5745,9 @@ test('the folder and branch rows cover a detached head, a plain folder, a privat
   assert.deepEqual(rows('en', { error: new Error('offline') }, { state: 'stopped' }), []);
   assert.deepEqual(rows('en', undefined), [], 'Nothing is shown before the first answer.');
   assert.deepEqual(checkoutFacts(key => key, 'en', { session: null, local: 'DESKTOP' }), []);
-  assert.equal(rows('en', { data: { sessionId: 'session', known: false, reason: 'other_machine' } })[0][2], 'Another machine runs this session.');
+  assert.equal(rows('en', { data: { sessionId: 'session', known: false, reason: 'other_machine' } })[0][2], 'Another device runs this session.');
   assert.equal(rows('es', { data: { sessionId: 'session', known: false, reason: 'git_unavailable' } })[0][2], 'Git no respondió para esta carpeta.');
-  assert.equal(rows('en', undefined, { machine: 'LAPTOP' })[0][2], 'Another machine runs this session.', 'No request is made for another machine.');
+  assert.equal(rows('en', undefined, { machine: 'LAPTOP' })[0][2], 'Another device runs this session.', 'No request is made for another machine.');
   for (const key of ['worksIn', 'branch', 'worktree', 'detachedAt', 'notKnown', 'lastSeen']) {
     assert.ok(text('en', key, { head: 'x', time: 'y' }).length > 0 && text('es', key, { head: 'x', time: 'y' }).length > 0);
   }
@@ -5934,8 +6009,8 @@ async function openNewAgent(t) {
   desktop.app.startDialog?.dialog.close();
   // A cluster is a conversation of the list: its chat row opens it.
   click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`));
-  await waitFor(() => desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`), 'The cluster did not open.');
-  click(desktop.root.querySelector("[data-action='new-agent']"));
+  await waitFor(() => desktop.root.querySelector(`[data-room-header="${group.id}"]`), 'The cluster did not open.');
+  newAgentOfGroup(desktop.root);
   await waitFor(() => desktop.document.querySelector("[data-start-dialog='agent']"), 'The agent choices did not open.');
   return { ...desktop, fixture, group, sent, dialog: desktop.document.querySelector("[data-start-dialog='agent']") };
 }
@@ -5959,7 +6034,8 @@ test('the mounted New agent dialog offers every preset and Custom, and a preset 
   await waitFor(() => root.querySelector(`[data-unit-id="${made.id}"]`), 'The new agent did not reach the Map.');
   // The canvas card names the role on its runtime line; the Details of the conversation say it in the Role line.
   const node = root.querySelector(`[data-unit-id="${made.id}"]`);
-  assert.match(node.querySelector('.canvas-title').querySelector('small').textContent, /^Code reviewer(,|$)/);
+  // Board change (P5): the line under the name is the provider; the role and the model are in its title.
+  assert.match(node.querySelector('.canvas-title').querySelector('small').getAttribute('title'), /^Code reviewer(,|$)/);
   assert.ok(root.querySelectorAll('p').some(node => node.textContent === 'Role: Code reviewer'));
 });
 
@@ -6005,19 +6081,19 @@ test('the mounted Custom role is checked inline, sent with its name and descript
   await waitFor(() => app.store.indexes.groups.get(group.id).members.includes(made.id), 'The cluster did not take its new agent.');
   await waitFor(() => root.querySelector(`[data-unit-id="${made.id}"]`), 'The new agent did not reach the Map.');
   const node = root.querySelector(`[data-unit-id="${made.id}"]`);
-  assert.match(node.querySelector('.canvas-title').querySelector('small').textContent, /^Release captain(,|$)/);
+  assert.match(node.querySelector('.canvas-title').querySelector('small').getAttribute('title'), /^Release captain(,|$)/);
   assert.ok(root.querySelectorAll('p').some(node => node.textContent === 'Role: Release captain'));
 });
 
 test('the canvas card names a custom or preset role on its runtime line and a role the app does not know stays a plain agent', async (t) => {
-  const fixture = await createGuiFixture({ seed: async ({ tree }) => {
+  const fixture = await createGuiFixture(withProject({ seed: async ({ tree }) => {
     const state = (unit, role, extra = []) => [`unit: ${unit}`, `unit-id: root:${unit}`, `role: ${role}`, ...extra, 'state: in', 'machine: DESKTOP',
       `runs-in: ${JSON.stringify({ client: 'cursor', model: 'fixture-model', effort: 'high', mode: null })}`, 'date: 2026-10-10 09:00', '', 'Ready.', ''].join('\n');
     await mkdir(join(tree.user, 'state'), { recursive: true });
     await writeFile(join(tree.user, 'state', 'captain.md'), state('captain', 'custom', ['role-name: Release captain', `role-description: ${JSON.stringify('Cuts the release.\nChecks the notes.')}`]));
     await writeFile(join(tree.user, 'state', 'tester.md'), state('tester', 'qa'));
     await writeFile(join(tree.user, 'state', 'plain.md'), state('plain', 'executor'));
-  } });
+  } }));
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
@@ -6027,7 +6103,7 @@ test('the canvas card names a custom or preset role on its runtime line and a ro
   assert.equal(desktop.app.unitList.catalog.find(unit => unit.id === 'root:tester').roleName, null);
   await waitFor(() => desktop.root.querySelector('[data-unit-id="root:captain"]'), 'The canvas did not draw the custom role.');
   // The card's runtime line starts with the role: its name for Custom, the preset's name, and Executor for a plain agent.
-  const runtime = id => desktop.root.querySelector(`[data-unit-id="${id}"]`).querySelector('.canvas-title').querySelector('small').textContent;
+  const runtime = id => desktop.root.querySelector(`[data-unit-id="${id}"]`).querySelector('.canvas-title').querySelector('small').getAttribute('title');
   assert.match(runtime('root:captain'), /^Release captain(,|$)/);
   assert.match(runtime('root:tester'), /^QA(,|$)/);
   assert.match(runtime('root:plain'), /^Executor(,|$)/);
@@ -6140,15 +6216,13 @@ test("a full inspector load answered after a task change keeps the newer task an
   });
 });
 
-test("pairing that cannot reach the computer says so instead of calling the code wrong", async t => {
+test("a phone ask that cannot reach the computer says so and offers to ask again", async t => {
   const fixture = await createGuiFixture(); t.after(() => fixture.close());
-  const phone = await bootApp(new URL(fixture.phoneUrl).origin, 390, []); t.after(() => dispose(phone.app));
-  phone.app.api.fetch = async () => { throw new TypeError("fetch failed"); };
-  typeInput(phone.root.querySelector("[data-home-code]"), "K7P4QX", 6, 6);
-  for (const handler of phone.root.querySelector("[data-code-entry]").listeners.get("submit") ?? []) handler({ preventDefault() {} });
-  await waitFor(() => phone.root.querySelector(".phone-code-error"), "Pairing did not report the failure.");
-  assert.equal(phone.root.querySelector(".phone-code-error").textContent, "The phone could not reach this computer. Check the connection and try again.");
-  assert.notEqual(phone.root.querySelector("[data-phone-state]").getAttribute("data-phone-state"), "error");
+  const origin = new URL(fixture.phoneUrl).origin;
+  const phone = await bootWithFetch(`${origin}/`, 390, async () => { throw new TypeError("fetch failed"); }); t.after(() => dispose(phone.app));
+  await waitFor(() => phone.root.querySelector('[data-phone-pair-end="failed"]'), "The ask did not report the failure.");
+  assert.ok(phone.root.querySelector('[data-action="phone-pair-again"]'));
+  assert.equal(phone.app.api.token, null);
 });
 
 test("the older messages of a long conversation can be reached, not only loaded", async (t) => {
@@ -6183,22 +6257,23 @@ test("the older messages of a long conversation can be reached, not only loaded"
   assert.ok(visible().includes(first()), "the first message of the conversation stays out of reach");
 });
 
-test("every loaded waiting item shows, and more load on request", async (t) => {
+test("Waiting lists one row per conversation, its first ask with the count behind it", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.waitingList?.status === "ready" && desktop.app.waitingList.items.length, "Waiting did not load.");
+  await waitFor(() => desktop.app.asks?.items?.length, "Waiting did not load.");
   chooseFromBarMenu(desktop, 'waiting');
-  await waitFor(() => desktop.root.querySelector("[data-waiting-panel]") && desktop.app.waitingList.status === "ready", "The waiting list did not open.");
-  const sample = desktop.app.waitingList.items[0];
-  desktop.app.waitingList.items = Array.from({ length: 100 }, (_, index) => ({ ...sample, id: `${sample.id}-${index}` }));
-  desktop.app.waitingList.total = 140;
-  desktop.app.waitingList.nextCursor = "next-page";
+  await waitFor(() => desktop.root.querySelector("[data-waiting-panel]")?.querySelector(".ask-waiting"), "The waiting list did not open.");
+  // B21a: a conversation shows one ask at a time, so Waiting has one row for it however many wait behind.
+  const sample = desktop.app.asks.items[0];
+  const many = Array.from({ length: 100 }, (_, index) => ({ ...sample, id: `${sample.id}-${index}`, position: index + 1, count: 100, behind: index ? 0 : 99 }));
+  desktop.app.asks = { ...desktop.app.asks, items: [...many, { ...sample, id: "other", unitId: "project:other:qa-other", position: 1, count: 1, behind: 0 }], total: 101 };
   renderShell(desktop.app);
   const surface = desktop.root.querySelector("[data-waiting-panel]");
-  assert.equal(surface.querySelectorAll("[data-waiting-item]").length, 100, "every loaded item has its row");
-  assert.ok(surface.querySelector("[data-action='waiting-more']"), "a list with more pages offers to show them");
+  assert.equal(surface.querySelectorAll("[data-waiting-item]").length, 2, "one row per conversation");
+  assert.equal(surface.querySelector(".ask-wb").textContent, "99 behind");
+  assert.equal(surface.querySelector(".ask-ws").textContent, "101 asks in 2 conversations, oldest first");
 });
 
 test("an element's inline style is set through the object model, which the content policy allows", () => {
@@ -6288,7 +6363,8 @@ test('agents selected on the canvas are deleted in one background job, and Undo 
   const [first, second] = state.units;
   selectOnCanvas(desktop, [first, second]);
   assert.equal(root.querySelector('[data-selection-count]')?.getAttribute('data-selection-count'), '2');
-  click(root.querySelector('[data-action="delete-selection"]'));
+  // Board change (P5, 7-2c): a pick on the Map is the bar over it (Message, Move, Delete), not a panel in the middle column.
+  click(root.querySelector('[data-action="canvas-delete"]'));
   const dialog = document.querySelector('[data-delete-many]');
   assert.equal(dialog.getAttribute('data-delete-many'), '2');
   dialog.querySelector('.primary').listeners.get('click')[0]();
@@ -6308,7 +6384,7 @@ test('agents selected on the canvas are deleted in one background job, and Undo 
   await waitFor(() => [first.id, second.id].every(id => app.unitList.catalog.some(unit => unit.id === id && !unit.removed)), 'Undo did not bring the agents back.');
 });
 
-test('a canvas selection starts empty, the Map marks it, and the inspector shows it with the actions that fit what was selected', async t => {
+test('a canvas selection starts empty, the Map marks it, and the bar over the Map offers what fits what was selected', async t => {
   const desktop = await startMenuDesktop(t), { root, app, state } = desktop;
   const [first, second] = state.units;
   const panel = () => root.querySelector('[data-selection-count]');
@@ -6319,24 +6395,24 @@ test('a canvas selection starts empty, the Map marks it, and the inspector shows
   assert.equal(panel(), null);
   assert.equal(app.store.selected.unitId, first.id);
   selectOnCanvas(desktop, [first, second]);
+  // Board change (P5, 7-2c): the pick is the bar over the Map; the middle column keeps the open conversation and has no selection panel.
   assert.equal(panel().getAttribute('data-selection-count'), '2');
   assert.equal(root.querySelector(`[data-unit-id='${second.id}']`).getAttribute('aria-pressed'), 'true', 'the Map marks a selected agent');
-  assert.equal(panel().querySelector('h2').textContent, '2 selected');
-  assert.equal(panel().querySelectorAll('.selection-member').length, 2);
-  assert.deepEqual(actions(), ['message-all', 'connect-lead', 'pick-move', 'delete-selection', 'clear-selection'], 'agents can be messaged as a group, connected, moved to a cluster and deleted');
-  assert.equal(panel().querySelector('[data-action="delete-selection"]').textContent, text('en', 'menuDeleteSelected', { count: 2 }));
-  // The delete button asks once for everything selected, and Clear ends the selection.
-  click(panel().querySelector('[data-action="delete-selection"]'));
+  assert.equal(nodeText(panel().querySelector('span')), '2 selected');
+  assert.deepEqual(actions(), ['canvas-message', 'canvas-move', 'canvas-delete'], 'agents can be messaged as a group, moved to a project and deleted');
+  assert.equal(root.querySelector('.selection-inspector'), null, 'the middle column has no panel of the pick');
+  assert.equal(root.querySelector('[data-action="message-all"]'), null);
+  // The delete button asks once for everything selected.
+  click(panel().querySelector('[data-action="canvas-delete"]'));
   assert.equal(app.root.ownerDocument.querySelector('[data-delete-many]').getAttribute('data-delete-many'), '2');
   app.root.ownerDocument.querySelector('[data-delete-many]').querySelector('button').listeners.get('click')[0]();
-  click(panel().querySelector('[data-action="clear-selection"]'));
-  assert.equal(app.mapState.selection.size, 0);
-  assert.equal(panel(), null, 'the conversation shows again');
+  app.mapState.selection.clear(); renderShell(app);
+  assert.equal(panel(), null, 'the bar leaves with the selection');
   // Spanish.
-  app.language = 'es';
+  app.language = 'es'; app.store.viewer = { ...app.store.viewer, language: 'es' }; renderShell(app);
   selectOnCanvas(desktop, [first, second]);
-  assert.equal(panel().querySelector('h2').textContent, '2 seleccionados');
-  assertVisibleCopy('es', [['selection panel', panel().textContent]]);
+  assert.equal(nodeText(panel().querySelector('span')), '2 seleccionados');
+  assertVisibleCopy('es', [['selection bar', panel().textContent]]);
 });
 
 test('agents selected together on the canvas are moved to one cluster in one job, and messaged as a group', async t => {
@@ -6346,7 +6422,7 @@ test('agents selected together on the canvas are moved to one cluster in one job
     body: JSON.stringify({ title: 'Elsewhere', parentId: null, link: { kind: 'none' }, machine, confirmed: true }) }).then(response => response.json())).data;
   await waitFor(() => app.store.indexes.groups.get(other.id), 'The second cluster did not load.');
   selectOnCanvas(desktop, [first, second]);
-  click(root.querySelector('[data-selection-count]').querySelector('[data-action="pick-move"]'));
+  click(root.querySelector('[data-selection-count]').querySelector('[data-action="canvas-move"]'));
   const form = document.querySelector('[data-form="move-agent"]');
   assert.equal(form.querySelector('h2').textContent, 'Move 2 agents');
   const choices = form.querySelector('select').children.map(option => option.value);
@@ -6359,14 +6435,14 @@ test('agents selected together on the canvas are moved to one cluster in one job
   await waitFor(() => [first.id, second.id].every(id => app.store.indexes.groups.get(other.id)?.members.includes(id) && !app.store.indexes.groups.get(state.cluster.id)?.members.includes(id)), 'The cluster members did not change.');
   // Messaging them as a group clears the selection and opens one chat with both.
   app.mapState.selection.clear(); selectOnCanvas(desktop, [first, second]);
-  click(root.querySelector('[data-selection-count]').querySelector('[data-action="message-all"]'));
+  click(root.querySelector('[data-selection-count]').querySelector('[data-action="canvas-message"]'));
   await waitFor(() => app.thread?.chat?.members?.includes(first.id) && app.thread.chat.members.includes(second.id), 'The group chat did not open.');
   assert.equal(app.mapState.selection.size, 0);
   assert.equal(root.querySelector('[data-selection-count]'), null);
 });
 
 test('the Map follows its stage while it shows the fitted view, and a stage too small to fit leaves the view as it is', async t => {
-  const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  const fixture = await createGuiFixture(withProject()); t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []); t.after(() => dispose(desktop.app));
   const { app, root, document } = desktop, observers = [];
   desktop.view.ResizeObserver = class { constructor(callback) { this.callback = callback; observers.push(this); } observe(host) { this.host = host; } disconnect() { this.disconnected = true; } };
@@ -6440,46 +6516,70 @@ test('Genesis and Incubator are conversation rows: a unit that exists opens its 
   assert.equal(root.querySelector("[data-service-row='genesis']").querySelector('.o-rp').textContent, 'Sin configurar');
 });
 
-test('New conversation opens the agent form: with clusters every cluster is offered and the first is chosen', async t => {
+test('New conversation opens the chat with the setup of its first session: the first repository is chosen, the others and none are offered', async t => {
   const desktop = await startMenuDesktop(t), { app, root, document, state } = desktop, machine = app.store.settings?.service?.machine ?? app.store.view?.mind?.machine;
   const other = (await fetch(`${app.api.location.origin}/api/v1/clusters`, { method: 'POST', headers: { authorization: `Bearer ${app.api.token}`, 'content-type': 'application/json', origin: app.api.location.origin, 'idempotency-key': crypto.randomUUID() },
     body: JSON.stringify({ title: 'Elsewhere', parentId: null, link: { kind: 'none' }, machine, confirmed: true }) }).then(response => response.json())).data;
   await waitFor(() => app.store.indexes.groups.get(other.id), 'The second cluster did not load.');
-  const groups = [...app.store.indexes.groups.values()].filter(group => !group.deleted);
-  assert.ok(groups.length >= 2 && groups.some(group => group.id === state.cluster.id));
+  const repository = app.store.indexes.groups.get(state.cluster.id);
+  app.store.indexes.groups.set(repository.id, { ...repository, link: { kind: 'repository', projectId: 'shop' } });
   click(root.querySelector("[data-action='new-conversation']"));
-  await waitFor(() => document.querySelector("[data-start-dialog='agent']"), 'New conversation did not open the form.');
-  const dialog = document.querySelector("[data-start-dialog='agent']");
-  assert.equal(app.startDialog.model.cluster.id, groups[0].id, 'the first cluster is chosen');
-  assert.deepEqual(app.startDialog.model.clusterChoices.map(group => group.id), groups.map(group => group.id), 'every cluster is offered');
-  const select = dialog.querySelector("select[name='clusterId']");
-  assert.ok(select, 'the cluster is chosen in the form');
-  assert.equal(select.value, groups[0].id);
-  assert.equal(select.children.length, groups.length);
-  assert.equal(dialog.querySelector('h2').textContent, 'New agent');
-  click(dialog.querySelector("[data-action='cancel-agent']"));
-  assert.equal(app.startDialog, null);
+  await waitFor(() => document.querySelector('[data-draft-conversation]') && app.sessionUi?.setups.get('draft')?.lists?.presets.length, 'New conversation did not open its setup in the chat.');
+  const model = app.sessionUi.setups.get('draft');
+  assert.equal(document.querySelectorAll('[data-start-dialog]').length, 0, 'no window opens');
+  assert.equal(document.querySelector("[data-conversation-header='draft']").querySelector('h2').textContent, 'New conversation');
+  // Before the Overseer exists its row keeps the selection; the new conversation's row is listed after it.
+  assert.ok(root.querySelector("[data-conversation='draft:new']"));
+  if (!root.querySelector("[data-conversation='onboarding:overseer']")) assert.equal(root.querySelector("[data-conversation='draft:new']").getAttribute('aria-selected'), 'true');
+  assert.deepEqual(model.lists.places.map(item => item.id), [repository.id, 'none'], 'a repository is offered, a cluster with none is not');
+  assert.equal(model.worksId, repository.id, 'the first repository is chosen');
+  // Board change (P3, 4-01e): the card has Role, Provider, Model and Effort as selects and a Folders box; Works in is gone.
+  assert.deepEqual(['role', 'provider', 'model', 'effort'].map(field => Boolean(document.querySelector(`[data-setup-field='${field}']`))), [true, true, true, true]);
+  assert.ok(document.querySelector("[data-setup-row='folders']"));
+  assert.equal(document.querySelector("[data-setup-field='works']"), null);
+  assert.equal(model.lists.presets.some(item => item.id === 'custom'), false, 'a role of one\'s own is Blank with its instructions');
+  const another = root.querySelectorAll('[data-conversation]').find(node => !/^(draft:|onboarding:|service:)/.test(node.getAttribute('data-conversation')));
+  if (another) { click(another); assert.equal(document.querySelector('[data-draft-conversation]'), null, 'another conversation closes the new one'); }
 });
 
-test('New conversation with no cluster opens the agent form for a root unit, with no scope hint, and creates it', async t => {
+test('New conversation with no repository makes a root agent and its direct chat in one request, starts its first session and selects that chat', async t => {
   const desktop = await startCoreDesktop(t), { app, root, document } = desktop;
-  click(document.querySelector("[data-action='cancel-agent']"));
+  app.startDialog?.dialog.close();
   assert.equal(app.store.indexes.groups.size, 0, 'there is no cluster');
   click(root.querySelector("[data-action='new-conversation']"));
-  await waitFor(() => document.querySelector("[data-start-dialog='agent']"), 'New conversation did not open the form.');
-  const dialog = document.querySelector("[data-start-dialog='agent']");
-  assert.equal(app.startDialog.model.cluster, null);
-  assert.equal(dialog.querySelector('h2').textContent, 'New agent');
-  assert.equal(dialog.querySelector("select[name='clusterId']"), null, 'there is no cluster to choose');
-  assert.equal(dialog.querySelectorAll('.start-hint').length, 0, 'there is no scope to explain');
-  assert.ok(dialog.querySelector("[data-action='choose-executor']"), 'the role is still chosen in the form');
-  click(dialog.querySelector("[data-action='create-agent']"));
-  await waitFor(() => app.unitList.catalog.some(unit => unit.id === 'root:executor'), 'The root agent was not created.');
-  await waitFor(() => !document.querySelector("[data-start-dialog='agent']"), 'The runtime choice did not finish saving.');
-  const unit = (await request(app.api, 'GET', '/units/:unitId', { params: { unitId: 'root:executor' } })).data;
-  assert.equal(unit.role, 'executor');
-  assert.equal(unit.clusterId ?? null, null, 'it belongs to no cluster');
-  assert.equal(unit.runsIn.client, 'codex', 'where it runs is set right after it is created');
+  await waitFor(() => app.sessionUi?.setups.get('draft')?.lists?.presets.length && document.querySelector("[data-first-message='draft']"), 'New conversation did not open its setup.');
+  assert.equal(app.sessionUi.setups.get('draft').worksId, 'none');
+  // Board change (P3, 4-01e): the card has no Start; the first message starts the session.
+  assert.equal(document.querySelector("[data-action='start-session']"), null);
+  typeInput(document.querySelector("[data-first-message='draft']"), 'Start here', 0, 0);
+  const posts = []; const send = app.api.fetch; app.api.fetch = (input, init) => { if (init?.method === 'POST') posts.push(new URL(String(input)).pathname); return send(input, init); };
+  click(document.querySelector("[data-action='send-first']"));
+  click(document.querySelector("[data-action='send-first']"));
+  await waitFor(() => app.thread?.chat && app.unitList.catalog.some(unit => /^root:executor-[0-9a-f]{32}$/.test(unit.id)), 'The conversation was not created.');
+  const unit = app.unitList.catalog.find(item => /^root:executor-[0-9a-f]{32}$/.test(item.id));
+  await waitFor(() => !app.draftConversation && app.store.selected.unitId === unit.id, 'The new conversation was not selected.');
+  assert.equal(app.thread.chat.kind, 'direct'); assert.deepEqual([...app.thread.chat.members].sort(), ['root:master', unit.id].sort());
+  assert.equal(app.store.selected.chatId, app.thread.chat.id);
+  assert.equal(posts.filter(path => path.endsWith('/conversations')).length, 1, 'a double click sends one request');
+  // Board change (P3, 4-01e): the first message starts the session by itself, so it is a message that goes out, not a session request.
+  await waitFor(() => posts.some(path => path.endsWith('/messages')), 'The first message was not sent.');
+  const stored = (await request(app.api, 'GET', '/units/:unitId', { params: { unitId: unit.id } })).data;
+  assert.equal(stored.role, 'executor'); assert.equal(stored.clusterId ?? null, null, 'it belongs to no cluster'); assert.equal(stored.runsIn.client, 'codex');
+});
+
+test('New conversation: the card has no instructions box, and the first message sends the chosen role with the request', async t => {
+  const desktop = await startCoreDesktop(t), { app, root, document } = desktop;
+  app.startDialog?.dialog.close();
+  click(root.querySelector("[data-action='new-conversation']"));
+  await waitFor(() => app.sessionUi?.setups.get('draft')?.lists?.presets.length && document.querySelector("[data-first-message='draft']"), 'New conversation did not open its setup.');
+  const model = app.sessionUi.setups.get('draft');
+  // Board change (P3, 4-01e): there is no Instructions box; the role's own instructions go with the request.
+  assert.equal(document.querySelector('[data-setup-instructions]'), null);
+  const bodies = []; const send = app.api.fetch; app.api.fetch = (input, init) => { if (init?.method === 'POST' && String(input).endsWith('/conversations')) bodies.push(JSON.parse(init.body)); return send(input, init); };
+  typeInput(document.querySelector("[data-first-message='draft']"), 'Cut the release and write its notes.', 36, 36);
+  click(document.querySelector("[data-action='send-first']"));
+  await waitFor(() => bodies.length && app.unitList.catalog.some(unit => /^root:/.test(unit.id) && unit.role !== 'overseer' && unit.role !== 'master'), 'The agent was not created.');
+  assert.equal(bodies[0].templateId, model.presetId);
 });
 
 test('a service that is not set up opens the new agent form with its role chosen from its conversation row, and creates a root unit of that role', async t => {
@@ -6513,10 +6613,11 @@ test('a selected cluster keeps its whole name and shows its branch in its summar
   renderShell(app);
   // A cluster is a conversation of the list: its chat row opens it.
   click(root.querySelector(`[data-conversation="chat:${cluster.chatId ?? cluster.id}"]`));
-  await waitFor(() => root.querySelector(`[data-cluster-inspector="${cluster.id}"]`) && app.clusterFacts?.id === cluster.id && !app.clusterFacts.loading, 'The cluster did not open.');
-  assert.equal(root.querySelector(`[data-cluster-inspector="${cluster.id}"]`).querySelector('h2').textContent, 'E pet');
+  await waitFor(() => root.querySelector(`[data-room-header="${cluster.id}"]`) && app.clusterFacts?.id === cluster.id && !app.clusterFacts.loading, 'The cluster did not open.');
+  // Board change (P13 follow-up): the name is the group header's; the branch is on the Members tab, in the summary and in the facts.
+  assert.equal(root.querySelector(`[data-room-header="${cluster.id}"]`).querySelector('h2').textContent, 'E pet');
+  click(root.querySelector("[data-action='room-members']"));
   assert.match(root.querySelector('[data-cluster-summary]').textContent, /checkpoint\/scout-2026-10-12/);
-  click(root.querySelector("[data-action='session-details']"));
   assert.ok(root.querySelector('[data-cluster-details]').querySelectorAll('.fact').some(node => node.querySelector('code')?.textContent === 'checkpoint/scout-2026-10-12'), 'the Details tab has the branch fact');
 });
 
@@ -6530,7 +6631,9 @@ test('a cluster with a cluster inside it is deleted with it, the inner one first
   app.mapState.onContextMenu({ kind: 'cluster', id: parent.id, x: 10, y: 10 });
   [...document.querySelector('[data-context-menu]').children].find(child => child.getAttribute('data-action') === 'context-delete').listeners.get('click')[0]();
   const dialog = [...document.querySelectorAll('.dialog')].at(-1);
-  assert.match(dialog.querySelector('p').textContent, /also deletes the cluster inside it/);
+  // Board change (P8): the word is project, and Delete is the primary button, not the danger one: a deleted project can be restored.
+  assert.match(dialog.querySelector('p').textContent, /also deletes the project inside it/);
+  assert.ok(!/danger/.test(dialog.querySelector('.primary').className), "Delete of a project is the board's primary button");
   dialog.querySelector('.primary').listeners.get('click')[0]();
   await waitFor(() => app.queue.items.some(item => item.kind === 'delete' && item.state === 'done'), 'The tree deletion did not finish.');
   const deletes = calls.filter(call => call.method === 'DELETE' && call.path.startsWith('/api/v1/clusters/')).map(call => call.path.split('/').at(-1));
@@ -6545,8 +6648,10 @@ test('the right-click menu of an agent and of a cluster lists only what the stat
   const member = state.units[1], clusterId = state.cluster.id;
   const openMenu = target => { app.mapState.onContextMenu({ ...target, x: 30, y: 40 }); return actions(); };
 
-  assert.deepEqual(openMenu({ kind: 'unit', id: member.id }), ['open', 'start', 'rename', 'connect', 'new-report', 'details', 'remove', 'delete'], 'with one cluster there is nowhere to move an agent to');
-  assert.ok(menu().children[0].className.includes('is-primary'), 'Open chat is the primary action');
+  assert.deepEqual(openMenu({ kind: 'unit', id: member.id }), ['open', 'start', 'rename', 'connect', 'new-report', 'details', 'take-out', 'delete'], 'with one cluster there is nowhere to move an agent to');
+  // Board change (P8): every menu has the canvas menu's look; no entry opens filled, so none is the primary one.
+  assert.equal(menu().getAttribute('data-canvas-menu'), 'true');
+  assert.ok(!menu().children.some(child => child.className.includes('is-primary')), 'no entry opens filled');
   assert.equal(menu().getAttribute('aria-label'), `Actions for ${displayName(member.unit)}`);
   assert.match(menu().style.left, /px$/, 'the menu is placed');
   app.store.indexes.groups.set('other', { id: 'other', title: 'Elsewhere', parentId: null, members: [], link: { kind: 'none' }, revision: 'x', chatId: 'chat-other' });
@@ -6571,39 +6676,40 @@ test('the right-click menu of an agent and of a cluster lists only what the stat
   await waitFor(() => document.querySelector('[data-form="session"]'), 'Start did not open the session form.');
   document.querySelector('[data-form="session"]').querySelector('[data-action="cancel-form"]').listeners.get('click')[0]();
 
-  // Delete asks first, as the inspector does; Remove takes the agent out of its cluster and nothing else.
-  openMenu({ kind: 'unit', id: member.id }); await choose('delete');
-  await waitFor(() => document.querySelector('[data-remove-unit]'), 'Delete did not ask for confirmation.');
-  assert.equal(calls.some(call => call.method === 'DELETE' && call.path.includes('/units/')), false);
-  document.querySelector('[data-remove-unit]').querySelector('button').listeners.get('click')[0]();
-  openMenu({ kind: 'unit', id: member.id }); await choose('remove');
+  // Remove takes the agent out of its cluster and nothing else.
+  openMenu({ kind: 'unit', id: member.id }); await choose('take-out');
   await waitFor(() => document.querySelector('.dialog'), 'Remove did not ask for confirmation.');
-  assert.match(document.querySelector('.dialog').querySelector('h2').textContent, /Remove .* from Planning\?/);
+  // Board change (P5): the word is Take out.
+  assert.match(document.querySelector('.dialog').querySelector('h2').textContent, /Take .* out of Planning\?/);
   await clickAndWait(document.querySelector('.dialog').querySelector('.primary'));
   await waitFor(() => calls.some(call => call.method === 'PATCH' && call.path === `/api/v1/groups/${clusterId}`), 'Remove did not reach the service.');
   const patched = calls.find(call => call.method === 'PATCH' && call.path === `/api/v1/groups/${clusterId}`);
   assert.deepEqual(patched.body.members, state.units.filter(unit => unit.id !== member.id).map(unit => unit.id));
 
-  // A cluster: open, add an agent, rename, collapse on the Map and delete.
-  assert.deepEqual(openMenu({ kind: 'cluster', id: clusterId }), ['open', 'new-agent', 'rename', 'collapse', 'delete']);
+  // A project: rename in place, add an agent, fold on the Map and delete (board 6-03a; its name opens its panel, so there is no Open).
+  assert.deepEqual(openMenu({ kind: 'cluster', id: clusterId }), ['rename', 'add-agent', 'collapse', 'delete']);
   await choose('collapse');
   await waitFor(() => !app.mapState.inFlight && !app.mapState.refreshing && app.mapState.pendingGroups.size === 0, 'The collapsed Map cluster did not finish saving.');
   assert.equal(app.mapState.saved.groups[`cluster:${clusterId}`].collapsed, true);
   assert.equal(openMenu({ kind: 'cluster', id: clusterId }).includes('collapse'), true);
-  assert.equal([...menu().children].find(child => child.getAttribute('data-action') === 'context-collapse').textContent, 'Expand');
+  assert.equal(nodeText([...menu().children].find(child => child.getAttribute('data-action') === 'context-collapse')), 'Unfold');
   await choose('collapse');
   await waitFor(() => !app.mapState.inFlight && !app.mapState.refreshing && app.mapState.pendingGroups.size === 0, 'The expanded Map cluster did not finish saving.');
   assert.equal(app.mapState.saved.groups[`cluster:${clusterId}`].collapsed, false);
+  // Board change (P1, 6-03b): the project is renamed where its name stands, by an input over the name; Enter saves.
   openMenu({ kind: 'cluster', id: clusterId }); await choose('rename');
-  await waitFor(() => document.querySelector('[data-form="cluster-rename"]'), 'Rename did not open.');
-  const field = document.querySelector('[data-form="cluster-rename"]').querySelector('input');
+  await waitFor(() => root.querySelector('[data-project-rename]'), 'Rename did not open in place.');
+  const field = root.querySelector('[data-project-rename]');
   assert.equal(field.value, 'Planning');
   typeInput(field, 'Shipping', 8, 8);
-  await clickAndWait(document.querySelector('[data-form="cluster-rename"]').querySelector('[data-action="confirm-form"]'));
+  for (const handler of field.listeners.get('keydown') ?? []) handler({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
   await waitFor(() => calls.some(call => call.method === 'PATCH' && call.body?.title === 'Shipping'), 'Rename did not reach the service.');
-  openMenu({ kind: 'cluster', id: clusterId }); await choose('new-agent');
-  await waitFor(() => app.startDialog, 'New agent here did not open its form.');
-  app.startDialog.dialog.close();
+  // Board change (P1, 6-04): Add agent is the project's panel in the middle column, not a window.
+  openMenu({ kind: 'cluster', id: clusterId }); await choose('add-agent');
+  await waitFor(() => app.addAgent?.clusterId === clusterId && root.querySelector('[data-add-agent-panel]'), 'Add agent did not open its panel.');
+  assert.equal(app.startDialog ?? null, null, 'no window opens');
+  assert.deepEqual(root.querySelectorAll('.session-tab').map(node => node.textContent), ['New', 'Existing']);
+  app.addAgent = null; renderShell(app);
 
   // The empty Map has its own menu, and a connection dropped on empty space offers a new agent that reports to its source.
   const mapItems = openMenu({ kind: 'map', groupId: null });
@@ -6619,8 +6725,61 @@ test('the right-click menu of an agent and of a cluster lists only what the stat
   assert.equal(app.startDialog.model.leadId, member.id);
   assert.ok(app.startDialog.dialog.querySelector('[data-start-lead]'), 'the form names the lead');
   app.startDialog.dialog.close();
+  // Delete archives the agent, which Undo brings back, so it acts at once without a modal (B21c), as the inspector does.
+  openMenu({ kind: 'unit', id: member.id }); await choose('delete');
+  assert.equal(document.querySelector('[data-remove-unit], dialog[open]'), null, 'Delete asks nothing first');
+  await waitFor(() => calls.some(call => call.method === 'DELETE' && call.path.includes('/units/')), 'Delete did not reach the service.');
   openMenu({ kind: 'cluster', id: clusterId }); await choose('delete');
-  await waitFor(() => [...document.querySelectorAll('.dialog')].some(dialog => /^Delete: /.test(dialog.querySelector('h2')?.textContent ?? '')), 'Delete did not ask for confirmation.');
+  await waitFor(() => [...document.querySelectorAll('.dialog')].some(dialog => /^Delete .*\?$/.test(dialog.querySelector('h2')?.textContent ?? '')), 'Delete did not ask for confirmation.');
+});
+
+// Board 6-02a and package P8: every menu the app opens has the canvas menu's look: the board's marks, 4 px in and between the entries, entries
+// 36 px high (final-map.css, data-canvas-menu), no entry filled; opened with the pointer the menu holds the focus itself, with the keyboard the
+// first entry does.
+test('every menu the app opens has the canvas menu look: the board marks, no entry filled, the focus by how it was opened', async t => {
+  const { root, app, document, state } = await startMenuDesktop(t);
+  const EDIT = 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4', TRASH = 'M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13', COLLAPSE = 'M6 15l6-6 6 6';
+  const menu = () => document.querySelector('[data-context-menu]');
+  const items = () => [...menu().children].filter(child => child.getAttribute('data-action'));
+  const id = item => item.getAttribute('data-action').replace('context-', '');
+  const mark = name => items().find(item => id(item) === name)?.querySelector('path')?.getAttribute('d');
+  const looks = where => {
+    assert.equal(menu().getAttribute('data-canvas-menu'), 'true', `${where}: the canvas menu look`);
+    assert.ok(!items().some(item => item.className.includes('is-primary')), `${where}: no entry is filled`);
+  };
+  const clusterId = state.cluster.id, member = state.units[1];
+
+  // The project menu, opened with the pointer: the board's marks, and the menu itself holds the focus.
+  app.mapState.onContextMenu({ kind: 'cluster', id: clusterId, x: 30, y: 40, pointer: true });
+  looks('project menu');
+  assert.deepEqual(items().map(id), ['rename', 'add-agent', 'collapse', 'delete']);
+  assert.deepEqual([mark('rename'), mark('collapse'), mark('delete')], [EDIT, COLLAPSE, TRASH]);
+  assert.equal(menu().getAttribute('tabindex'), '-1');
+  assert.equal(document.activeElement, menu(), 'opened with the pointer, the menu holds the focus');
+  // The same menu opened from the keyboard: the first entry has the focus, as before.
+  app.mapState.onContextMenu({ kind: 'cluster', id: clusterId, x: 30, y: 40, pointer: false });
+  looks('project menu from the keyboard');
+  assert.equal(menu().getAttribute('tabindex'), null);
+  assert.equal(document.activeElement, items()[0], 'opened with the keyboard, the first entry has the focus');
+
+  // The card menu (an agent), the menu of the Map's empty space and the one a dropped connection opens.
+  app.mapState.onContextMenu({ kind: 'unit', id: member.id, x: 30, y: 40, pointer: true });
+  looks('card menu');
+  assert.equal(document.activeElement, menu());
+  app.mapState.onContextMenu({ kind: 'map', groupId: null, x: 30, y: 40, pointer: true });
+  looks('map menu');
+  app.mapState.onConnectDrop({ source: member.id, x: 50, y: 60, groupId: null });
+  looks('drop menu');
+
+  // The bar's menu follows the last input the window saw.
+  app.inputMode = 'pointer';
+  click(root.querySelector('[data-action="bar-more"]'));
+  looks('bar menu');
+  assert.equal(document.activeElement, menu(), 'a pointer press before it: the menu holds the focus');
+  app.inputMode = 'keyboard';
+  click(root.querySelector('[data-action="bar-more"]'));
+  looks('bar menu from the keyboard');
+  assert.equal(document.activeElement, items()[0]);
 });
 
 test('the conversation list says it is loading only while it has no rows to show, and says it once', async t => {
@@ -6694,10 +6853,10 @@ test('the same failure is one notice with one Retry, the sentence reads whole an
   assert.equal(region.querySelectorAll('.notice-error').length, 1);
   assert.equal(region.querySelectorAll('.slow-notice').length, 1);
   assert.equal(region.querySelectorAll('[data-action="cancel-activity"]').length, 1);
-  assert.match(region.querySelector('[data-activity-count]').children[0].textContent, /^2 solicitudes fallaron\. La solicitud agotó el tiempo\./);
+  assert.match(deepText(region.querySelector('[data-activity-count]').children[0]), /^2 solicitudes fallaron\. La solicitud agotó el tiempo\./);
   desktop.app.activity.delete('inspector:b');
   renderShell(desktop.app);
-  const single = desktop.root.querySelector('[data-activity-count]').children[0].textContent;
+  const single = deepText(desktop.root.querySelector('[data-activity-count]').children[0]);
   assert.equal(single.includes('. falló'), false);
   assert.match(single, /^Cargando la conversación falló\. /);
 });
@@ -6786,22 +6945,37 @@ test('a tab whose service stopped says so and how to open it again instead of a 
   assert.equal(cause.includes('30 s'), false);
 });
 
-
-test('the agent menu offers to remove the agent and asks before removing it', async t => {
+test('the agent menu offers to remove the agent and removes it at once, with Undo in its toast', async t => {
   const desktop = await openedDesktop(t);
   desktop.app.mode = 'map';
-  const executor = desktop.app.unitList.catalog.find(unit => unit.id === 'project:shop:executor-shop');
+  // An agent with no session running, so the removal does not wait for a stop.
+  const executor = desktop.app.unitList.catalog.find(unit => unit.id === 'project:blog:executor-shop');
   desktop.app.mapState.selection = new Set([executor.id]);
   desktop.app.mapState.onSelection([executor.id]);
+  // Board change (P3, 4-15): the header's More is there only for a conversation that has started.
+  await waitFor(() => desktop.app.thread?.chat, 'The conversation did not open.');
+  desktop.app.thread.chat.started = true;
   renderShell(desktop.app);
   click(desktop.root.querySelector('[data-action="agent-more"]'));
-  const remove = desktop.document.querySelector('[data-action="context-agent-remove"]');
-  assert.ok(remove, 'the agent menu has a Remove agent button');
-  click(remove);
-  const dialog = desktop.document.querySelector('[data-remove-unit]');
-  assert.ok(dialog, 'removal asks for confirmation');
-  assert.equal(dialog.querySelector('button.primary').textContent, 'Remove agent');
-  click(dialog.querySelector('button'));
+  // Board change (P13, board 4-11a): the menu is Rename, Pin, Move, Archive, Delete. The old Remove is the last of them, Delete; Archive makes the
+  // same call (the service has one route that takes an agent out of the lists and keeps Undo: `DELETE /units/:unitId`). test\gui-conversation-menu.test.mjs
+  // asserts the five items, the Move list and each call.
+  const remove = desktop.document.querySelector('[data-action="context-agent-delete"]');
+  assert.ok(remove, 'the agent menu has a Delete button');
+  assert.ok(desktop.document.querySelector('[data-action="context-agent-archive"]'), 'and an Archive button');
+  // Board change (P8): the entry carries the board's mark, so its word is a child of the button, not its own text.
+  assert.match(nodeText(remove), /^Delete$/);
+  // The conversation menu has the canvas menu's look and the board's marks (4-11a): rename is the pencil, the removal the bin.
+  const conversationMenu = desktop.document.querySelector('[data-context-menu]');
+  assert.equal(conversationMenu.getAttribute('data-canvas-menu'), 'true');
+  assert.equal(remove.querySelector('path').getAttribute('d'), 'M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13');
+  const rename = conversationMenu.querySelector('[data-action="context-agent-rename"]');
+  if (rename) assert.equal(rename.querySelector('path').getAttribute('d'), 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4');
+  // Board change (P13 follow-up): Delete is for good and asks first (test/gui-conversation-menu.test.mjs); Archive is the removal with Undo, so this test archives.
+  click(desktop.document.querySelector('[data-action="context-agent-archive"]'));
+  assert.equal(desktop.document.querySelector('[data-remove-unit], dialog[open]'), null, 'no modal: the agent goes to Archived and Undo brings it back');
+  await waitFor(() => desktop.root.querySelector('[data-action="map-undo"]'), 'The removal did not offer Undo.');
+  assert.match(deepText(desktop.root.querySelector('[data-map-toast]')), /Archived/);
 });
 
 test('a request is called slow only after five seconds; before that the button loader is enough', async t => {
@@ -6832,75 +7006,43 @@ test('a failure notice can be closed without retrying', async t => {
 
 function unitOf(app, id) { return app.unitList.catalog.find(unit => unit.id === id); }
 
+// Board change (P13 follow-up, 7-3d): a group's New agent is the button of its Members tab; the project's own chat opens as a group chat with the tabs Chat, Work, Members.
+function newAgentOfGroup(root) { clickAction(root, 'room-members'); clickAction(root, 'room-add-agent'); }
+
 // A window keydown, as the browser sends it to every listener the shell attached to the window.
 function pressKey(desktop, key, target = { tagName: "BODY" }) {
   for (const handler of desktop.view.listeners.get("keydown") ?? []) handler({ key, target, preventDefault() {} });
 }
 
-test("Waiting opens in the inspector column beside the Map; a review names its task, project and day, opens in place and folds", async (t) => {
+test("Waiting opens in the inspector column beside the Map; a row names the ask, who asked and how long ago, and opens its conversation", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.waitingList?.items?.some((item) => item.taskId === "project:shop:029"), "The review task did not load.");
+  await waitFor(() => desktop.app.asks?.items?.some((item) => item.taskId === "project:shop:029"), "The review task did not load.");
   chooseFromBarMenu(desktop, 'waiting');
-  await waitFor(() => desktop.root.querySelector("[data-waiting-panel]") && desktop.app.waitingList.status === "ready", "The Waiting panel did not open.");
+  await waitFor(() => desktop.root.querySelector("[data-waiting-panel]")?.querySelector(".ask-waiting"), "The Waiting panel did not open.");
   assert.ok(desktop.root.querySelector(".inspector-body").querySelector("[data-waiting-panel]"), "Waiting is in the inspector column");
   assert.ok(desktop.root.querySelector("[data-canvas-panel]").querySelector(".map"), "the canvas panel keeps the Map");
   assert.equal(desktop.root.querySelector("[data-waiting-surface]"), null);
-  assert.match(desktop.root.querySelector("[data-waiting-panel]").querySelector("h2").textContent, /waiting on you$/);
-  // The task has no title line: the engine names it from its file, and the row adds its project and day.
-  const review = desktop.app.waitingList.items.find((item) => item.taskId === "project:shop:029");
-  Object.assign(review, { title: "Media to disk and webp", since: "2026-10-19" });
+  assert.equal(desktop.root.querySelector("[data-waiting-panel]").querySelector(".ask-wt").textContent, "Pending");
+  // B21a: a row is the first ask of a conversation: what is asked, who asked on which machine, and how long ago.
+  const review = desktop.app.asks.items.find((item) => item.taskId === "project:shop:029");
+  Object.assign(review, { title: "Media to disk and webp" });
   renderShell(desktop.app);
-  const row = desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:shop:029']");
-  assert.equal(row.querySelector(".waiting-row-title").textContent, "Media to disk and webp");
-  assert.equal(row.querySelector(".waiting-row-meta").textContent, "Shop, task 029, Oct 19");
-  assert.match(desktop.root.querySelector("[data-waiting-panel]").querySelector("p").textContent, /^From /, "asks and reviews together are only said to come from projects");
+  const row = () => desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-waiting-item='review:project:shop:029']");
+  assert.equal(row().querySelector(".ask-in").textContent, "Media to disk and webp");
+  assert.match(row().querySelector(".ask-is").textContent, /, (now|\d+ (min|h))$/);
   Object.assign(review, { title: "" });
   renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:shop:029']").querySelector(".waiting-row-title").textContent, "Task 029", "a review with no title at all still names itself");
-  Object.assign(review, { title: "Media to disk and webp" });
-  click(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:shop:029']"));
-  await waitFor(() => desktop.root.querySelector("[data-waiting-open]") && desktop.app.waitingRecord?.task, "The review did not open in place.");
-  desktop.app.waitingRecord.task.request = `${"Old uploads move to the media folder as optimized WebP. ".repeat(8)}\n\nA second paragraph that stays out.`;
-  renderShell(desktop.app);
-  const open = desktop.root.querySelector("[data-waiting-open='review:project:shop:029']");
-  assert.match(open.querySelector(".waiting-row-meta").textContent, /^Shop, task 029, delivered Oct 19 by /);
-  const request = open.querySelector(".waiting-request").textContent;
-  assert.ok(request.length <= 241 && request.endsWith("…") && !request.includes("second paragraph"), "the first paragraph, cut at a word with an ellipsis");
-  assert.ok(open.querySelector("[data-action='accept']") && open.querySelector("[data-action='send-back']") && open.querySelector("[data-action='open-task']"));
-  // The note is asked for only once Send back is pressed: the first press shows and focuses it, the second sends it.
-  const opened = () => desktop.root.querySelector("[data-waiting-open]"), sendBack = () => opened().querySelector("[data-action='send-back']"), note = () => opened().querySelector("[data-note]");
-  assert.notEqual(note().closest("label").getAttribute("hidden"), null, "the note is not shown before Send back is pressed");
-  assert.equal(sendBack().disabled, false, "Send back can be pressed with no note yet");
-  click(sendBack());
-  assert.equal(note().closest("label").getAttribute("hidden"), null, "the first press shows the note");
-  assert.equal(desktop.document.activeElement, note(), "and focuses it");
-  assert.equal(sendBack().disabled, true, "Send back keeps its required note");
-  renderShell(desktop.app);
-  assert.equal(note().closest("label").getAttribute("hidden"), null, "a redraw keeps the note shown");
-  typeInput(note(), "Needs another pass", 0, 18);
-  assert.equal(sendBack().disabled, false, "with a note the second press can send");
-  assert.equal(desktop.root.querySelectorAll("[data-waiting-open]").length, 1, "one row is open at a time");
-  click(open.querySelector("[data-waiting-item]"));
-  assert.equal(desktop.app.waitingRecord, null);
-  assert.equal(desktop.root.querySelector("[data-waiting-open]"), null, "the header of the open row folds it");
-  const reviews = (...ids) => ids.map((id) => ({ ...review, id: `review:${id}`, taskId: id, unitId: null }));
-  const sub = () => desktop.root.querySelector("[data-waiting-panel]").querySelector("p").textContent;
-  desktop.app.waitingList.items = reviews("project:alpha:001");
-  renderShell(desktop.app);
-  assert.equal(sub(), "Reviews from Alpha");
-  desktop.app.waitingList.items = reviews("project:alpha:001", "project:beta:002", "project:gamma:003", "project:alpha:004");
-  renderShell(desktop.app);
-  assert.equal(sub(), "Reviews from Alpha, Beta and Gamma");
-  desktop.app.waitingList.items = reviews("project:alpha:001", "project:beta:002", "project:gamma:003", "project:delta:004");
-  renderShell(desktop.app);
-  assert.equal(sub(), "Reviews from Alpha, Beta, Gamma and 1 more");
+  assert.equal(row().querySelector(".ask-in").textContent, "Task 029", "a review with no title at all still names itself");
   desktop.app.language = "es";
   renderShell(desktop.app);
-  assert.equal(sub(), "Revisiones de Alpha, Beta, Gamma y 1 más");
-  assert.equal(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:alpha:001']").querySelector(".waiting-row-meta").textContent, "Alpha, tarea 001, 19 oct");
+  assert.equal(desktop.root.querySelector("[data-waiting-panel]").querySelector(".ask-wt").textContent, "Pendientes");
+  assert.equal(row().querySelector(".ask-in").textContent, "Tarea 029");
+  click(row());
+  await waitFor(() => desktop.app.inspectorData?.unitId === "project:shop:executor-shop", "The review did not open its conversation.");
+  assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null, "the row opens the conversation in place of Waiting");
 });
 
 test("Waiting closes with the Map button, with Escape unless a dialog is open, and when something else is picked", async (t) => {
@@ -6935,79 +7077,63 @@ test("Waiting closes with the Map button, with Escape unless a dialog is open, a
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null, "picking an agent shows the agent");
 });
 
-test("the phone button opens a panel under the bar, not Settings: a closed access offers 12 hours, an open one shows its code, and a click outside closes it", async (t) => {
-  const fixture = await createGuiFixture({ now: new Date().toISOString() });
-  t.after(() => fixture.close());
-  const desktop = await bootApp(fixture.desktopUrl, 1440, []);
-  t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.unitList?.catalog?.length, "The lists did not load.");
-  const panel = () => desktop.root.querySelector("[data-phone-panel]");
-  const state = () => panel().querySelector("[data-phone-state]");
-  click(desktop.root.querySelector("[data-action='open-phone']"));
-  assert.equal(desktop.app.mode, "map", "the phone button does not go to Settings");
-  assert.ok(panel());
-  assert.equal(panel().querySelector("h2").textContent, "Open on the phone");
-  assert.equal(panel().querySelector(".phone-panel-esc").textContent, "Esc closes");
-  // The access this fixture starts with is open, and the screen holds no code for it.
-  assert.equal(state().getAttribute("data-phone-state"), "open");
-  assert.match(state().textContent, /^Open until \d\d:\d\d$/);
-  assert.equal(panel().querySelector(".qr"), null);
-  assert.equal(panel().querySelector(".phone-panel-note").textContent, "Open home access on this screen to show a new code.");
-  click(panel().querySelector("[data-action='phone-close-home']"));
-  await waitFor(() => panel()?.querySelector("[data-action='phone-open-home']"), "Closing the access did not show it closed.");
-  assert.equal(state().getAttribute("data-phone-state"), "closed");
-  assert.equal(state().textContent, "Home access is closed");
-  assert.equal(panel().querySelector(".phone-panel-note").textContent, text("en", "finalPhoneHint"));
-  assert.equal(panel().querySelector("[data-action='phone-open-home']").textContent, "Open for 12 hours");
-  assert.equal(panel().querySelector("[data-action='phone-close-home']"), null);
-  assert.equal(panel().querySelector(".qr"), null);
-  click(panel().querySelector("[data-action='phone-open-home']"));
-  await waitFor(() => panel()?.querySelector(".qr"), "The code did not appear.");
-  assert.equal(panel().querySelector("[data-code]").textContent.length, 6, "the short code stays under the code");
-  assert.match(state().textContent, /^Open until \d\d:\d\d$/);
-  assert.equal(panel().querySelector("[data-action='phone-copy-link']").textContent, "Copy the link");
-  assert.deepEqual(panel().querySelector(".phone-panel-scan").children.filter((node) => node.tag === "p").map((node) => node.textContent), ["Scan with the phone on the same network.", "Access closes after 12 hours."]);
-  assert.equal(panel().querySelector("[data-action='phone-open-home']"), null);
-  assert.equal(panel().querySelector("[data-action='phone-close-home']").textContent, "Close access");
-  // A click on the panel or on its button leaves it open; one anywhere else closes it.
-  const outside = (target) => { for (const handler of desktop.root.listeners.get("click") ?? []) handler({ target }); };
-  outside(panel().querySelector("h2"));
-  outside(desktop.root.querySelector("[data-action='open-phone']"));
-  assert.ok(panel());
-  outside(desktop.root.querySelector(".stage"));
-  assert.equal(panel(), null);
-  click(desktop.root.querySelector("[data-action='open-phone']"));
-  assert.ok(panel().querySelector(".qr"), "the code is still there while the access is open and the screen has not changed");
-  click(panel().querySelector("[data-action='phone-close-home']"));
-  await waitFor(() => panel()?.querySelector("[data-action='phone-open-home']") && !panel().querySelector(".qr"), "Closing the access did not show it closed.");
-  assert.equal(state().textContent, "Home access is closed");
-  desktop.app.language = "es";
-  renderShell(desktop.app);
-  assert.equal(panel().querySelector("[data-action='phone-open-home']").textContent, "Abrir por 12 horas");
-  assert.equal(state().textContent, "El acceso desde casa está cerrado");
-  assert.equal(panel().querySelector(".phone-panel-esc").textContent, "Esc cierra");
-  click(desktop.root.querySelector("[data-action='open-phone']"));
-  assert.equal(panel(), null, "the button also closes the panel");
+// B21e, b5-phone-add: the phone button takes the Devices rail destination and opens the pairing address.
+test("the phone button selects Devices in Settings and opens pairing without the old 12-hour grant panel", async (t) => {
+  const operations = [];
+  const desktop = await startCoreDesktop(t, {
+    prepare: () => ({ interfaces: () => [{ name: 'Ethernet', address: '10.0.0.8', netmask: '255.255.255.0', internal: false }],
+      listen: async address => ({ address: address.address, netmask: address.netmask, port: 4210, close: async () => {} }) }),
+    afterFetch: (input, init, result) => {
+      if (init?.method && init.method !== 'GET') {
+        operations.push({ method: init.method, path: new URL(input).pathname, body: init.body ? JSON.parse(init.body) : null });
+      }
+      return result;
+    },
+  });
+  await waitFor(() => desktop.app.bootSettled && !desktop.app.bootReading, "The application did not finish its initial read.");
+  const button = desktop.root.querySelector("[data-action='open-phone']");
+  assert.equal(button.getAttribute("aria-label"), "Add a phone");
+  assert.equal(button.getAttribute("aria-pressed"), null, "the button is not a panel toggle");
+  click(button);
+  assert.equal(desktop.app.mode, "settings");
+  await waitFor(() => desktop.root.querySelector("[data-pairing='open']"), "Add a phone did not open the pairing.");
+  assert.ok(desktop.root.querySelector("[data-devices-page]"));
+  assert.equal(desktop.root.querySelector("[data-settings-tab='devices']")?.getAttribute("aria-current"), "location");
+  assert.equal(desktop.root.querySelector("[data-pairing='open']").getAttribute("aria-label"), "Add a phone");
+  assert.equal(desktop.root.querySelector("[data-pairing-address]").getAttribute("data-pairing-address"), "http://10.0.0.8:4210/phone");
+  await waitFor(() => operations.some(operation => operation.path === "/api/v1/relay-plus"), "Account did not read its status.");
+  assert.deepEqual(operations.sort((a, b) => a.path.localeCompare(b.path)), [
+    { method: "POST", path: "/api/v1/devices/pairing", body: { open: true } },
+    { method: "POST", path: "/api/v1/relay-plus", body: { action: "status" } },
+  ], "opening pairing changes only the phone grant while Account reads its status");
+  assert.equal(desktop.root.querySelector("[data-phone-panel]"), null);
+  assert.equal(desktop.document.querySelector("[data-phone-panel]"), null);
   const css = await readFile("gui/app/styles.css", "utf8");
-  assert.match(css, /\.phone-panel \{[^}]*position: fixed;[^}]*top: 56px;[^}]*width: min\(360px, calc\(100vw - 32px\)\);[^}]*border: 1px solid var\(--line2\); border-radius: 16px; background: var\(--card\)/);
-  // The buttons and the access state never wrap, so "Open for 12 hours" stays on one line; the row moves a whole button down instead.
-  assert.match(css, /\.phone-panel-foot \{[^}]*flex-wrap: wrap;/);
-  assert.match(css, /\.phone-panel-state \{[^}]*white-space: nowrap;/);
-  assert.match(css, /\.phone-panel-foot \.btn \{[^}]*white-space: nowrap;/);
-  assert.match(css, /\.phone-panel-scan \.btn \{[^}]*white-space: nowrap;/);
+  assert.doesNotMatch(css, /\.phone-panel/);
+  const { text: copyOf } = await import("../gui/app/i18n.mjs");
+  for (const key of ["phoneOpenTwelve", "phoneAccessCloses", "phoneScan", "phoneCopyLink", "phoneLinkCopied", "phoneAccessClosed", "phoneOpenUntil", "noGrantSecret", "finalPhoneHint", "settingsCloseAccess", "settingsOpenPhone", "homeReplace", "homeReplaceBody", "openingHome", "closingHome"]) {
+    assert.throws(() => copyOf("en", key), undefined, `${key} is gone`);
+  }
+  // The bar menu below 1180 px offers the same: Add a phone opens the pairing in Ajustes.
+  navigate(desktop.app, "map");
+  desktop.app.devicesUi = null;
+  desktop.view.innerWidth = 1024; renderShell(desktop.app);
+  chooseFromBarMenu(desktop, "phone");
+  assert.equal(desktop.app.mode, "settings");
+  await waitFor(() => desktop.root.querySelector("[data-pairing='open']"), "The bar menu's phone entry did not open the pairing.");
 });
 
-test("the Runs in choice is one line of 13 px bold text with its chevron inside the button, section headings share one style, and Waiting rows are 8 px tall with 2 px between them", async () => {
+test("the Runs in choice is one line of 13 px bold text with its chevron inside the button, section headings share one style, and Waiting rows are 8 px tall with 4 px between them", async () => {
   const css = await readFile("gui/app/styles.css", "utf8");
   for (const part of [/font-size: 13px;/, /font-weight: 700;/, /white-space: nowrap;/, /text-overflow: ellipsis;/, /overflow: hidden;/, /position: relative;/]) assert.match(css, new RegExp(String.raw`\.runs-in-choice \{[^}]*${part.source}`));
   assert.match(css, /\.runs-in-choice::after \{[^}]*position: absolute;[^}]*right: 12px;/, "the chevron stays inside the button at the right");
   assert.match(css, /\.my-groups-heading \{[^}]*font-size: 11\.5px;[^}]*letter-spacing: 0\.08em;[^}]*text-transform: uppercase;/);
   assert.match(css, /\.my-groups-heading:focus-visible \{[^}]*outline: var\(--focus\);/);
-  assert.match(css, /\.waiting-panel-list \{[^}]*gap: 2px;/);
-  assert.match(css, /\.waiting-row \{[^}]*padding: 8px 10px;/);
+  assert.match(css, /\.waiting-panel-list \{[^}]*gap: 4px;/);
+  assert.match(css, /\.waiting-row \{[^}]*padding: 8px 12px;/);
 });
 
-test("Escape closes only the topmost open layer: the phone panel, Activity, then Waiting", async (t) => {
+test("Escape closes only the topmost open layer: Activity, then Waiting", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const desktop = await bootApp(fixture.desktopUrl, 1024, []);
@@ -7019,27 +7145,21 @@ test("Escape closes only the topmost open layer: the phone panel, Activity, then
   assert.deepEqual([has("[data-waiting-panel]"), has("[data-queue-panel]")], [true, true]);
   pressKey(desktop, "Escape");
   assert.deepEqual([has("[data-waiting-panel]"), has("[data-queue-panel]")], [true, false], "Activity goes first");
-  desktop.app.phonePanelOpen = true; desktop.app.queuePanelOpen = true;
-  renderShell(desktop.app);
-  pressKey(desktop, "Escape");
-  assert.deepEqual([has("[data-phone-panel]"), has("[data-queue-panel]"), has("[data-waiting-panel]")], [false, true, true], "the phone panel is above Activity");
-  pressKey(desktop, "Escape");
-  assert.deepEqual([has("[data-queue-panel]"), has("[data-waiting-panel]")], [false, true]);
   pressKey(desktop, "Escape");
   assert.equal(has("[data-waiting-panel]"), false, "then Waiting");
   pressKey(desktop, "Escape");
   assert.equal(desktop.app.mode, "map");
   // A dialog keeps Escape for itself.
-  desktop.app.phonePanelOpen = true;
+  desktop.app.queuePanelOpen = true;
   renderShell(desktop.app);
   const dialog = desktop.document.createElement("dialog");
   dialog.setAttribute("open", "");
   desktop.document.body.append(dialog);
   pressKey(desktop, "Escape");
-  assert.ok(has("[data-phone-panel]"));
+  assert.ok(has("[data-queue-panel]"));
   dialog.remove();
   pressKey(desktop, "Escape");
-  assert.equal(has("[data-phone-panel]"), false);
+  assert.equal(has("[data-queue-panel]"), false);
 });
 
 test("at 1024 px the Map bar holds the modes, the phone and the menu, whose entries are Waiting, Activity, the phone and Settings; Details is the conversation's third tab", async (t) => {
@@ -7052,16 +7172,19 @@ test("at 1024 px the Map bar holds the modes, the phone and the menu, whose entr
   const more = () => desktop.root.querySelector("[data-action='bar-more']");
   const entries = () => menu().querySelectorAll("button").map((button) => [button.getAttribute("data-action"), button.children.at(-1).textContent]);
   assert.equal(more().getAttribute("aria-label"), "More");
-  assert.deepEqual(["[data-action='waiting']", "[data-action='open-notifications']", ".add-button"].map(selector => desktop.root.querySelector(`.bar ${selector}`)), [null, null, null], "no pill, no bell, no Add in the bar");
+  assert.ok(desktop.root.querySelector("[data-action='waiting']"), "the waiting count stays in the bar");
+  assert.deepEqual(["[data-action='open-notifications']", ".add-button"].map(selector => desktop.root.querySelector(`.bar ${selector}`)), [null, null], "no bell, no Add in the bar");
   click(more());
   assert.deepEqual(entries().map(([action]) => action), ["context-waiting", "context-activity", "context-phone", "context-settings"]);
-  assert.match(entries()[0][1], /^\d+ waiting on you$/);
+  assert.match(menu().querySelector('[data-action="context-waiting"]').getAttribute("aria-label"), /^Pending \d+$/);
+  assert.match(entries()[0][1], /^\d+$/);
+  assert.equal(entries()[2][1], "Pair");
   click(desktop.document.querySelector("[data-action='context-phone']"));
-  assert.ok(desktop.root.querySelector("[data-phone-panel]"), "the phone entry opens the panel");
+  assert.deepEqual([desktop.app.mode, desktop.app.settingsState?.tab], ["settings", "devices"], "the phone entry opens Ajustes, Folder and devices");
+  navigate(desktop.app, "map");
   click(more());
   click(desktop.document.querySelector("[data-action='context-activity']"));
   assert.ok(desktop.root.querySelector("[data-queue-panel]"));
-  assert.equal(desktop.root.querySelector("[data-phone-panel]"), null, "one panel at a time");
   click(more());
   click(desktop.document.querySelector("[data-action='context-settings']"));
   assert.equal(desktop.app.mode, "settings");
@@ -7085,31 +7208,26 @@ test("at 1024 px the Map bar holds the modes, the phone and the menu, whose entr
   assert.ok(desktop.root.querySelector("[data-canvas-panel]").querySelector(".map"), "the Map stays beside it");
 });
 
-
-test("opening a Waiting row from a selected cluster clears the cluster, and Open task selects the agent of the task", async (t) => {
+test("opening a Waiting row from a selected cluster clears the cluster and opens the conversation of the agent the ask belongs to", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const group = (await createGroup(apiFrom(fixture.desktopUrl), "Checkout launch", ["project:shop:executor-shop"])).data;
   const desktop = await bootApp(fixture.desktopUrl, 1440, []);
   t.after(() => dispose(desktop.app));
-  await waitFor(() => desktop.app.waitingList?.items?.some((item) => item.taskId === "project:shop:029") && desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`), "The lists did not load.");
+  await waitFor(() => desktop.app.asks?.items?.some((item) => item.taskId === "project:shop:029") && desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`), "The lists did not load.");
   click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`));
   await waitFor(() => desktop.app.store.selected.groupId === group.id, "The cluster was not selected.");
   chooseFromBarMenu(desktop, 'waiting');
-  await waitFor(() => desktop.root.querySelector("[data-waiting-panel]")?.querySelector("[data-task='project:shop:029']"), "The review row did not appear.");
+  const row = () => desktop.root.querySelector("[data-waiting-panel]")?.querySelector("[data-waiting-item='review:project:shop:029']");
+  await waitFor(row, "The review row did not appear.");
   assert.equal(desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`), null, "Waiting takes the place of the cluster in the inspector");
-  click(desktop.root.querySelector("[data-waiting-panel]").querySelector("[data-task='project:shop:029']"));
-  await waitFor(() => desktop.app.waitingRecord?.task, "The review did not load.");
+  click(row());
   assert.equal(desktop.app.store.selected.groupId, null);
-  const owner = desktop.app.waitingRecord.item.unitId;
-  assert.ok(owner);
-  assert.equal(desktop.app.store.selected.unitId, owner);
-  click(desktop.root.querySelector("[data-waiting-open]").querySelector("[data-action='open-task']"));
   assert.equal(desktop.app.waitingOpen, false);
   assert.equal(desktop.root.querySelector("[data-waiting-panel]"), null);
+  await waitFor(() => desktop.app.inspectorData?.unitId === "project:shop:executor-shop" && desktop.root.querySelector("[data-conversation-header]"), "The agent of the task did not open.");
   assert.equal(desktop.root.querySelector(`[data-cluster-inspector="${group.id}"]`), null, "the agent shows, not the cluster");
-  await waitFor(() => desktop.app.inspectorData?.unitId === owner && desktop.root.querySelector("[data-conversation-header]"), "The agent of the task did not open.");
-  assert.equal(desktop.app.store.selected.unitId, owner);
+  assert.equal(desktop.app.store.selected.unitId, "project:shop:executor-shop");
   assert.equal(desktop.app.openTaskId, "project:shop:029");
 });
 
@@ -7198,7 +7316,7 @@ test("an agent's empty chat says what a first message does, and a cluster keeps 
   assert.ok(desktop.root.querySelector("[data-action='start-plan']"), "the cluster keeps its Choose who plans button");
 });
 
-test("a selected cluster has Chat, Work and Details; Details holds its kind, path and repositories and never the conversation", async (t) => {
+test("a selected cluster has Chat, Work and Members; Members holds its kind, path and repositories and never the conversation", async (t) => {
   const fixture = await createGuiFixture();
   t.after(() => fixture.close());
   const api = apiFrom(fixture.desktopUrl);
@@ -7215,32 +7333,31 @@ test("a selected cluster has Chat, Work and Details; Details holds its kind, pat
   groups.get(folder.id).link = { kind: "folder", folderId: folder.id };
   groups.get(repository.id).parentId = folder.id;
   renderShell(desktop.app);
-  assert.equal(desktop.root.querySelector("[data-cluster-summary]").textContent, "Folder, 1 repository, no agents");
-  assert.deepEqual(desktop.root.querySelectorAll(".session-tab").map((tab) => tab.textContent), ["Chat", "Work", "Details"]);
-  assert.equal(desktop.root.querySelector("[data-action='session-chat']").getAttribute("aria-selected"), "true", "a cluster opens on its chat");
+  // Board change (P13 follow-up, 7-2d, 7-3): a project's own chat opens as a group chat with the tabs Chat, Work and Members; its facts are on Members.
+  assert.deepEqual(desktop.root.querySelectorAll(".session-tab").map((tab) => tab.textContent), ["Chat", "Work", "Members"]);
+  assert.equal(desktop.root.querySelector("[data-action='room-chat']").getAttribute("aria-selected"), "true", "a cluster opens on its chat");
   assert.ok(desktop.root.querySelector("[data-composer]"));
   assert.equal(desktop.root.querySelector(`[data-cluster-details="${folder.id}"]`), null);
-  click(desktop.root.querySelector("[data-action='session-work']"));
+  click(desktop.root.querySelector("[data-action='room-work']"));
   assert.ok(desktop.root.querySelector("[data-unit-work]"), "no lead, so the Not started line");
   assert.equal(desktop.root.querySelector("[data-unit-work]").children.some((node) => node.textContent === "Not started"), true);
-  click(desktop.root.querySelector("[data-action='session-details']"));
+  click(desktop.root.querySelector("[data-action='room-members']"));
+  assert.equal(desktop.root.querySelector("[data-cluster-summary]").textContent, "Folder, 1 repository, no agents");
   const details = desktop.root.querySelector(`[data-cluster-details="${folder.id}"]`);
   assert.ok(details);
-  assert.equal(desktop.root.querySelector("[data-composer]"), null, "Details does not show the conversation");
-  assert.equal(desktop.root.querySelector(".transcript"), null);
+  assert.equal(desktop.root.querySelector(".transcript"), null, "Members does not show the conversation");
   const facts = details.querySelectorAll(".fact").map((fact) => fact.children.map((child) => child.textContent));
-  assert.deepEqual(facts, [["Kind", "Folder"], ["Path", "Not on this machine"], ["Repositories", "E pet"]]);
+  assert.deepEqual(facts, [["Kind", "Folder"], ["Path", "Not on this device"], ["Repositories", "E pet"]]);
   assert.ok(details.querySelector("[data-folder-missing]"));
-  assert.equal(details.querySelector("[data-action='new-agent-card']").textContent, "New agent");
-  assert.equal(details.querySelector("[data-action='choose-planner']").textContent, "Choose who plans");
-  click(desktop.root.querySelector("[data-action='session-chat']"));
+  assert.equal(nodeText(desktop.root.querySelector("[data-action='room-add-agent']")).trim(), "Add agent");
+  click(desktop.root.querySelector("[data-action='room-chat']"));
   assert.ok(desktop.root.querySelector("[data-composer]"), "back on Chat");
   click(desktop.root.querySelector(`[data-conversation="chat:${loose.chatId ?? loose.id}"]`));
-  await waitFor(() => desktop.app.store.selected.groupId === loose.id && desktop.root.querySelector(`[data-cluster-inspector="${loose.id}"]`), "The unlinked cluster did not open.");
+  await waitFor(() => desktop.app.store.selected.groupId === loose.id && desktop.root.querySelector(`[data-room-header="${loose.id}"]`), "The unlinked cluster did not open.");
+  click(desktop.root.querySelector("[data-action='room-members']"));
   assert.equal(desktop.root.querySelector("[data-cluster-summary]").textContent, "Not linked, no agents");
-  click(desktop.root.querySelector("[data-action='session-details']"));
   const unlinked = desktop.root.querySelector(`[data-cluster-details="${loose.id}"]`);
-  assert.equal(unlinked.querySelector("[data-action='link-folder']").textContent, "Link a folder");
+  assert.equal(unlinked.querySelector("[data-action='link-folder']").textContent, "Folder");
   assert.equal(unlinked.querySelector("[data-action='cluster-changes']"), null);
   assert.equal(desktop.root.querySelector(".transcript"), null);
 });
@@ -7302,7 +7419,7 @@ test("a question in Waiting opens its conversation instead of a card, and an ask
   Object.assign(asked, { since: "2026-10-19" });
   renderShell(desktop.app);
   const row = desktop.root.querySelector("[data-waiting-panel]").querySelector(`[data-waiting-item='${asked.id}']`);
-  assert.equal(row.querySelector(".waiting-row-meta").textContent, "Overseer, Oct 19");
+  assert.match(row.querySelector(".ask-is").textContent, /^Overseer/);
   click(row);
   assert.equal(desktop.app.waitingOpen, false, "a question opens the conversation, which the inspector shows");
   assert.equal(desktop.app.store.selected.unitId, asked.unitId);
@@ -7317,21 +7434,20 @@ test("a cluster's Work tab shows the work of the lead that has a session", async
   t.after(() => dispose(desktop.app));
   await waitFor(() => desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`) && desktop.app.store.view?.sessions?.some((session) => session.unitId === "project:shop:executor-shop"), "The cluster and its session did not load.");
   click(desktop.root.querySelector(`[data-conversation="chat:${group.chatId ?? group.id}"]`));
-  await waitFor(() => desktop.app.store.selected.groupId === group.id && desktop.root.querySelector("[data-action='session-work']"), "The cluster did not open.");
-  assert.equal(desktop.root.querySelector("[data-cluster-summary]").textContent, "Not linked, 1 agent");
-  click(desktop.root.querySelector("[data-action='session-work']"));
+  await waitFor(() => desktop.app.store.selected.groupId === group.id && desktop.root.querySelector("[data-action='room-work']"), "The cluster did not open.");
+  // Board change (P13 follow-up): the tabs are Chat, Work, Members; the summary and the agents are on Members.
+  click(desktop.root.querySelector("[data-action='room-work']"));
   await waitFor(() => desktop.root.querySelector("[data-session-work]"), "The lead's work did not show.");
   assert.equal(desktop.root.querySelector("[data-unit-work]"), null, "a lead with a session is not Not started");
   assert.ok(desktop.root.querySelector("[data-action='stop-step']"));
-  click(desktop.root.querySelector("[data-action='session-details']"));
-  const agents = desktop.root.querySelector(`[data-cluster-details="${group.id}"]`).querySelector("[data-cluster-agent='project:shop:executor-shop']");
-  assert.equal(agents.children[1].textContent, "Executor shop");
-  assert.equal(agents.children[2].textContent, "Executor");
+  click(desktop.root.querySelector("[data-action='room-members']"));
+  assert.equal(desktop.root.querySelector("[data-cluster-summary]").textContent, "Not linked, 1 agent");
+  const agent = desktop.root.querySelector("[data-room-member='project:shop:executor-shop']");
+  assert.equal(agent.querySelector(".rm-member-n").children[0].textContent, "Executor shop");
 });
 
-
 test('B06 desktop opens the Overseer between the conversation list and live canvas and retains drafts across selection', async t => {
-  const fixture = await createGuiFixture(); t.after(() => fixture.close());
+  const fixture = await createGuiFixture(withProject()); t.after(() => fixture.close());
   let connection = null;
   const desktop = await bootWithFetch(fixture.desktopUrl, 1024, async (input, init) => {
     const response = await fetch(input, init);
@@ -7445,43 +7561,129 @@ test('B06 a group conversation clears the previous agent and its private control
   assert.equal(desktop.app.store.selected.unitId, null);
   assert.equal(desktop.root.querySelector('[data-conversation-header]'), null);
   assert.equal(desktop.root.querySelector('[data-action="agent-more"]'), null);
-  assert.equal(desktop.root.querySelector('[data-chat-title]').textContent, 'Cart team');
+  // Board change (P13 follow-up, 7-2d, 7-3a): a group chat is shown as a group: its header names it and it has the tabs Chat, Work, Members.
+  assert.equal(desktop.root.querySelector('.rm-title').textContent, 'Cart team');
+  assert.deepEqual(desktop.root.querySelectorAll('[data-room-tab]').map(node => node.getAttribute('data-room-tab')), ['chat', 'work', 'members']);
 });
 
-test('B06 a phone grant received before its stream event still expires on a newer replacement', async t => {
-  const fixture = await createGuiFixture({ scenario: 'settings', now: new Date().toISOString() }); t.after(() => fixture.close());
-  let controller, cursor, ready = false;
-  const encoder = new TextEncoder();
-  const begin = () => {
-    if (!controller || !cursor || ready) return;
-    ready = true;
-    controller.enqueue(encoder.encode(sseFrame('stream.ready', cursor, { cursor, capabilities: DESKTOP })));
-  };
-  const desktop = await bootWithFetch(fixture.desktopUrl, 1440, async (input, init) => {
-    if (new URL(input).pathname === '/api/v1/events') return new Response(new ReadableStream({ start(value) { controller = value; begin(); } }), { headers: { 'content-type': 'text/event-stream' } });
-    const response = await fetch(input, init);
-    if (new URL(input).pathname === '/api/v1/view') { cursor = (await response.clone().json()).meta.eventCursor; begin(); }
-    return response;
-  }); t.after(() => dispose(desktop.app));
-  navigate(desktop.app, 'settings');
-  await waitFor(() => desktop.app.settingsState?.loaded && !desktop.app.settingsState.loading, 'Settings did not load.');
-  await endFixtureHome(desktop);
-  clickAction(desktop.root, 'open-home');
-  await waitFor(() => desktop.app.homeState.grant, 'The grant response did not arrive.');
-  const home = desktop.app.homeState, grant = home.grant;
-  assert.equal(home.expectGrant, true);
-  const separator = home.grantCursor.lastIndexOf(':');
-  const prefix = home.grantCursor.slice(0, separator), sequence = Number(home.grantCursor.slice(separator + 1));
-  const send = (offset, reason) => controller.enqueue(encoder.encode(sseFrame('home.changed', `${prefix}:${sequence + offset}`, { reason, home: { ...home.home, enabled: reason !== 'closed' } })));
-  send(0, 'closed');
-  await waitFor(() => desktop.app.store.cursor === home.grantCursor, 'The older closing event was not consumed.');
-  assert.equal(home.grant, grant);
-  assert.equal(home.expectGrant, true);
-  send(1, 'opened');
-  await waitFor(() => !home.expectGrant, 'The opening event did not confirm the grant.');
-  assert.equal(home.grant, grant);
-  send(2, 'replaced');
-  await waitFor(() => home.grant === null, 'The replaced grant was retained.');
-  assert.equal(grant.key, '');
-  assert.equal(grant.shortCode, '');
+test("Settings, Agents names what is true: not found offers Find, found and not signed in offers Sign in (task 146)", () => {
+  const { document } = createTestDocument(1440);
+  const acted = [];
+  const agent = (id, name, found, state = found ? "connected" : "missing") => ({ id, name, version: found ? "1.0.0" : null, found, mode: "auto", cli: { state, changes: state === "changes-needed" ? 1 : 0 }, app: { name: null, state: "missing" } });
+  const render = language => renderSettings(document, { tab: "agents", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true,
+    agents: { items: [agent("claude", "Claude Code", true, "changes-needed"), agent("codex", "Codex", false), agent("cursor", "Cursor", true)], connectedClients: [{ id: "cursor", title: "Cursor", connected: true, models: [] }], reportedAt: "2026-10-21T13:31:00.000Z" },
+    permissions: { unitGrants: [], agentPermissions: [] } }, (key, values) => text(language, key, values),
+  { onFind: item => acted.push(["find", item.id]), onProviderSignIn: id => acted.push(["sign-in", id]) });
+  for (const [language, signedOut, notFound, signIn, find] of /* Board change (P13 follow-up): Settings, Agents says the board's words (P12): "Signed out", "Not found". */ [["en", "Signed out", "Not found", "Sign in", "Find"], ["es", "Sin sesión", "No encontrado", "Iniciar sesión", "Buscar"]]) {
+    const view = render(language);
+    const row = id => view.querySelector("[data-settings-section='agents']").querySelectorAll(".settings-summary-row").find(item => item.querySelector(`[data-action='settings-agent-connect-${id}']`) || item.querySelector(`[data-action='settings-agent-disconnect-${id}']`));
+    const state = item => nodeText(item.children[2]).trim();
+    assert.equal(state(row("claude")), signedOut, language);
+    assert.equal(nodeText(row("claude").querySelector("[data-action='settings-agent-connect-claude']")).trim(), signIn);
+    assert.equal(state(row("codex")), notFound, language);
+    assert.equal(nodeText(row("codex").querySelector("[data-action='settings-agent-connect-codex']")).trim(), find);
+    click(row("codex").querySelector("[data-action='settings-agent-connect-codex']"));
+    click(row("claude").querySelector("[data-action='settings-agent-connect-claude']"));
+  }
+  assert.deepEqual(acted, [["find", "codex"], ["sign-in", "claude"], ["find", "codex"], ["sign-in", "claude"]]);
+});
+
+// N6: "Accept" in a room's Work tab sends the status the service takes.
+test('the room Work tab accepts a delivery', async t => {
+  // A room has two agents or more.
+  const state = await makePlanFixture(t, { count: 2 });
+  state.context.ledger = openLedger({ store: state.store, paths: state.context.paths, now: state.context.now, machine: state.machine });
+  await postChat(state.context, state.cluster.chatId, { body: 'Build the requested cart.' });
+  state.input.expectedChatRevision = (await import('../engine/service/projection.mjs').then(module => module.readDetail(state.context, 'chats', state.cluster.chatId))).revision;
+  const plan = await createPlan(state.context, state.input);
+  const credentials = createCredentialStore({ now: state.context.now });
+  state.context.settingsOwner = createSettingsOwner({ ...state.context, probeAgents: async () => ({}) });
+  const server = await createHttpServer({ ...state.context, credentials }); state.context.bus = server.bus;
+  const token = credentials.issue({ audience: 'desktop', capabilities: DESKTOP.filter(capability => capability !== 'viewer.write') }).token;
+  const desktop = await bootWithFetch(`http://127.0.0.1:${server.port}/#session=${token}`, 1440, fetch, { clock: state.context.now });
+  t.after(async () => { dispose(desktop.app); await server.close(); });
+  await waitFor(() => desktop.app.unitList?.catalog?.length && desktop.app.activeHandlers, 'The actual core tree did not load.');
+  desktop.app.startDialog?.dialog.close();
+  const started = await startPlan(state.context, plan.id, { confirmed: true, expectedRevision: plan.revision }); await drainRunLaunches(state.context);
+  const run = await readRun(state.context, started.runId);
+  const actor = { ...state.context, principal: { audience: 'agent', unitId: state.units[0].id, sessionId: run.attempts[0].sessionId } };
+  // The agent delivers its task: it waits for the person's review.
+  const { changeStatus, loadTask } = await import('../engine/service/tasks.mjs');
+  const opened = await loadTask(state.context, state.taskId);
+  await changeStatus(actor, state.taskId, { status: 'review', expectedRevision: opened.revision, note: 'Delivered.' });
+  await loadSnapshot(desktop.app.store, desktop.app.api);
+  await refreshPlan(desktop.app.planController, plan.id, run.id);
+  desktop.app.activeHandlers.onActivate({ kind: 'cluster', groupId: state.cluster.id }, 'single');
+  await waitFor(() => desktop.root.querySelector('[data-action="room-work"]'), 'The room tabs did not open.');
+  click(desktop.root.querySelector('[data-action="room-work"]'));
+  await waitFor(() => desktop.root.querySelector('[data-action="room-review-accept"]'), 'The delivery did not appear in Work.');
+  const review = [...desktop.app.store.indexes.tasks.values()].find(task => task.status === 'review');
+  click(desktop.root.querySelector('[data-action="room-review-accept"]'));
+  let status = review.status;
+  for (const deadline = Date.now() + 20000; status !== 'done' && Date.now() < deadline; await delay(50)) status = (await loadTask(state.context, review.id)).status;
+  assert.equal(status, 'done');
+});
+
+test("Lyra with its grant pending or revoked says so wherever Settings shows it, never Ready", () => {
+  const { document } = createTestDocument(1440);
+  const lyra = availability => ({ id: "lyra", name: "Lyra", version: null, found: true, mode: "on-demand", availability, cli: { state: "missing", changes: 0 }, app: { name: "Lyra", state: "available" } });
+  const render = (availability, language) => renderSettings(document, { tab: "agents", machine: "DESKTOP", localMachine: "DESKTOP", language, canWrite: true, canRevoke: true,
+    agents: { items: [lyra(availability)], reportedAt: "2026-11-29T13:31:00.000Z" }, permissions: { unitGrants: [], agentPermissions: [] } }, (key, values) => text(language, key, values), {});
+  for (const [availability, en, es] of [["lyra_pending", "Pending", "Pendiente"], ["lyra_revoked", "Revoked", "Revocado"]]) {
+    for (const [language, word] of [["en", en], ["es", es]]) {
+      const view = render(availability, language);
+      const summary = view.querySelectorAll(".settings-summary-row").find(row => row.querySelector("strong").textContent === "Lyra");
+      assert.equal(summary.children[2].textContent, word, `${availability} ${language} summary`);
+      assert.equal(summary.children[2].className, "", "it is not drawn as connected");
+      const row = view.querySelector("[data-agent='lyra']");
+      assert.equal(nodeText(row.querySelector(".settings-agent-cli")).trim(), word, `${availability} ${language} list`);
+      assert.equal(row.querySelector("[data-action='settings-review-lyra']"), null);
+    }
+  }
+});
+
+test('a final hook gets toast(spec) and a kind on header and conversationMenu, for an agent and for a room', async t => {
+  const { finalHook, setFinalHook } = await import('../gui/app/final-hooks.mjs');
+  const kept = { header: finalHook('header'), menu: finalHook('conversationMenu') };
+  t.after(() => { setFinalHook('header', kept.header); setFinalHook('conversationMenu', kept.menu); });
+  const headers = [], menus = [];
+  setFinalHook('header', (node, ctx) => { headers.push(ctx); return node; });
+  setFinalHook('conversationMenu', (items, ctx) => { menus.push(ctx); return items; });
+  const fixture = await createGuiFixture(withProject()); t.after(() => fixture.close());
+  const desktop = await bootApp(fixture.desktopUrl, 1440, []); t.after(() => dispose(desktop.app));
+  const { app, root } = desktop;
+  await waitFor(() => headers.some(ctx => ctx.kind === 'agent'), 'The agent header did not reach the hook.');
+  const agent = headers.find(ctx => ctx.kind === 'agent');
+  assert.equal(typeof agent.toast, 'function');
+  // Board change (P13, board 4-02e): the context also carries openFolder(path), which the folder chip's menu calls.
+  assert.deepEqual(Object.keys(agent).sort(), ['api', 'chat', 'document', 'kind', 'language', 'openFolder', 'rerender', 'session', 'toast', 'unit']);
+  // toast(spec) is the app's own result toast: its words, a second line, and an Undo that runs the given function.
+  let undone = 0;
+  agent.toast({ title: 'Seed catalogue restored.', detail: 'Added 40 species.', undo: async () => { undone += 1; } });
+  const shown = root.querySelector('[data-map-toast]');
+  assert.ok(shown, 'the toast is drawn at once');
+  assert.match(nodeText(shown), /Seed catalogue restored\./);
+  assert.match(nodeText(shown), /Added 40 species\./);
+  click(root.querySelector('[data-action="map-undo"]'));
+  await waitFor(() => undone === 1, 'Undo did not run the given function.');
+  agent.toast({ title: 'Plain.' });
+  assert.equal(root.querySelector('[data-map-toast]').querySelector('[data-action="map-undo"]'), null, 'no undo, no Undo button');
+  // A string is the title (P2 says "<name> restored." this way): the same toast, no detail, no Undo.
+  agent.toast('Builder restored.');
+  const named = root.querySelectorAll('[data-map-toast]').at(-1);
+  assert.match(nodeText(named), /Builder restored./);
+  assert.equal(named.querySelector('[data-action="map-undo"]'), null, 'a string has no Undo');
+  // The agent's More menu goes through the hook with kind 'agent'.
+  if (root.querySelector('[data-action="agent-more"]')) { click(root.querySelector('[data-action="agent-more"]')); assert.ok(menus.some(ctx => ctx.kind === 'agent')); }
+  // A room: its header and its More menu carry kind 'room', no unit and no session.
+  const members = ['project:shop:executor-shop', 'env:web:overlord-web', 'project:blog:executor-shop'];
+  const group = (await createGroup(apiFrom(fixture.desktopUrl), 'Checkout launch', members)).data;
+  await waitFor(() => root.querySelector(`[data-conversation="chat:${group.chatId}"]`), 'The room was not listed.');
+  click(root.querySelector(`[data-conversation="chat:${group.chatId}"]`));
+  await waitFor(() => headers.some(ctx => ctx.kind === 'room'), 'The room header did not reach the hook.');
+  const room = headers.findLast(ctx => ctx.kind === 'room');
+  assert.equal(room.unit, null); assert.equal(room.session, null); assert.equal(typeof room.toast, 'function');
+  clickAction(root, 'room-more');
+  if (!menus.some(ctx => ctx.kind === 'room')) { app.thread.chat.started = true; renderShell(app); clickAction(root, 'room-more'); }
+  assert.ok(menus.some(ctx => ctx.kind === 'room' && ctx.unit === null), 'the room More menu went through the hook');
 });

@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { isTemporaryName } from './sync/pack.mjs';
@@ -47,4 +48,31 @@ export async function syncProgress({ localDirectory, estimate = null }) {
   if (everything === 0) return { phase: 'preparing', done: 0, total: estimate };
   if (published > 0 || estimate !== null && everything >= estimate) return { phase: 'publishing', done: published, total: everything };
   return { phase: 'staging', done: everything, total: estimate === null ? null : Math.max(estimate, everything) };
+}
+
+// Files of a folder that Windows reports as not fully on this computer: the content is in the cloud (OneDrive or any other tool that keeps
+// files online only). attrib.exe, which the engine already runs for the folder icon, lists the attributes of every file of a folder; the
+// Offline flag "O" is what marks such a file. Returns { total, online, files }: every file of the folder, how many are online only and
+// their paths. Windows only; the setup session takes any function of the same shape (the tests pass a stand-in).
+export function windowsCloudFiles({ directory, env = process.env }) {
+  const program = path.join(env.SystemRoot ?? env.windir ?? 'C:\\Windows', 'System32', 'attrib.exe');
+  return new Promise((resolve, reject) => {
+    execFile(program, ['/s', path.join(directory, '*')], { windowsHide: true, timeout: 30000, maxBuffer: 256 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
+      if (error) return reject(error);
+      resolve(parseAttrib(stdout));
+    });
+  });
+}
+
+// One line per file: the attribute letters, then the full path (which begins at a drive letter or a share).
+export function parseAttrib(output) {
+  let total = 0;
+  const files = [];
+  for (const line of String(output).split(/\r?\n/)) {
+    const start = line.search(/[A-Za-z]:[\\/]|\\\\/);
+    if (start < 0) continue;
+    total += 1;
+    if (line.slice(0, start).trim().split(/\s+/).includes('O')) files.push(line.slice(start).trim());
+  }
+  return { total, online: files.length, files };
 }

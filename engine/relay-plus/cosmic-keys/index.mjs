@@ -1,5 +1,5 @@
 // Adapted from @txmska/cosmic 0.1.0; retain its shared-store wire format and lock protocol.
-import * as fs from "node:fs/promises";
+import { readDurableFile } from "../../relan/durable-files.mjs";
 import { CosmicError, withLock, writeAtomic } from "./files.mjs";
 import { keysFile } from "./paths.mjs";
 import { assertSupported, seal, unseal } from "./dpapi.mjs";
@@ -57,12 +57,8 @@ function entryTexts(text) {
 }
 
 async function current(file) {
-  let bytes;
-  try { bytes = await fs.readFile(file); }
-  catch (error) {
-    if ((error).code === "ENOENT") return { store: { version: 1, accounts: {} }, entries: new Map() };
-    throw error;
-  }
+  const bytes = await readDurableFile(file);
+  if (bytes === null) return { store: { version: 1, accounts: {} }, entries: new Map() };
   let value, text;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);

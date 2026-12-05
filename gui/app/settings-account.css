@@ -1,0 +1,65 @@
+.relay-account-group { min-width: 0; display: grid; gap: 8px; }
+.settings-panel .relay-account-heading { margin: 0; color: var(--text); font-size: 14px; line-height: 20px; }
+.relay-account-card > * + * { border-top: 1px solid var(--line); }
+.relay-account-row {
+  display: grid; align-items: center; gap: 16px; min-height: 64px; padding: 12px 16px;
+  grid-template-columns: 34px minmax(0, 1fr) var(--settings-status-width, 156px) var(--settings-action-width, 140px);
+}
+.relay-account-identity { display: grid; min-width: 0; gap: 4px; }
+.relay-account-identity > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relay-account-identity > span { white-space: normal; overflow-wrap: anywhere; }
+.relay-account-identity strong { font-size: 14px; color: var(--text); line-height: 18px; }
+.relay-account-identity span, .relay-account-usage { font-size: 12.5px; color: var(--body); line-height: 17px; }
+.relay-account-status { grid-column: 3; display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--body); white-space: nowrap; }
+.relay-account-status i { display: block; width: 8px; height: 8px; flex: none; border-radius: 100%; background: var(--working); }
+.relay-account-status[data-mark="idle"] i { border: 1px solid var(--idle); background: transparent; }
+.relay-account-status[data-mark="waiting"] i { border: 2px solid var(--waiting); background: transparent; }
+.relay-account-status[data-mark="failed"] i { background: var(--error); }
+.relay-account-actions { grid-column: 4; display: flex; min-width: 0; justify-content: flex-end; }
+.relay-account-row:has(.relay-account-status:empty) .relay-account-identity { grid-column: 2 / 4; }
+.relay-account-row:has(.relay-account-actions:empty):has(.relay-account-status:empty) .relay-account-identity { grid-column: 2 / -1; }
+.relay-account-status:empty, .relay-account-actions:empty { display: none; }
+.relay-account-usage { display: grid; width: 100%; gap: 8px; }
+.relay-account-usage progress { appearance: none; width: 100%; height: 8px; border: 0; border-radius: 4px; overflow: hidden; }
+.relay-account-usage progress::-webkit-progress-bar { background: var(--panel); }
+.relay-account-usage progress::-webkit-progress-value { background: var(--accent); }
+.relay-account-card[data-relay-state="error"] .relay-account-icon { background: var(--error-soft); color: var(--error); }
+.relay-account-row[data-relay-row="alert"] .relay-account-icon,
+.relay-account-card[data-relay-state="offline"] .relay-account-row:last-child .relay-account-icon { background: var(--waiting-soft); color: var(--waiting); }
+.relay-account-body { display: grid; gap: 16px; padding: 16px 16px 16px 64px; color: var(--body); font-size: 13px; line-height: 19px; }
+.relay-account-body > .btn, .relay-account-form > .btn { justify-self: start; }
+.relay-account-body p { margin: 0; color: var(--body); font-size: 13px; line-height: 19px; }
+.relay-account-body p.relay-account-mute { color: var(--mute); font-size: 12.5px; line-height: 17px; }
+.relay-account-body .relay-account-wait { display: flex; align-items: center; gap: 8px; }
+.relay-account-wait .icon { width: 16px; height: 16px; color: var(--working); }
+.relay-account-url, .relay-account-code { width: fit-content; max-width: 100%; overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line2); border-radius: 10px; padding: 8px 12px; color: var(--text); font-family: var(--mono); }
+.relay-account-code { font-size: 22px; font-weight: 700; line-height: 28px; letter-spacing: .08em; padding: 12px 16px; }
+.relay-account-choices, .relay-account-password { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.relay-account-card button { cursor: pointer; }
+.relay-account-card button:disabled { cursor: default; }
+.relay-account-card .relay-choice { min-height: 36px; padding: 0 16px; border: 1px solid var(--line2); border-radius: 999px; color: var(--body); font: inherit; font-weight: 700; background: transparent; }
+.relay-account-card .relay-choice.selected { background: var(--card2); border-color: var(--accent); color: var(--text); }
+.relay-account-form { display: grid; gap: 8px; }
+.relay-account-form > label { font-size: 12.5px; font-weight: 600; color: var(--body); }
+.relay-account-password > input { flex: 0 1 330px; min-width: 0; height: 40px; padding: 0 12px; border: 1px solid var(--accent); border-radius: 12px; background: var(--panel); color: var(--text); font-size: 18px; letter-spacing: .2em; }
+.relay-account-link { justify-self: start; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+.relay-account-link > .icon { width: 16px; height: 16px; margin-inline-start: 4px; vertical-align: middle; }
+.relay-account-back { padding: 0 12px; border: 0; background: transparent; color: var(--body); font: inherit; font-weight: 600; }
+.relay-account-policies { display: grid; border: 1px solid var(--line); border-radius: 12px; }
+.relay-account-policy { min-height: 40px; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 700; }
+.relay-account-policy + .relay-account-policy { border-top: 1px solid var(--line); }
+.relay-account-policy .icon { width: 16px; height: 16px; }
+.relay-account-words { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.relay-account-words label { display: flex; align-items: center; gap: 8px; min-width: 0; height: 36px; padding: 0 8px; border: 1px solid var(--line2); border-radius: 10px; background: var(--panel); font-size: 12px; color: var(--mute); }
+.relay-account-words label:focus-within { border-color: var(--accent); }
+.settings-panel .relay-account-words input[type="password"] { flex: 1; min-inline-size: 0; min-block-size: 0; padding: 0; background: transparent; color: var(--text); border: 0; border-radius: 0; outline: none; font-size: 13px; }
+.relay-account-notice { padding: 8px 16px; color: var(--error); }
+@media (max-width: 580px) {
+  .relay-account-body { padding: 12px; }
+  .relay-account-row { gap: 8px; grid-template-columns: 24px minmax(0, 1fr) auto; }
+  .relay-account-identity { grid-column: 2; }
+  .relay-account-status { grid-row: 2; grid-column: 2; }
+  .relay-account-actions { grid-row: 1 / 3; grid-column: 3; }
+  .relay-account-row:has(.relay-account-status:empty) .relay-account-identity { grid-column: 2; }
+  .relay-account-words { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}

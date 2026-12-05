@@ -613,3 +613,44 @@ export function canvasRoutePoint(route, fraction) {
     + 3 * u * t ** 2 * values[axis + 4] + t ** 3 * values[axis + 6]);
   return [values[0] + (values[2] - values[0]) * t, values[1] + (values[3] - values[1]) * t];
 }
+
+// ---- Free canvas gestures (B10). Everything here is pure: world and screen points in, world and screen points out.
+export const CANVAS_ZOOM = Object.freeze({ min: 0.4, max: 2 });
+export const CANVAS_LIMIT = 100000;
+export const clampCanvasZoom = (zoom) => Math.min(CANVAS_ZOOM.max, Math.max(CANVAS_ZOOM.min, zoom));
+export const clampCanvasCoordinate = (value) => Math.min(CANVAS_LIMIT, Math.max(-CANVAS_LIMIT, value));
+
+// The view that has `zoom`, with the world point under `client` still under it.
+export function canvasZoomAt(view, rect, client, zoom) {
+  const next = clampCanvasZoom(zoom);
+  const world = toWorld({ x: client.x, y: client.y }, rect, view);
+  return { x: client.x - rect.left - world.x * next, y: client.y - rect.top - world.y * next, zoom: next };
+}
+
+// The view that shows every box with `margin` around it: never closer than 115% (what the Map always allowed a small graph), never farther than the smallest zoom.
+export function canvasFitView(boxes, rect, { margin = 48, max = 1.15 } = {}) {
+  if (!boxes.length) return { x: 0, y: 0, zoom: 1 };
+  const x1 = Math.min(...boxes.map(box => box.x)), y1 = Math.min(...boxes.map(box => box.y));
+  const x2 = Math.max(...boxes.map(box => box.x + box.w)), y2 = Math.max(...boxes.map(box => box.y + box.h));
+  const width = Math.max(1, x2 - x1), height = Math.max(1, y2 - y1);
+  const zoom = clampCanvasZoom(Math.min(max, (rect.width - margin * 2) / width, (rect.height - margin * 2) / height));
+  return { x: (rect.width - width * zoom) / 2 - x1 * zoom, y: (rect.height - height * zoom) / 2 - y1 * zoom, zoom };
+}
+
+export const boxesTouch = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+// The four rings of a card, on the middle of each side.
+export function ringPoints(box) {
+  return { R: { x: box.x + box.w, y: box.y + box.h / 2 }, L: { x: box.x, y: box.y + box.h / 2 },
+    T: { x: box.x + box.w / 2, y: box.y }, B: { x: box.x + box.w / 2, y: box.y + box.h } };
+}
+
+// The ring under a world point, or null. The slop is in screen pixels, so a ring is as easy to grab at every zoom.
+export function hitRing(point, box, zoom, slop = 11) {
+  let found = null, best = Infinity;
+  for (const [side, center] of Object.entries(ringPoints(box))) {
+    const distance = Math.hypot(point.x - center.x, point.y - center.y) * zoom;
+    if (distance <= slop && distance < best) { best = distance; found = side; }
+  }
+  return found;
+}

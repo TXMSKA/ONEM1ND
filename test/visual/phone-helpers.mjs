@@ -1,7 +1,8 @@
 // Preparation and steps shared by the phone captures (row 7 of the T064 list). The phone reaches the actual core
-// through its home listener on the LAN address, exactly as a phone does; a person types the six-character code there.
-// Pairing credentials (code, key, token) never leave memory: nothing here prints or stores them.
+// through its home listener on the LAN address, exactly as a phone does, asks to connect, and is let in once the person
+// approves it on the computer beside the same code (B21e). Its access never leaves memory: nothing here prints or stores it.
 import { mkdir, writeFile } from 'node:fs/promises';
+import { answerPhone, openPairing as openPhonePairing, phoneRequests } from '../../engine/service/devices.mjs';
 import path from 'node:path';
 import { acceptRepositories, agentCredential, choice, createAgent, createCluster, createOverseer, post } from './seed.mjs';
 import { openHome } from './settings-helpers.mjs';
@@ -13,34 +14,31 @@ export async function presentLikeViewer(ctx) {
   await ctx.world.call('PATCH', '/settings', { language: ctx.language, look: ctx.look, expectedRevision: settings.revision }, { key: ctx.world.key() });
 }
 
-// Open home access (the person's earlier Open on the phone) and keep the grant in memory for the phone steps.
+// Open home access in the core (what Add a phone does) and keep the grant in memory for the phone steps.
 export async function openPhoneAccess(ctx, options = {}) {
   ctx.home = await openHome(ctx.world, options);
   return ctx.home;
 }
 
-// Open the LAN shell without a credential, as a phone does after the QR is not used.
-export async function openPairing(ctx) {
-  await ctx.page.navigate(`${ctx.home.origin}/`);
-  await ctx.visible('[data-phone-state="pair"] [data-home-code]', { timeout: 30000 });
+// The phone opens the address Add a phone shows and asks to connect; it waits with the code the computer shows. Returns the request
+// as the computer sees it.
+export async function askInPage(ctx) {
+  const home = ctx.world.core.http.home;
+  openPhonePairing(home);
+  await ctx.page.navigate(`${ctx.home.origin}/phone`);
+  await ctx.visible('[data-phone-pairing="waiting"] [data-verification]', { timeout: 30000 });
+  const [asked] = phoneRequests(home);
+  return asked;
 }
 
-// Type six characters into the code field the way a person does, then press Continue.
-export async function typeCode(ctx, code, { submit = true } = {}) {
-  await ctx.page.fill('[data-home-code]', code);
-  if (submit) {
-    await ctx.page.waitFor(() => !document.querySelector('.phone-code-form button[type="submit"]').disabled, { message: 'the code to be complete' });
-    await ctx.page.click('.phone-code-form button[type="submit"]');
-  }
+// The person answers the phone's request on the computer, beside the same code.
+export function answerInPage(ctx, asked, decision) {
+  return answerPhone(ctx.world.core.http.home, { id: asked.id, decision, binding: asked.binding });
 }
 
-// A six-character code that is not the grant's (the alphabet leaves out 0, 1, I and O).
-export const wrongCode = ctx => ctx.home.grant.shortCode === 'AAAAAA' ? 'BBBBBB' : 'AAAAAA';
-
-// Pair with the right code and wait until the signed-in shell shows.
-export async function pairWithCode(ctx) {
-  await openPairing(ctx);
-  await typeCode(ctx, ctx.home.grant.shortCode);
+// Ask, be approved, and wait until the signed-in shell shows.
+export async function pairPhoneInPage(ctx) {
+  await answerInPage(ctx, await askInPage(ctx), 'approve');
   await ctx.visible('.phone-nav', { timeout: 30000 });
 }
 

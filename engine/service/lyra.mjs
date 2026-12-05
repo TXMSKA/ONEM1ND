@@ -1,12 +1,15 @@
+import { readDurableFile } from '../relan/durable-files.mjs';
 import { lstat, open, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CoreError, canonicalJson, isUuid, parseTaskId, parseUnitId } from './identity.mjs';
 import { assertNoLinks } from './paths.mjs';
-import { createAppTokenStore, protectLocalFile, verifyLocalPermissions } from './security.mjs';
+import { createAppTokenStore, verifyOtherAppRecord, verifyOtherAppSecret } from './security.mjs';
 import { atomicWrite, commitTransaction, readBytes, revisionOf } from './store.mjs';
 import { contextBootstrap } from './chats.mjs';
+import { projectInstructions } from './launch-instructions.mjs';
+import { findBinary } from '../discovery.mjs';
 
 const APP = Object.freeze({ id: 'hivem1nd', name: 'ONEM1ND', kind: 'app' }); // Compatibility: Lyra app identity preserves existing registrations, tokens and grants.
 const MODES = ['fast', 'normal', 'thinking'];
@@ -22,9 +25,10 @@ function lyraHome(options) {
   return path.join(root, 'Cosmic', 'apps', 'Lyra');
 }
 
-async function privateRead(file, options, maximum) {
+// A file Lyra keeps. `verify` judges who can reach it: its key as a secret, its service record as a record.
+async function privateRead(file, options, maximum, verify) {
   await assertNoLinks(file);
-  await verifyLocalPermissions(file, options);
+  await verify(file, options);
   const handle = await open(file, 'r');
   try {
     const state = await handle.stat();
@@ -71,7 +75,7 @@ async function http(options, record, method, route, auth, body, signal) {
 export async function discoverLyra(options = {}) {
   try {
     const home = lyraHome(options), file = path.join(home, 'run', 'service.json');
-    const source = await privateRead(file, options, 1048576), record = JSON.parse(source);
+    const source = await privateRead(file, options, 1048576, verifyOtherAppRecord), record = JSON.parse(source);
     if (record.version !== 1 || !Number.isSafeInteger(record.pid) || record.pid < 1
       || !Number.isSafeInteger(record.port) || record.port < 1 || record.port > 65535
       || typeof record.serviceVersion !== 'string' || !Number.isFinite(Date.parse(record.startedAt))) return null;
@@ -81,6 +85,23 @@ export async function discoverLyra(options = {}) {
     if (health?.ok !== true || health.serviceVersion !== record.serviceVersion || await readFile(file, 'utf8') !== source) return null;
     return { ...record, home };
   } catch { return null; }
+}
+
+// What Settings > Local shows for Lyra, read and never changed: found when Lyra's service answers, and the state of the permission
+// ONEM1ND holds there. `on`: granted with its models; `pending`: waiting for the person in Lyra, or granted without every scope;
+// `revoked`: taken back; `off`: Lyra is not running or has no model to give. The adapter's own description is the source, so
+// this is the same answer the provider list reads. Lyra that is installed and not running is found (its `lyra` command is on the
+// path, or `options.find` says so): turning it on starts it.
+export async function readLyraLocal(options = {}, adapter = null, context = {}) {
+  const record = await (options.discover ?? discoverLyra)(options);
+  if (!record) {
+    const program = await (options.find ?? (() => findBinary('lyra', options.env ?? process.env)))().catch(() => null);
+    return { found: Boolean(program), state: 'off' };
+  }
+  const described = await Promise.resolve(adapter?.describe?.(context)).catch(() => null);
+  const state = described?.availability === 'granted' ? 'on' : described?.availability === 'lyra_revoked' ? 'revoked'
+    : ['lyra_pending', 'lyra_scopes_required'].includes(described?.availability) ? 'pending' : 'off';
+  return { found: true, state };
 }
 
 function catalogModels(status) {
@@ -116,6 +137,9 @@ function definition(name, en, es, effect, properties, optional = []) {
 }
 
 // C15 / T088 titles and the installed ToolProperty subset, not the MCP union schemas.
+// These ask the person something: the answer is the person's decision, so they need no approval of their own.
+export const LYRA_ASKS = Object.freeze(['ask_person', 'read_request']);
+
 export function lyraToolDefinitions() {
   const position = { type: 'object', properties: { x: { type: 'integer', minimum: -100000, maximum: 100000 }, y: { type: 'integer', minimum: -100000, maximum: 100000 } }, required: ['x', 'y'], additionalProperties: false };
   return [
@@ -126,6 +150,8 @@ export function lyraToolDefinitions() {
       agentChoice: { type: 'object', properties: { client: str(32), model: str(180), effort: str(32), mode: str(32), account: str(80) }, required: ['client', 'model'], additionalProperties: false },
       position, ...request }, ['repositoryId', 'leadId', 'agentChoice', 'position']),
     definition('canvas_group_create', 'Create a canvas group', 'Crear un grupo del lienzo', 'change', { title: str(240), members: list(str(300), 255), position, ...request }, ['position']),
+    definition('team_create', 'Create a team', 'Crear un equipo', 'change', { title: str(240), leader: { type: 'integer', minimum: 0, maximum: 11 },
+      members: list({ type: 'object', properties: { templateId: str(60), name: str(128), client: enumeration(['claude', 'codex', 'cursor', 'lyra']) }, required: ['templateId'], additionalProperties: false }, 12), ...request }, ['leader']),
     definition('plan_confirm_start', 'Confirm plan start', 'Confirmar el inicio del plan', 'change', { ...run, attemptId: uuid, ...request }),
     definition('plan_step', 'Report a step', 'Informar un paso', 'change', { ...run, attemptId: uuid, eventId: str(180), step: enumeration(['tests', 'build', 'edit', 'plan', 'review', 'work']), state: enumeration(['started', 'completed']), ...request }),
     definition('plan_report', 'Report a task', 'Informar una tarea', 'change', { ...run, attemptId: uuid, outcome: enumeration(['delivered', 'failed']), summary: str(8000), ...request }),
@@ -135,9 +161,23 @@ export function lyraToolDefinitions() {
     definition('plan_extend', 'Request more messages', 'Solicitar más mensajes', 'change', { ...run, count: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, reason: str(8000), expectedRevision: revision, ...request }),
     definition('plan_agree', 'Agree more messages', 'Acordar más mensajes', 'change', { ...run, extensionId: uuid, expectedRevision: revision, ...request }),
     definition('plan_propose', 'Propose a plan', 'Proponer un plan', 'change', { clusterId: uuid, title: str(240), branch: str(240),
-      tasks: list({ type: 'object', properties: { title: str(200), body: str(8000) }, required: ['title'], additionalProperties: false }, 50) }, ['branch']),
+      tasks: list({ type: 'object', properties: { title: str(200), body: str(8000), protocols: list(str(80), 64) }, required: ['title'], additionalProperties: false }, 50) }, ['branch']),
     definition('file_read', 'Read a file', 'Leer un archivo', 'read', { path: str(4096), start: { type: 'integer', minimum: 0 }, end: { type: 'integer', minimum: 0 } }),
     definition('file_write', 'Write a file', 'Escribir un archivo', 'change', { path: str(4096), expectedRevision: revision, text: { type: 'string', maxLength: 8000 } }, ['expectedRevision']),
+    // The ask tools (B21b, left from B21a): the local model asks the person in its conversation as every other agent does.
+    // Lyra takes read, change and send; a question put to the person is a send.
+    definition('ask_person', 'Ask the person', 'Preguntar a la persona', 'send', { shape: enumeration(['choose', 'type']), title: str(160), purpose: str(400),
+      options: list({ type: 'object', properties: { label: str(120), detail: str(200) }, required: ['label'], additionalProperties: false }, 8), placeholder: str(120), ...request },
+    ['purpose', 'options', 'placeholder']),
+    definition('read_request', 'Ask to read folders', 'Pedir leer carpetas', 'send', { paths: list(str(4096), 32), purpose: str(400), ...request }),
+    // The hidden browser (decision 12 addition, board 4-08): the local model uses it as every other agent does. A flag is the word yes.
+    definition('browser_open', 'Open an address in the browser', 'Abrir una dirección en el navegador', 'read', { address: str(2048) }),
+    definition('browser_click', 'Click in the browser', 'Hacer clic en el navegador', 'change', { selector: str(500), x: { type: 'integer', minimum: 0, maximum: 4000 }, y: { type: 'integer', minimum: 0, maximum: 4000 } }, ['selector', 'x', 'y']),
+    definition('browser_type', 'Type in the browser', 'Escribir en el navegador', 'change', { text: str(8000), selector: str(500), enter: enumeration(['yes']) }, ['selector', 'enter']),
+    definition('browser_console', 'Read the console of the browser', 'Leer la consola del navegador', 'read', { clear: enumeration(['yes']) }, ['clear']),
+    definition('browser_screenshot', 'Take a screenshot of the browser', 'Capturar la pantalla del navegador', 'read', { caption: str(120) }, ['caption']),
+    definition('ask_status', 'Read an ask', 'Leer una solicitud', 'read', { askId: uuid, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 500 } }, ['offset', 'limit']),
+    definition('read_granted', 'Read a granted file', 'Leer un archivo concedido', 'read', { askId: uuid, path: str(4096), start: { type: 'integer', minimum: 0 }, end: { type: 'integer', minimum: 0 } }, ['start', 'end']),
   ];
 }
 
@@ -155,7 +195,7 @@ function matches(schema, value, emptyArrays = false) {
 export function validateLyraInput(name, input) {
   const tool = lyraToolDefinitions().find(item => item.name === name);
   if (!tool || !matches(tool.inputSchema, input, name === 'canvas_group_create') || Buffer.byteLength(JSON.stringify(input)) > 8192) fail('invalid_body', 422);
-  for (const key of ['runId', 'attemptId', 'extensionId', 'requestId']) if (Object.hasOwn(input, key) && !isUuid(input[key])) fail('invalid_body', 422);
+  for (const key of ['runId', 'attemptId', 'extensionId', 'requestId', 'askId']) if (Object.hasOwn(input, key) && !isUuid(input[key])) fail('invalid_body', 422);
   if (input.messageIds?.some(id => !isUuid(id))) fail('invalid_body', 422);
   if (Object.hasOwn(input, 'clusterId') && !isUuid(input.clusterId)) fail('invalid_body', 422);
   for (const id of input.recipientIds ?? []) parseUnitId(id);
@@ -187,7 +227,7 @@ async function connect(options, tokens, signal) {
   const register = async () => {
     if (!appRegistrations.has(tokens)) {
       const work = Promise.resolve().then(async () => {
-        const key = options.bootstrap ? await options.bootstrap(record) : await privateRead(path.join(record.home, 'secrets', 'bootstrap.key'), options, 43);
+        const key = options.bootstrap ? await options.bootstrap(record) : await privateRead(path.join(record.home, 'secrets', 'bootstrap.key'), options, 43, verifyOtherAppSecret);
         if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(key)) fail('lyra_unavailable');
         const result = await http(options, record, 'POST', '/v1/apps/register', `Bootstrap ${key}`, APP, signal);
         if (result?.app?.id !== APP.id || result.app.kind !== 'app') fail('lyra_unavailable');
@@ -212,12 +252,17 @@ async function connect(options, tokens, signal) {
       return http(options, record, method, route, `Bearer ${token}`, body, operationSignal);
     }
   };
-  const current = await call('GET', '/v1/apps/current');
+  // Lyra answers this route only to a granted app: any other state is a 403 whose code names it.
+  const currentApp = () => call('GET', '/v1/apps/current').catch(error => {
+    if (error.code !== 'pending' && error.code !== 'revoked') throw error;
+    return { id: APP.id, kind: 'app', status: error.code, scopes: [] };
+  });
+  const current = await currentApp();
   if (current?.id !== APP.id || current.kind !== 'app') fail('lyra_unavailable');
   if (current.status !== 'granted') fail(current.status === 'revoked' ? 'lyra_revoked' : 'lyra_pending');
   if (!['chat', 'models', 'tools'].every(scope => current.scopes?.includes(scope))) fail('lyra_scopes_required');
   const isGranted = async () => {
-    const app = await call('GET', '/v1/apps/current');
+    const app = await currentApp();
     return app?.id === APP.id && app.kind === 'app' && app.status === 'granted' && ['chat', 'models', 'tools'].every(scope => app.scopes?.includes(scope));
   };
   return { ...record, call, isGranted, async chat(body, signal) {
@@ -229,7 +274,7 @@ async function connect(options, tokens, signal) {
         return response;
       }
       await response.body?.cancel(); await reauthenticate();
-      const app = await call('GET', '/v1/apps/current');
+      const app = await currentApp();
       if (app.status !== 'granted' || !['chat', 'models', 'tools'].every(scope => app.scopes?.includes(scope))) fail('lyra_revoked');
     }
   } };
@@ -335,6 +380,14 @@ export async function closeLyraTurn(turn) {
   return { acknowledged: true };
 }
 
+const CONTEXT_MAX = 12000;
+export function withInstructions(context, instructions) {
+  const room = CONTEXT_MAX - context.length - 1;
+  if (!instructions || room < 200) return context;
+  const note = '\n[Cut here: the rest of these instruction files did not fit.]';
+  return `${context}\n${instructions.length <= room ? instructions : `${instructions.slice(0, room - note.length)}${note}`}`;
+}
+
 export function openLyraAdapter(options = {}) {
   const sessions = new Map(); let tokens, authentication = Promise.resolve();
   const reconnect = (context, signal) => {
@@ -367,6 +420,9 @@ export function openLyraAdapter(options = {}) {
       const nativeSessionId = randomUUID(), executionId = randomUUID();
       const session = { request, connection, executionId, nativeSessionId, unitId: request.unitId, stopped: false, turn: null,
         messages: request.retainedContext?.messages ?? [], replacements: new Map(), exitListeners: new Set(), exited: false };
+      // The local model reads no instruction file by itself. With no folder it starts in one of the service's own.
+      const folder = request.cwd && request.probeDirectory && !path.resolve(request.cwd).startsWith(path.resolve(request.probeDirectory)) ? request.cwd : null;
+      session.instructions = await projectInstructions({ client: 'lyra', folder, env: options.env ?? (context.store?.confineRoot ? {} : process.env) });
       sessions.set(nativeSessionId, session);
       const processHandle = { identity: executionId, verify: async () => sessions.get(nativeSessionId) === session,
         onExit: listener => { session.exitListeners.add(listener); if (session.exited) queueMicrotask(listener); return () => session.exitListeners.delete(listener); },
@@ -528,20 +584,25 @@ export function openLyraAdapter(options = {}) {
       turn.connection = connection;
       await registerLyraTools(connection);
       const file = path.join(session.request.probeDirectory, 'lyra-context.json');
-      await assertNoLinks(file);
-      const saved = await privateRead(file, { store: session.context.store }, 100 * 1024).then(JSON.parse).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+      const bytes = await readDurableFile(file, { store: session.context.store, privateFile: true,
+        validate(state) {
+          if (!state.isFile() || state.nlink !== 1 || state.size > 100 * 1024 || typeof process.getuid === 'function' && state.uid !== process.getuid()) fail('lyra_unavailable');
+        }, changed: () => new CoreError(503, 'lyra_unavailable', 'The local Lyra connection is unavailable.'),
+      });
+      const saved = JSON.parse(bytes);
       if (saved && (saved.unitId !== session.unitId || saved.sessionId !== session.registration.sessionId)) fail('scope_unavailable', 409);
       let messages = [...(saved?.messages ?? session.messages), { role: 'user', content: text }];
       while (messages.length > 30 || messages.reduce((sum, message) => sum + message.content.length, 0) > 16000 && messages.length > 1) messages.shift();
       const context = saved?.bootstrap ?? session.bootstrap ?? session.request.bootstrap ?? await contextBootstrap(session.context, session.unitId, { client: 'lyra' });
       let output = '';
       const checkpoint = async () => {
-        await atomicWrite(session.context.store, file, Buffer.from(canonicalJson({ unitId: session.unitId, sessionId: session.registration.sessionId, messages, bootstrap: context })));
-        await protectLocalFile(file, { store: session.context.store });
+        await atomicWrite(session.context.store, file, Buffer.from(canonicalJson({ unitId: session.unitId, sessionId: session.registration.sessionId, messages, bootstrap: context })), { privateFile: true });
       };
-      boundedRequest({ messages, context, language: 'en' }, session.request.runsIn, session.tools.names);
+      // The instruction files go with each turn, as far as Lyra's bound leaves room; what is kept stays without them.
+      const sent = withInstructions(context, session.instructions);
+      boundedRequest({ messages, context: sent, language: 'en' }, session.request.runsIn, session.tools.names);
       await checkpoint();
-      await streamLyraTurn(connection, { messages, context, language: 'en', choice: session.request.runsIn }, {
+      await streamLyraTurn(connection, { messages, context: sent, language: 'en', choice: session.request.runsIn }, {
         signal: controller.signal, tools: session.tools.names, deadlineMs: options.deadlineMs,
         onAccepted: () => accept(true),
         onOutbound: meter => {

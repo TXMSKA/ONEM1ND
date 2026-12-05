@@ -1,5 +1,6 @@
+import { durableFileFailure, listDurableDirectory } from '../relan/durable-files.mjs';
 import { randomUUID } from 'node:crypto';
-import { lstat, readdir, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { CoreError, canonicalJson, isUuid, replaceHeader, uuidV8, validateMachineName, validateName } from './identity.mjs';
 import { assertNoLinks } from './paths.mjs';
@@ -58,7 +59,7 @@ export function validateClusterLink(link) {
 export async function rawClusters(context) {
   const root = absolute(context, 'user/gui/groups');
   await assertNoLinks(root, { root: context.paths.mind });
-  const names = await readdir(root).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const names = await listDurableDirectory(root);
   const records = [];
   for (const name of names.sort()) {
     if (!name.endsWith('.json') || !isUuid(name.slice(0, -5))) continue;
@@ -129,6 +130,12 @@ function newRecords(context, record) {
   return { cluster: projectGroup(source, record.id), entries: [clusterEntry(context, `user/gui/groups/${record.id}.json`, null, source),
     clusterEntry(context, `user/relay/chats/${record.id}/chat.md`, null, chat)] };
 }
+async function linkedProjectEntries(context, link) {
+  if (link.kind !== 'repository') return [];
+  const mapping = (await readClusterMappings(context)).record.links[mappingKey(link)];
+  const { listedProjectEntries } = await import('./settings.mjs');
+  return listedProjectEntries(context, [{ name: link.projectId, localPath: mapping?.localPath ?? null }]);
+}
 export async function createCluster(context, input) {
   clusterOwner(context, input?.machine, { write: true });
   if (input.confirmed !== true) fail(422, 'confirmation_required', 'Creating a cluster requires confirmation.');
@@ -142,7 +149,9 @@ export async function createCluster(context, input) {
     const prepared = newRecords(context, record), id = randomUUID();
     const undo = await prepareChangeUndo(context, { id, permission: 'chat.manage', resourceIds: [record.id], entries: prepared.entries,
       events: [{ name: 'view.changed', data: { revision: null, collections: ['clusters', 'groups', 'chats'] } }] });
-    await commitChange(context, { id, entries: [...prepared.entries, undo.entry], events: [...clusterEvents(prepared.cluster),
+    // Undo takes the cluster back and leaves the project listed.
+    const listing = await linkedProjectEntries(context, link);
+    await commitChange(context, { id, entries: [...prepared.entries, ...listing, undo.entry], events: [...clusterEvents(prepared.cluster),
       { name: 'chat.changed', chatId: record.id, data: { chat: projectChatBytes(prepared.entries[1].afterBytes, record.id) } }],
       response: { status: 201, body: { ...prepared.cluster, changeId: id, undoUntil: undo.undoUntil } } });
     const { refreshClusterProjects } = await import('./settings.mjs');
@@ -150,9 +159,27 @@ export async function createCluster(context, input) {
     return { ...prepared.cluster, changeId: id, undoUntil: undo.undoUntil };
   });
 }
+// A group made inside the service for the Overseer's team (6-09a): the same record and chat as POST /clusters with no link, made
+// without the desktop's confirmation because the agents it holds were made in the same call. Made twice with one id, it is the same room.
+export async function createRoomRecord(context, { id, title, members, leaderId = null }) {
+  return withLocalChanges(context.store, async () => {
+    const held = await groupMembers(context, members, true);
+    if (leaderId !== null && !held.includes(leaderId)) fail(422, 'invalid_leader', 'The lead must be a member of the group.');
+    const found = (await rawClusters(context)).find(item => item.cluster.id === id);
+    if (found) return found.cluster;
+    const record = { ...recordFor(context, { id, title: groupTitle(title), members: held, parentId: null, link: { kind: 'none' } }), ...(leaderId ? { leaderId } : {}) };
+    const prepared = newRecords(context, record);
+    await commitChange(context, { id: randomUUID(), entries: prepared.entries, events: [...clusterEvents(prepared.cluster),
+      { name: 'chat.changed', chatId: record.id, data: { chat: projectChatBytes(prepared.entries[1].afterBytes, record.id) } }],
+      response: { status: 201, body: prepared.cluster } });
+    const { refreshClusterProjects } = await import('./settings.mjs');
+    await refreshClusterProjects(context);
+    return prepared.cluster;
+  });
+}
 export async function patchCluster(context, id, input) {
   clusterOwner(context, input?.machine, { write: true });
-  if (!['title', 'members', 'parentId', 'link'].some(key => Object.hasOwn(input, key))) fail(422, 'invalid_body', 'A cluster patch needs a change.');
+  if (!['title', 'members', 'parentId', 'link', 'leaderId'].some(key => Object.hasOwn(input, key))) fail(422, 'invalid_body', 'A cluster patch needs a change.');
   return withLocalChanges(context.store, async () => {
     const current = (await rawClusters(context)).find(item => item.cluster.id === id && !item.cluster.deleted);
     if (!current) fail(404, 'cluster_not_found', 'The cluster does not exist.');
@@ -160,6 +187,17 @@ export async function patchCluster(context, id, input) {
     const record = { ...current.record, format: 'hivem1nd-cluster-v1', parentId: current.cluster.parentId, link: current.cluster.link }; // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     if (Object.hasOwn(input, 'title')) record.title = groupTitle(input.title);
     if (Object.hasOwn(input, 'members')) record.members = await groupMembers(context, input.members, true);
+    // The lead of a group (7-3d): one of its members, or null for the derived lead. A member taken out takes the lead with it.
+    if (Object.hasOwn(input, 'leaderId')) {
+      if (input.leaderId !== null && (typeof input.leaderId !== 'string' || !record.members.includes(input.leaderId))) fail(422, 'invalid_leader', 'The lead must be a member of the group.');
+      if (input.leaderId === null) delete record.leaderId; else record.leaderId = input.leaderId;
+    } else if (record.leaderId && !record.members.includes(record.leaderId)) delete record.leaderId;
+    // A group that a member taken out leaves with fewer than two agents has ended as a room (P18d): its record says so while it holds fewer than two, which tells it
+    // from a group of one made on its own.
+    if (Object.hasOwn(input, 'members')) {
+      if (record.members.length < 2 && current.cluster.members.length >= 2 && record.link?.kind === 'none') record.endedRoom = true;
+      else if (record.members.length >= 2) delete record.endedRoom;
+    }
     if (Object.hasOwn(input, 'parentId')) {
       if (input.parentId !== null && !isUuid(input.parentId)) fail(422, 'invalid_parent', 'A cluster parent must be a UUID or null.');
       record.parentId = input.parentId;
@@ -171,7 +209,8 @@ export async function patchCluster(context, id, input) {
     const afterChat = editChatMetadata(beforeChat, { title: record.title, members: ['root:master', ...record.members].sort() });
     const after = bytes({ ...record, chatRevision: revisionOf(afterChat) }), cluster = projectGroup(after, id);
     const clears = await prepareAssignmentClears(context, id, (await rawClusters(context)).map(item => item.cluster.id === id ? cluster : item.cluster));
-    await commitChange(context, { id: randomUUID(), entries: [clusterEntry(context, current.relative, current.bytes, after), clusterEntry(context, relative, beforeChat, afterChat), ...clears],
+    const listing = Object.hasOwn(input, 'link') ? await linkedProjectEntries(context, input.link) : [];
+    await commitChange(context, { id: randomUUID(), entries: [clusterEntry(context, current.relative, current.bytes, after), clusterEntry(context, relative, beforeChat, afterChat), ...clears, ...listing],
       events: [...clusterEvents(cluster), { name: 'chat.changed', chatId: id, data: { chat: projectChatBytes(afterChat, id) } }], response: { status: 200, body: cluster } });
     const { refreshClusterProjects } = await import('./settings.mjs');
     await refreshClusterProjects(context);
@@ -193,18 +232,43 @@ export async function prepareClusterRemoval(context, id, expectedRevision) {
     events: [...clusterEvents(projectGroup(after, id)), { name: 'chat.changed', chatId: id, data: { chat: projectChatBytes(afterChat, id) } }],
     undoEvents: [...clusterEvents(current.cluster), { name: 'chat.changed', chatId: id, data: { chat: projectChatBytes(beforeChat, id) } }] };
 }
+// What the restore of an archived project needs and its own record does not hold: the units assigned to it on this machine. It is a
+// file of its own (the one `DELETE /groups/:id` writes, groups.mjs), so the Undo of the removal, which restores the project's files
+// only, stays valid. `POST /groups/:id/restore` reads it and gives each of those units its workspace back.
+const ARCHIVE_NOTE = id => `user/gui/group-archive/${id}.json`;
+async function assignedUnits(context, id) {
+  return (await readUnitStates(context)).filter(state => stateHeader(state.bytes, 'cluster-id') === id && stateHeader(state.bytes, 'machine') === context.paths.machine).map(state => state.id);
+}
+async function keepArchiveNote(context, id, assigned) {
+  const recordPath = absolute(context, ARCHIVE_NOTE(id)), before = await readBytes(context.store, recordPath);
+  const afterBytes = bytes({ format: 'onem1nd-group-archive-v1', groupId: id, at: new Date(context.now()).toISOString(), assigned });
+  await commitChange({ ...context, receipt: null }, { id: randomUUID(), entries: [{ resource: ARCHIVE_NOTE(id), recordPath, beforeRevision: revisionOf(before), afterBytes }], events: [], response: { status: 200, body: {} } });
+}
+// What the restore of a room needs and the room's own record does not hold: the units assigned to it, whose workspace the removal
+// clears. It is a private file of this machine, written in the same transaction as the removal and left out of its Undo.
+export const archiveNotePath = (context, id) => path.join(context.store.localDirectory, 'group-archive', `${id}.json`);
+async function archiveNoteEntry(context, id) {
+  const assigned = (await readUnitStates(context)).filter((state) => stateHeader(state.bytes, 'cluster-id') === id && stateHeader(state.bytes, 'machine') === context.paths.machine).map((state) => state.id);
+  const recordPath = archiveNotePath(context, id), before = await readBytes(context.store, recordPath);
+  return { resource: `group-archive:${id}`, recordPath, beforeRevision: revisionOf(before), private: true,
+    afterBytes: bytes({ format: 'onem1nd-group-archive-v1', groupId: id, at: new Date(context.now()).toISOString(), assigned }) };
+}
 export async function removeCluster(context, id, input, { groupAlias = false } = {}) {
   clusterOwner(context, input?.machine, { write: true });
   if (input.confirmed !== true) fail(422, 'confirmation_required', 'Removing a cluster requires confirmation.');
-  return withLocalChanges(context.store, async () => {
+  // The assigned units are read before the removal clears their workspace. A room removed through /groups keeps its own note (groups.mjs).
+  const assigned = groupAlias || !isUuid(id) ? [] : await assignedUnits(context, id);
+  const removed = await withLocalChanges(context.store, async () => {
     const prepared = await prepareClusterRemoval(context, id, input.expectedRevision), changeId = randomUUID();
     const undo = await prepareChangeUndo(context, { id: changeId, permission: 'chat.manage', resourceIds: [id], entries: prepared.entries, events: prepared.undoEvents });
     const result = { clusterId: id, ...(groupAlias ? { groupId: id } : {}), changeId, undoUntil: undo.undoUntil };
-    await commitChange(context, { id: changeId, entries: [...prepared.entries, undo.entry], events: prepared.events, response: { status: 200, body: result } });
+    await commitChange(context, { id: changeId, entries: [...prepared.entries, await archiveNoteEntry(context, id), undo.entry], events: prepared.events, response: { status: 200, body: result } });
     const { refreshClusterProjects } = await import('./settings.mjs');
     await refreshClusterProjects(context);
     return result;
   });
+  if (!groupAlias) await withLocalChanges(context.store, () => keepArchiveNote(context, id, assigned)).catch(error => { if (durableFileFailure(error)) throw error; });
+  return removed;
 }
 export async function clusterChoices(context, unitId) {
   const state = (await readUnitStates(context)).find(item => item.id === unitId);
@@ -350,7 +414,7 @@ export async function migrateClusters(context) {
     }
     // Rebind only guards that still match the migration's before bytes; retain every old Undo snapshot.
     const directory = path.join(context.paths.localDirectory, 'change-undo');
-    for (const name of await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
+    for (const name of await listDurableDirectory(directory)) {
       if (!isUuid(name.slice(0, -5)) || !name.endsWith('.json')) continue;
       const file = path.join(directory, name), source = await readBytes(context.store, file), undo = JSON.parse(source);
       let changed = false;
@@ -404,6 +468,15 @@ export async function validateWorkspaceBundle(context, incoming, machine = null)
       changed.add(id);
     }
     states.set(id, { id, bytes: item.bytes });
+  }
+  // A member a packet adds must be an agent this mind knows, as groupMembers requires of a local edit (groups.mjs).
+  for (const item of relevant.filter(item => item.target.path.startsWith('user/gui/groups/') && !item.deleted)) {
+    const after = projectGroup(item.bytes, path.posix.basename(item.target.path, '.json'));
+    const before = currentClusters.find(record => record.cluster.id === after.id)?.cluster;
+    for (const member of after.members.filter(member => !before?.members.includes(member))) {
+      const state = states.get(member);
+      if (member === 'root:master' || !state || stateHeader(state.bytes, 'removed') === 'true' || stateHeader(state.bytes, 'role') === 'master') fail(422, 'invalid_members', 'Group members must be distinct existing non-master units.');
+    }
   }
   for (const state of states.values()) {
     if (!changed.has(state.id) && !stateHeader(state.bytes, 'workspace-revision') || stateHeader(state.bytes, 'removed') === 'true') continue;

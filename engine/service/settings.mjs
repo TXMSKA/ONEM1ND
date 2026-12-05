@@ -1,6 +1,7 @@
+import { retryDurableOperation, listDurableDirectory, durableFileFailure, readDurableFile } from '../relan/durable-files.mjs';
 import { PRODUCT_VERSION } from '../version.mjs';
 import { generateKeyPairSync, randomUUID, sign, verify } from 'node:crypto';
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +18,13 @@ import { directoryIdentity, pathKey, readRepositoryIdentity } from './cluster-gi
 import { EVENT_NAMES, publishDomainEvents } from './events.mjs';
 import { protectLocalFile } from './security.mjs';
 import { probeClients, reloadReviewedClient } from './adapters.mjs';
-import { ACCOUNT_CLIENTS, accountEnv, accountHome, accountList, accountsView, addAccount, confirmDetected, readAccounts, removeAccount, skipDetected } from './accounts.mjs';
+import { ACCOUNT_CLIENTS, DEFAULT_ACCOUNT, accountEnv, accountKey, accountHome, accountList, accountsView, addAccount, confirmDetected, isSignedOut, readAccounts, removeAccount, restoreProvider, signInProvider, signOutProvider, skipDetected } from './accounts.mjs';
+import { KEY_PROVIDERS, addKey, apiKeysPath, keyForLaunch, keyProbes, keyView, listKeys, readKeys, removeKey, replaceKey, usableKeys, validateKeyName } from './api-keys.mjs';
+import { createLocalModels } from './local-models.mjs';
+import { LOCAL_PROGRAMS, foundByFind, nextLocalChoice, readLocalChoice, recordProblem, startProgram, writeLocalChoice } from './local-choice.mjs';
+import { discoverLyra, readLyraLocal } from './lyra.mjs';
+import { INSTALL_PROGRAMS, foundInFolders, installPublic, installRunning, startInstall } from './local-install.mjs';
+import { createVaultKeyProvider } from '../relay-plus/vault.mjs';
 import { launchBoundary, validateRunsIn } from './runs-in.mjs';
 import { readUnitState, stateHeader, stateRunsIn } from './state.mjs';
 import { configureOwnedService } from './install.mjs';
@@ -56,20 +63,60 @@ function clientReport(id, report) {
     scopeEnforced: boundary === 'confined', boundary, context: { known: report.context?.known === true, compact: report.context?.compact === true } };
 }
 
-export async function connectedClients(context) {
+// One probe of a program with one saved key: the program's report for that key (models, quota, boundary) or null. It is kept per store
+// until the key is saved again, replaced or removed (api-keys.mjs drops it), so a read of Settings never asks the program again; a probe
+// that found nothing is asked again after thirty seconds. The key goes to the program's environment (Claude) or login (Codex) only.
+function probeKey(context, adapter, id, key) {
+  const cache = keyProbes(context), hit = cache.get(key.id);
+  if (hit && (!hit.settled || hit.report || Date.now() - hit.at < 30000)) return hit.promise;
+  const entry = { at: Date.now(), settled: false, report: null };
+  entry.promise = (async () => {
+    let release = null;
+    try {
+      const value = await keyForLaunch(ownerOf(context), id, key.id, { release: give => { release = give; } });
+      if (!value) return null;
+      return clientReport(id, await adapter.describe?.({ localDirectory: context.paths?.localDirectory, store: context.store, accountHome: null, accountKey: value }));
+    } catch { return null; } finally { release?.(); }
+  })().then(report => { entry.settled = true; entry.report = report; return report; });
+  cache.set(key.id, entry);
+  return entry.promise;
+}
+
+// What ONEM1ND can use now. An account ONEM1ND was signed out of (Settings > Agents, Sign out) and a local program ONEM1ND turned off
+// are left out, whatever the program itself says; the program is not touched. With `keys` (the default), each saved, accepted key of a
+// provider is one more account of that provider, on the models one probe of the program with that key found: a key is its own way in,
+// whether or not the subscription is signed in or ONEM1ND signed out of it. This is what a launch on a key line is checked against.
+// The report Settings publishes to the shared folder asks for `keys: false`: key names stay on this computer.
+export async function connectedClients(context, { keys = true } = {}) {
   const reports = [];
   const adapters = context.adapters ?? context.settingsOwner?.adapters ?? {};
   const describe = (adapter, accountHome) => Promise.resolve().then(() => adapter.describe?.({ localDirectory: context.paths?.localDirectory, store: context.store, ...(accountHome === undefined ? {} : { accountHome }) })).catch(() => null);
+  const kept = Boolean(context.paths?.localDirectory && context.store);
+  const record = kept ? await readAccounts(context) : null;
+  const local = kept ? await readLocalChoice(context) : { lyra: true, ollama: true };
   for (const [id, adapter] of Object.entries(adapters)) {
-    const report = clientReport(id, await describe(adapter, ACCOUNT_CLIENTS.includes(id) ? null : undefined));
-    if (!report) continue;
-    // The accounts of a client beyond the default one, each with its own models and quota. The client's own fields stay the default account's.
-    const extras = ACCOUNT_CLIENTS.includes(id) && context.paths?.localDirectory ? (await readAccounts(context)).accounts[id] : [];
-    const accounts = (await Promise.all(extras.map(async extra => {
-      const one = clientReport(id, await describe(adapter, extra.home));
-      return one ? { id: extra.id, label: extra.label, connected: true, models: one.models, quota: one.quota } : null;
-    }))).filter(Boolean);
-    reports.push(accounts.length ? { ...report, accounts } : report);
+    if (id === 'lyra' && !local.lyra) continue;
+    const out = record && isSignedOut(record, id, DEFAULT_ACCOUNT);
+    const report = out ? null : clientReport(id, await describe(adapter, ACCOUNT_CLIENTS.includes(id) ? null : undefined));
+    // The accounts of a client beyond the default one, each with its own models and quota, whether or not the default account is in: each
+    // account is signed out on its own. The client's own fields stay the default account's.
+    const extras = ACCOUNT_CLIENTS.includes(id) && record ? record.accounts[id].filter(extra => !isSignedOut(record, id, extra.id)) : [];
+    const found = (await Promise.all(extras.map(async extra => ({ extra, one: clientReport(id, await describe(adapter, extra.home)) })))).filter(item => item.one);
+    const accounts = found.map(({ extra, one }) => ({ id: extra.id, label: extra.label, connected: true, models: one.models, quota: one.quota }));
+    // With no default account of its own the client is there for its other accounts and keys only: it offers no model of its own.
+    const bare = other => ({ ...other, models: [], quota: { remainingPercent: null, period: null, known: false } });
+    let base = report ?? (found[0] ? bare(found[0].one) : null);
+    if (keys && record && KEY_PROVIDERS[id]) {
+      for (const key of await usableKeys(context, id).catch(() => [])) {
+        const probed = await probeKey(context, adapter, id, key);
+        if (!probed?.models.length) continue;
+        accounts.push({ id: key.id, label: key.name.slice(0, 64), connected: true, models: probed.models, quota: probed.quota });
+        // With no default account of its own the client is there for its keys only: it offers no model of its own.
+        base ??= bare(probed);
+      }
+    }
+    if (!base) continue;
+    reports.push(accounts.length ? { ...base, accounts } : base);
   }
   return reports;
 }
@@ -93,6 +140,19 @@ export async function defaultRunsIn(context) {
   if (!record) return null;
   if (record.machine !== context.paths.machine) fail(409, 'machine_unavailable', 'The default belongs to another machine.');
   return stateRunsIn(Buffer.from(`runs-in: ${canonicalJson(record.runsIn)}\n`));
+}
+// The three choices of the installer's Additionals (knowledge modules, Ollama and Lyra, sharing data with Cosmic), kept on this
+// machine beside default-runs-in.json. They are read and shown; turning Lyra or Ollama on, and what sharing does, wait for a decision
+// (status 'recorded-only').
+export async function readAdditionals(context) {
+  const file = path.join(context.paths.localDirectory, 'additionals.json');
+  await assertNoLinks(file);
+  const source = await readBytes(context.store, file);
+  let record = null;
+  try { record = source ? JSON.parse(source.toString('utf8')) : null; } catch { record = null; }
+  if (!plain(record) || record.format !== 'onem1nd-additionals-v1' || record.machine !== context.paths.machine) return null;
+  const names = Array.isArray(record.knowledge) ? record.knowledge.filter(name => typeof name === 'string' && name.length > 0 && name.length <= 120).slice(0, 64) : [];
+  return { status: 'recorded-only', knowledge: names, ollama: record.ollama === true, lyra: record.lyra === true, share: record.share === true };
 }
 function absolute(context, relative) { return path.join(context.paths.mind, ...relative.split('/')); }
 function plain(value) { return value && typeof value === 'object' && !Array.isArray(value); }
@@ -134,8 +194,8 @@ async function ownerKey(context) {
       const pair = generateKeyPairSync('ed25519');
       return { publicKey: pair.publicKey.export({ type: 'spki', format: 'pem' }), privateKey: pair.privateKey.export({ type: 'pkcs8', format: 'pem' }) };
     })();
-    if (!previous) await atomicWrite(context.store, file, bytes(key));
-    await protectLocalFile(file, { store: context.store });
+    if (!previous) await atomicWrite(context.store, file, bytes(key), { privateFile: true });
+    else await retryDurableOperation(() => protectLocalFile(file, { store: context.store }));
     context.key = key;
     return key;
   });
@@ -168,7 +228,7 @@ function reportShape(record, machine) {
   if (!Array.isArray(record.agents.items) || record.agents.items.length > 64) fail(422, 'corrupt_resource', 'The agent list is not valid.');
   for (const item of record.agents.items) {
     exact(item, ['id', 'name', 'version', 'found', 'mode', 'cli', 'app', 'availability']);
-    if (item.availability !== undefined && (item.id !== 'lyra' || !['granted', 'models-unavailable', 'lyra_pending', 'lyra_revoked', 'lyra_scopes_required', 'lyra_offline'].includes(item.availability))) fail(422, 'corrupt_resource', 'The local client availability is invalid.');
+    if (item.availability !== undefined && (item.id !== 'lyra' || !['granted', 'models-unavailable', 'lyra_pending', 'lyra_revoked', 'lyra_scopes_required', 'lyra_offline', 'lyra_off'].includes(item.availability))) fail(422, 'corrupt_resource', 'The local client availability is invalid.');
     exact(item.cli, ['state', 'changes']); exact(item.app, ['name', 'state']);
     if (!text(item.id, 128) || !text(item.name, 128) || item.version !== null && !text(item.version, 128) || typeof item.found !== 'boolean' || !['auto', 'on-demand'].includes(item.mode)
       || !['connected', 'changes-needed', 'missing'].includes(item.cli.state) || !Number.isInteger(item.cli.changes) || item.cli.changes < 0
@@ -256,7 +316,7 @@ async function machineOnline(context, machine) {
   const roots = [context.paths.origin && path.join(context.paths.origin, 'machines', machine, 'service.json'), absolute(context, `machines/${machine}/service.json`)];
   for (const file of roots.filter(Boolean)) {
     await assertNoLinks(file);
-    const source = await readFile(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    const source = await readDurableFile(file);
     if (!source) continue;
     try { const beat = JSON.parse(source); if (beat.machine === machine && answersFor(beat, context.now())) return true; } catch { /* An invalid beat cannot authorize a mutation. */ }
   }
@@ -265,14 +325,17 @@ async function machineOnline(context, machine) {
 
 function ownerOf(context) { return context.settingsOwner ?? context; }
 
-// Two kinds of agent permission exist: Git for every session of a client, and automatic native work for one agent of Claude Code or Cursor.
-const AUTOMATIC_CLIENTS = ['claude', 'cursor'];
+// Two kinds of agent permission exist: Git for every session of a client, and "Ask first" for one agent: it makes that
+// agent ask before every change and command, inside its folders too. Records of the older automatic grant are still read;
+// working inside the folders without asking is now the default, so they change nothing.
+const ASK_FIRST_CLIENTS = ['claude', 'codex', 'cursor'];
+const AGENT_ACTIONS = ['native.ask-first', 'native.automatic'];
 function validateAgentPermission(permission, machine) {
   exact(permission, ['id', 'machine', 'client', 'actions', 'scope', 'grantedAt', 'grantedBy', 'unitId']);
-  const automatic = canonicalJson(permission.actions) === canonicalJson(['native.automatic']);
-  const unit = automatic && (() => { try { return parseUnitId(permission.unitId).id === permission.unitId; } catch { return false; } })();
+  const agent = AGENT_ACTIONS.some(action => canonicalJson(permission.actions) === canonicalJson([action]));
+  const unit = agent && (() => { try { return parseUnitId(permission.unitId).id === permission.unitId; } catch { return false; } })();
   if (!isUuid(permission.id) || permission.machine !== machine || !text(permission.client, 128)
-    || !(automatic ? unit && AUTOMATIC_CLIENTS.includes(permission.client) : canonicalJson(permission.actions) === canonicalJson(['git.commit', 'git.push']) && !Object.hasOwn(permission, 'unitId'))
+    || !(agent ? unit && ASK_FIRST_CLIENTS.includes(permission.client) : canonicalJson(permission.actions) === canonicalJson(['git.commit', 'git.push']) && !Object.hasOwn(permission, 'unitId'))
     || permission.scope !== 'hivem1nd-started-sessions' || !time(permission.grantedAt) || permission.grantedBy !== 'root:master') fail(422, 'corrupt_resource', 'An agent permission report is not valid.'); // Compatibility: stored permission scope preserves existing grants.
 }
 
@@ -287,20 +350,20 @@ export async function readAgentPermissions(context) {
   return record.permissions;
 }
 
-// Automatic native work is one grant for one agent and its client. It is created here and nowhere else, and it never
-// confines the agent: it only removes the question before each change.
-async function grantAutomaticWork(context, input) {
+// "Ask first" is one grant for one agent and its client. It is created here and nowhere else, and it never confines the
+// agent: it only adds the question before each change.
+async function grantAskFirst(context, input) {
   const unit = parseUnitId(input.unitId), state = await readUnitState(context, unit);
   if (!state || stateHeader(state.bytes, 'removed') === 'true') fail(404, 'unit_not_found', 'The agent does not exist.');
-  if (stateHeader(state.bytes, 'machine') !== context.paths.machine) fail(409, 'machine_unavailable', 'Grant automatic work on the agent\'s own machine.');
+  if (stateHeader(state.bytes, 'machine') !== context.paths.machine) fail(409, 'machine_unavailable', 'Turn on Ask first on the agent\'s own machine.');
   if (stateRunsIn(state.bytes)?.client !== input.client) fail(409, 'scope_unresolved', 'The agent does not run in that client.');
   const file = path.join(context.paths.localDirectory, 'client-permissions.json');
   const original = await readConfigBytes(file);
   const permissions = await readAgentPermissions(context);
-  const present = permissions.find(item => item.client === input.client && item.unitId === unit.id && item.actions.includes('native.automatic'));
+  const present = permissions.find(item => item.client === input.client && item.unitId === unit.id && item.actions.includes('native.ask-first'));
   if (present) return { status: 200, body: { permission: present, revision: (await publishMachineSettings(context, 'permissions')).permissions.revision } };
   if (permissions.length >= 64) fail(409, 'permission_limit', 'Too many agent permissions exist; revoke one first.');
-  const permission = { id: randomUUID(), machine: context.paths.machine, client: input.client, actions: ['native.automatic'], scope: 'hivem1nd-started-sessions', // Compatibility: stored permission scope preserves existing grants.
+  const permission = { id: randomUUID(), machine: context.paths.machine, client: input.client, actions: ['native.ask-first'], scope: 'hivem1nd-started-sessions', // Compatibility: stored permission scope preserves existing grants.
     unitId: unit.id, grantedAt: stamp(context), grantedBy: 'root:master' };
   await configurationWrite(context, [{ path: file, root: context.paths.localDirectory, before: original, after: bytes({ permissions: [...permissions, permission] }), internal: true }]);
   const report = await publishMachineSettings(context, 'permissions');
@@ -332,13 +395,40 @@ export async function publishMachineSettings(context, section = null) {
 const REPORT_MAX_AGE_MS = 60000;
 const REPORT_WAIT_MS = 1500;
 
+// A sign-in that opened the program's own window ends later, in that window. Until the program reports the account signed in, or ten
+// minutes pass, each read of the agents builds the report again (`owner.signInPending`: `client:account` -> the time it lapses).
+const SIGN_IN_WAIT_MS = 600000;
+function pendingSignIns(owner) {
+  const pending = owner.signInPending ??= new Map(), now = owner.now?.() ?? Date.now();
+  for (const [name, until] of pending) if (until <= now) pending.delete(name);
+  return pending;
+}
+function settleSignIns(owner, report) {
+  const pending = pendingSignIns(owner);
+  for (const name of [...pending.keys()]) {
+    const [client, account] = name.split(':');
+    const there = (report?.connectedClients ?? []).find(item => item.id === client);
+    if (there && (account === DEFAULT_ACCOUNT || there.accounts?.some(item => item.id === account))) pending.delete(name);
+  }
+}
+
 async function currentReport(context) {
   const owner = ownerOf(context);
+  if (pendingSignIns(owner).size && Object.keys(owner.adapters ?? {}).length) {
+    const report = await (owner.signInRebuild ??= publishMachineSettings(owner, 'agents').finally(() => { owner.signInRebuild = null; }));
+    settleSignIns(owner, report);
+    return report;
+  }
   const cache = owner.store.projectionCache;
   if (!cache) return publishMachineSettings(context);
+  if (owner.agentsStale === true && Object.keys(owner.adapters ?? {}).length) {
+    // The first read after the adapters arrived waits for the sign-in probes, so it never answers with a list that never asked.
+    await (owner.agentsRebuild ??= publishMachineSettings(owner).finally(() => { owner.agentsRebuild = null; }));
+    return owner.lastReport.report;
+  }
   if (!owner.lastReport) {
     // The report the last run left is good enough to answer with while the new one is built.
-    const stored = await readPublishedSettings(owner, owner.paths.machine).catch(() => null);
+    const stored = await readPublishedSettings(owner, owner.paths.machine).catch(error => { if (durableFileFailure(error)) throw error; return null; });
     if (!stored) return publishMachineSettings(context);
     owner.lastReport = { report: stored, builtAt: 0, stamp: null, restored: true };
   }
@@ -374,17 +464,23 @@ async function publishOwnedSettings(context, section) {
   const links = await clusterLinks(context);
   const offer = await discoveryOffer(context, { wait: !context.store.projectionCache });
   const contentRevision = revisionOf(await readBytes(context.store, absolute(context, CONTENT_PATH)));
-  const refreshAgents = !existing || section === 'agents' || context.contentRevision !== contentRevision;
+  // Adapters that arrived after the last build (the service opens them once it is running) are probed by the next one.
+  const adaptersArrived = context.agentsStale === true && Object.keys(context.adapters ?? {}).length > 0;
+  const refreshAgents = !existing || section === 'agents' || adaptersArrived || context.contentRevision !== contentRevision;
   context.contentRevision = contentRevision;
-  const body = {
+  // The mark is taken down before the agents are read, so a change of the accounts made while this build runs marks the next one; a
+  // build that fails puts it back.
+  if (adaptersArrived) context.agentsStale = false;
+  let body;
+  try { body = {
     format: 'hivem1nd-machine-settings-v1', machine, reportedAt: stamp(context), // Compatibility: persisted format and contract identifiers keep existing records and peers readable.
     locations: { mind: context.paths.mind, staging: context.paths.staging },
     service: { machine, state: context.active === false ? 'stopped' : 'running', version: PRODUCT_VERSION, startedAt: context.startedAt ?? stamp(context), startWithWindows: config.startWithWindows === true, revision: revisionOf(configSource) },
     agents: refreshAgents ? { revision: null, items: await agentItems(context, legacy) } : existing.agents,
     permissions: { ...permissions, revision: revision(permissions) }, projects: { ...projects, revision: revision(projects) },
     clusterLinks: links.map(link => ({ ...link, localPath: null })), discoveryOffer: publicOffer(offer),
-    connectedClients: refreshAgents ? await connectedClients(context) : existing.connectedClients ?? [],
-  };
+    connectedClients: refreshAgents ? await connectedClients(context, { keys: false }) : existing.connectedClients ?? [],
+  }; } catch (error) { if (adaptersArrived) context.agentsStale = true; throw error; }
   if (existing && !refreshAgents) {
     const { publicKey, signature, ...kept } = existing;
     if (canonicalJson({ ...kept, reportedAt: null }) === canonicalJson({ ...body, agents: existing.agents, reportedAt: null })) return existing;
@@ -414,10 +510,10 @@ async function pendingChanges(context, adapter, id, mode, legacy, content, conne
   const existing = {};
   for (const kind of ['mcp', 'hooks']) {
     if (!configPaths[kind]) continue;
-    await assertNoLinks(configPaths[kind]);
-    const state = await lstat(configPaths[kind]).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-    if (state && (!state.isFile() || state.size > 1_000_000)) fail(422, 'invalid_path', 'The installed client configuration is unavailable.');
-    existing[kind] = state ? await readFile(configPaths[kind], 'utf8') : '';
+    const bytes = await readDurableFile(configPaths[kind], { validate(state) {
+      if (!state.isFile() || state.size > 1_000_000) fail(422, 'invalid_path', 'The installed client configuration is unavailable.');
+    } });
+    existing[kind] = bytes?.toString('utf8') ?? '';
   }
   try {
     const proposed = buildClientConfig({ client: id, existing, kitPath: context.kitPath, mindPath: context.paths.mind, platform: context.paths.platform });
@@ -480,10 +576,13 @@ async function agentItems(context, legacy) {
       app: { name: app?.name ?? null, state: app?.connected === true ? 'connected' : app?.available === true ? 'available' : 'missing' } };
   }));
   const local = await (context.adapters?.lyra ?? context.settingsOwner?.adapters?.lyra)?.describe?.({ localDirectory: context.paths.localDirectory, store: context.store });
-  const availability = local?.availability ?? (local?.connected ? 'granted' : 'lyra_offline');
-  if (local) items.push({ id: 'lyra', name: 'Lyra', version: probes.lyra?.version ?? null, found: availability !== 'lyra_offline',
-    mode: 'on-demand', availability, cli: { state: local.connected ? 'connected' : 'missing', changes: 0 },
-    app: { name: 'Lyra', state: local.connected ? 'connected' : availability === 'lyra_offline' ? 'missing' : 'available' } });
+  const reported = local?.availability ?? (local?.connected ? 'granted' : 'lyra_offline');
+  // ONEM1ND turned Lyra off: the program is as it was, and ONEM1ND does not use it ('lyra_off'); the provider list leaves it out.
+  const usedLyra = (await readLocalChoice(context)).lyra;
+  const availability = usedLyra ? reported : 'lyra_off';
+  if (local) items.push({ id: 'lyra', name: 'Lyra', version: probes.lyra?.version ?? null, found: reported !== 'lyra_offline',
+    mode: 'on-demand', availability, cli: { state: local.connected && usedLyra ? 'connected' : 'missing', changes: 0 },
+    app: { name: 'Lyra', state: local.connected && usedLyra ? 'connected' : reported === 'lyra_offline' ? 'missing' : 'available' } });
   return items;
 }
 
@@ -495,7 +594,8 @@ export async function readMachineSettings(context, machine = context.paths.machi
   const common = { machine, readOnly, reportedAt: report?.reportedAt ?? null };
   if (section === 'agents') return { ...common, revision: report?.agents.revision ?? null,
     items: machine === context.paths.machine ? await withLiveSetup(context, report?.agents.items ?? []) : report?.agents.items ?? [],
-    connectedClients: report?.connectedClients ?? [], defaultRunsIn: machine === context.paths.machine ? await defaultRunsIn(context) : null };
+    connectedClients: report?.connectedClients ?? [], defaultRunsIn: machine === context.paths.machine ? await defaultRunsIn(context) : null,
+    additionals: machine === context.paths.machine ? await readAdditionals(context) : null };
   if (section === 'permissions') return { ...common, revision: report?.permissions.revision ?? null, unitGrants: report?.permissions.unitGrants ?? [], agentPermissions: report?.permissions.agentPermissions ?? [] };
   if (section === 'projects') return { ...common, revision: report?.projects.revision ?? null, folders: report?.projects.folders ?? [],
     clusterLinks: machine === context.paths.machine ? await clusterLinks(ownerOf(context)) : report?.clusterLinks ?? [],
@@ -525,7 +625,7 @@ export function validateSettingsBody(operation, input) {
   if (Object.hasOwn(input, 'expectedRevision') && !byteRevision(input.expectedRevision)) fail(422, 'invalid_body', 'A byte revision is required.');
   if (['disconnect', 'revoke', 'grant', 'removeProject'].includes(operation) && input.expectedRevision === null) fail(422, 'invalid_body', 'An existing byte revision is required.');
   if (operation === 'grant') {
-    if (input.action !== 'native.automatic' || !AUTOMATIC_CLIENTS.includes(input.client)) fail(422, 'invalid_body', 'Only automatic work for Claude Code or Cursor can be granted.');
+    if (input.action !== 'native.ask-first' || !ASK_FIRST_CLIENTS.includes(input.client)) fail(422, 'invalid_body', 'Only Ask first for Claude Code, Codex or Cursor can be turned on.');
     if (parseUnitId(input.unitId).id !== input.unitId) fail(422, 'invalid_unit', 'The unit id is not canonical.');
   }
   if (Object.hasOwn(input, 'confirmed') && input.confirmed !== true) fail(422, 'invalid_body', 'Confirmation is required.');
@@ -551,7 +651,10 @@ async function executeOwned(context, operation, input, id = null) {
   if (operation === 'scan' || operation === 'find') {
     if (operation === 'find') {
       const known = await loadAdapters({ kitPath: context.kitPath });
-      const adapter = known.find(item => item.id === input.client || CLIENT_IDS[item.id] === input.client);
+      // Lyra and Ollama (Settings > Local, frames 2-1b and 2-3e) are found the same way, by their own command; the path is kept under the
+      // program's id, which Local's detection reads (local-choice.mjs foundByFind).
+      const local = LOCAL_PROGRAMS.includes(input.client) ? { id: input.client, detect: { binaries: [input.client] } } : null;
+      const adapter = local ?? known.find(item => item.id === input.client || CLIENT_IDS[item.id] === input.client);
       if (!adapter) fail(422, 'invalid_body', 'The client is not a known adapter.');
       await assertNoLinks(input.path);
       const state = await lstat(input.path).catch(error => { if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return null; throw error; });
@@ -581,7 +684,7 @@ async function executeOwned(context, operation, input, id = null) {
     if (report[section].revision !== input.expectedRevision) fail(409, 'revision_conflict', 'The selected machine Settings changed.');
   }
   if (operation === 'revoke') return revokeAgentPermission(context, id);
-  if (operation === 'grant') return grantAutomaticWork(context, input);
+  if (operation === 'grant') return grantAskFirst(context, input);
   const handler = context.settingsHandlers?.[operation];
   if (operation === 'service' && !handler) {
     await configureOwnedService({ ...context, platform: context.paths.platform, mindPath: context.paths.mind, cosmicPath: context.paths.cosmic,
@@ -678,7 +781,7 @@ export async function previewClientConfiguration(context, client, input) {
   if (!account && !permissions.some(item => item.client === client && item.machine === input.machine)) {
     const permission = { id: randomUUID(), machine: input.machine, client, actions: ['git.commit', 'git.push'], scope: 'hivem1nd-started-sessions', grantedAt: stamp(context), grantedBy: 'root:master' }; // Compatibility: stored permission scope preserves existing grants.
     changes.push({ id: 'git', path: permissionPath, root: context.paths.localDirectory, kind: 'permission', before: permissionBytes,
-      after: bytes({ permissions: [...permissions, permission] }), afterText: canonicalJson(permission), description: 'Allow git commit and git push only in ONEM1ND-started sessions on this machine', optional: true, selected: false });
+      after: bytes({ permissions: [...permissions, permission] }), afterText: canonicalJson(permission), description: 'Allow git commit and git push only in ONEM1ND-started sessions on this device', optional: true, selected: false });
   }
   const previewId = randomUUID();
   const revision = hashBytes(bytes(await agentItems(context, legacy)));
@@ -796,25 +899,263 @@ export async function readAccountsPanel(context) {
   return { ...await accountsView(owner), setup: await accountSetupStates(owner) };
 }
 
-const ACCOUNT_BODIES = { add: ['client', 'label'], confirm: ['client', 'home', 'label'], skip: ['client', 'home'], remove: ['client', 'accountId', 'confirmed'] };
+const ACCOUNT_BODIES = { add: ['client', 'label'], confirm: ['client', 'home', 'label'], skip: ['client', 'home'], remove: ['client', 'accountId', 'confirmed'], 'sign-in': ['client', 'accountId'], 'sign-out': ['client', 'accountId'] };
+const ACCOUNT_OPTIONAL = { 'sign-in': ['accountId'], 'sign-out': ['accountId'], add: ['label'], confirm: ['label'] };
+
+// Whether the program itself still reports this account signed in (a question to its adapter; nothing is started or changed).
+async function programSignedIn(context, owner, { client, accountId }) {
+  const adapter = (context.adapters ?? owner.adapters)?.[client];
+  if (typeof adapter?.describe !== 'function') return false;
+  const home = accountId && accountId !== DEFAULT_ACCOUNT ? await accountHome(owner, client, accountId).catch(() => null) : null;
+  const report = await Promise.resolve(adapter.describe({ localDirectory: owner.paths?.localDirectory, store: owner.store, ...(ACCOUNT_CLIENTS.includes(client) ? { accountHome: home } : {}) })).catch(() => null);
+  return clientReport(client, report) !== null;
+}
 
 export async function changeAccounts(context, operation, input) {
   if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may change the accounts.');
   const fields = ACCOUNT_BODIES[operation];
   if (!fields) fail(422, 'invalid_body', 'The accounts operation is not valid.');
-  exact(input, fields); required(input, fields.filter(key => key !== 'label'));
+  exact(input, fields); required(input, fields.filter(key => !(ACCOUNT_OPTIONAL[operation] ?? []).includes(key)));
+  if ((operation === 'sign-in' || operation === 'sign-out') && Object.hasOwn(input, 'accountId') && !(typeof input.accountId === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(input.accountId))) fail(422, 'invalid_body', 'The account is not valid.');
   if (operation === 'remove' && input.confirmed !== true) fail(422, 'invalid_body', 'Confirmation is required.');
   const owner = ownerOf(context);
   if (context.active === false) fail(409, 'machine_unavailable', 'The machine is unavailable.');
+  // The report of the agents is built again at the next read after any change of the accounts (a sign-in that finishes in the
+  // provider's own window is seen by that read), not only at the start of the service.
+  const stale = () => { owner.agentsStale = true; };
+  // Sign in: ONEM1ND takes back an account it was signed out of; when the program still reports it signed in that is all, else the
+  // provider's own sign-in window opens and the provider list reads the result from the client afterwards (B21b).
+  if (operation === 'sign-in') {
+    const restored = await withLocks(owner.store, [`settings-operation:${owner.paths.machine}`], async () => {
+      const done = await restoreProvider(owner, { client: input.client, accountId: input.accountId ?? DEFAULT_ACCOUNT });
+      if (done) await publishMachineSettings(owner, 'agents');
+      return done;
+    });
+    stale();
+    const alreadyIn = restored && await programSignedIn(context, owner, input);
+    const signIn = alreadyIn ? { client: input.client, ...(input.accountId ? { accountId: input.accountId } : {}), state: 'restored' }
+      : await signInProvider({ ...owner, openTerminal: context.openTerminal ?? owner.openTerminal }, input);
+    // The window is open: the login ends there, later, so the next reads look for it.
+    if (signIn.state === 'opened') pendingSignIns(owner).set(accountKey(input.client, input.accountId ?? DEFAULT_ACCOUNT), (owner.now?.() ?? Date.now()) + SIGN_IN_WAIT_MS);
+    return { ...await readAccountsPanel(context), signIn };
+  }
   await withLocks(owner.store, [`settings-operation:${owner.paths.machine}`], async () => {
     if (operation === 'add') await addAccount(owner, input);
     else if (operation === 'confirm') await confirmDetected(owner, input);
     else if (operation === 'skip') await skipDetected(owner, input);
+    else if (operation === 'sign-out') await signOutProvider(owner, input);
     else await removeAccount(owner, input);
     // The pickers read each account's models and quota from the machine report.
     await publishMachineSettings(owner, 'agents');
   });
+  stale();
   return readAccountsPanel(context);
+}
+
+// ---- API keys, Local and local models (Settings > Agents) ----------------------------------------------------------------
+// A key is kept on this computer only: a request that names another machine is refused, and nothing here writes a request file
+// to the shared folder. An answer carries a key's name, provider, last four characters, state and origin, never its value.
+
+const KEY_BODIES = { add: ['machine', 'name', 'value'], import: ['machine', 'name'], replace: ['machine', 'value'], remove: ['machine'] };
+const MODEL_BODIES = ['machine'];
+
+function keyVault(owner) { return owner.vaultKeys ??= createVaultKeyProvider(owner.vaultKeyOptions ?? {}); }
+function localModels(owner) { return owner.localModels ??= createLocalModels({ env: owner.env, ...owner.ollama }); }
+
+export async function readKeysPanel(context) {
+  if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may read the saved keys.');
+  const owner = ownerOf(context);
+  // Each key that can start an agent carries the models one probe of its program found (the New agent card draws the key line from
+  // them); the first read after a start waits a few seconds for a probe, and a key with none carries an empty list.
+  const items = await listKeys(owner);
+  const withModels = await Promise.all(items.map(async item => {
+    const adapter = KEY_PROVIDERS[item.provider] && item.state === 'saved' ? (owner.adapters ?? {})[item.provider] : null;
+    if (!adapter) return { ...item, models: [] };
+    let timer;
+    const probed = await Promise.race([probeKey(owner, adapter, item.provider, item), new Promise(resolve => { timer = setTimeout(() => resolve(null), owner.keyProbeWaitMs ?? 4000); timer.unref?.(); })]);
+    clearTimeout(timer);
+    return { ...item, models: probed?.models ?? [] };
+  }));
+  return { vault: keyVault(owner).state(), items: withModels };
+}
+
+async function thisComputer(context, owner, machine) {
+  if (typeof machine !== 'string' || machine !== owner.paths.machine || !await machineOnline(context, machine)) fail(409, 'machine_unavailable', 'This is kept on the computer that holds it; that computer is unavailable.');
+}
+
+// Vault's own codes become the service's: locked, waiting for the person's approval in Vault, not there, or not giving keys to ONEM1ND.
+function vaultFailure(error) {
+  if (error instanceof CoreError) return error;
+  switch (error?.code) {
+    case 'locked': return new CoreError(423, 'vault_locked', 'Vault is locked.');
+    case 'key_approval_required': return new CoreError(403, 'vault_approval_required', 'Approve the key in Vault.');
+    case 'not_installed': case 'invalid_install': case 'unavailable': return new CoreError(409, 'vault_missing', 'Vault was not found on this computer.');
+    default: return new CoreError(409, 'vault_refused', 'Vault does not give keys to this app.');
+  }
+}
+
+// One Vault entry becomes one saved key. Vault holding several entries is not drawn, so it is refused and not guessed.
+// From Vault on a saved key's card (`keyId`, the Executor's decision on QA round 2, finding 4) fills that same card: the value is
+// replaced under the key's own name, the only case where a name that is taken is accepted.
+async function importFromVault(owner, { name, keyId }) {
+  const vault = keyVault(owner);
+  if (!vault.installed()) fail(409, 'vault_missing', 'Vault was not found on this computer.');
+  const label = validateKeyName(name);
+  const saved = await listKeys(owner);
+  const card = keyId === undefined ? null : saved.find(item => item.id === keyId);
+  if (keyId !== undefined && !card) fail(404, 'key_not_found', 'The key does not exist.');
+  if (saved.some(item => item.name.toLowerCase() === label.toLowerCase() && item.id !== card?.id)) fail(409, 'key_name_taken', 'A key with that name already exists.');
+  if (card && card.name.toLowerCase() !== label.toLowerCase()) fail(422, 'invalid_body', 'The name is not the name of that key.');
+  let value;
+  try {
+    const entries = await vault.list();
+    if (!entries.length) fail(409, 'vault_no_key', 'Vault holds no key for ONEM1ND.');
+    if (entries.length > 1) fail(409, 'vault_many_keys', 'Vault holds more than one key; choosing one is not available yet.');
+    value = await vault.getKey(entries[0].id);
+  } catch (error) { throw vaultFailure(error); }
+  if (!card) return addKey(owner, { name, value, origin: 'vault' });
+  await replaceKey(owner, card.id, { value });
+  // replaceKey records a typed key; this one came from Vault (the card reads "Imported from Vault.", 2-2e).
+  const file = apiKeysPath(owner), record = await readKeys(owner);
+  const item = record.keys.find(entry => entry.id === card.id);
+  item.origin = 'vault';
+  await assertNoLinks(file);
+  await atomicWrite(owner.store, file, Buffer.from(`${JSON.stringify(record)}\n`), { privateFile: true });
+  return keyView(item);
+}
+
+export async function changeKeys(context, operation, input, keyId = null) {
+  if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may change the saved keys.');
+  const fields = KEY_BODIES[operation];
+  if (!fields) fail(422, 'invalid_body', 'The key operation is not valid.');
+  // An import may name the saved key whose card it fills (`keyId`).
+  exact(input, operation === 'import' ? [...fields, 'keyId'] : fields); required(input, fields);
+  if (Object.hasOwn(input, 'keyId') && !(text(input.keyId, 128) && input.keyId)) fail(422, 'invalid_body', 'The key is not valid.');
+  const owner = ownerOf(context);
+  await thisComputer(context, owner, input.machine);
+  return withLocks(owner.store, [`settings-operation:${owner.paths.machine}`], async () => {
+    let body;
+    if (operation === 'add') body = await addKey(owner, input);
+    else if (operation === 'import') body = await importFromVault(owner, input);
+    else if (operation === 'replace') body = await replaceKey(owner, keyId, input);
+    else body = await removeKey(owner, keyId);
+    // The pickers read what each program can use from the machine report.
+    await publishMachineSettings(owner, 'agents');
+    return body;
+  });
+}
+
+// Lyra and Ollama on this computer: whether each is found and whether ONEM1ND uses it. `found` and the state come from the programs
+// themselves; a program ONEM1ND turned off reads `off` whatever it is doing. Reading starts nothing.
+async function localAnswer(owner) {
+  const models = localModels(owner), choice = await readLocalChoice(owner);
+  const [lyra, ollama, computer, folders, found, problem] = await Promise.all([readLyraLocal(owner.lyra ?? {}, choice.lyra ? owner.adapters?.lyra ?? null : null, owner), models.probe(), models.computer(), foundInFolders(owner),
+    foundByFind(owner), recordProblem(owner)]);
+  // A program the install put in its own folder is found even when this service started before it and does not have it on its Path;
+  // one the person found with Find is found where Find saw it.
+  const lyraFound = lyra.found || (!owner.lyra?.find && folders.lyra) || Boolean(found.lyra), ollamaFound = ollama.found || (!owner.ollama?.find && folders.ollama) || Boolean(found.ollama);
+  const install = program => { const state = installPublic(owner, program); return state ? { install: state } : {}; };
+  // `record`: the installer's record cannot be written (not setup's, or another computer's); Settings names the file and starts no install.
+  return { lyra: { ...(choice.lyra ? lyra : { state: 'off' }), found: lyraFound, ...install('lyra') }, ollama: { found: ollamaFound, state: choice.ollama ? ollama.state : 'off', ...install('ollama') }, computer,
+    ...(problem ? { record: { file: problem.file } } : {}) };
+}
+
+// Which of the two are on this computer now, as the panel reads it.
+async function localFound(owner) {
+  const answer = await localAnswer(owner);
+  return { lyra: answer.lyra.found === true, ollama: answer.ollama.found === true };
+}
+
+// After the last file of an install: the program is turned on in setup's record and started the way Turn on starts it.
+async function finishLocalInstall(owner, program) {
+  await withLocks(owner.store, [`settings-operation:${owner.paths.machine}`], async () => {
+    await writeLocalChoice(owner, nextLocalChoice(await readLocalChoice(owner), program, true));
+  });
+  if (program === 'lyra') await wakeProgram(owner, 'ollama');
+  await wakeProgram(owner, program);
+  await publishMachineSettings(owner, 'agents');
+  owner.agentsStale = true;
+}
+
+// Install Lyra or Ollama from Settings (Tom, 2026-12-03). The route answers at once with the panel; the download runs on and the
+// panel carries its progress (engine/service/local-install.mjs). Asking again while it runs changes nothing; asking after a failure
+// starts it again.
+export async function installLocal(context, program, input) {
+  if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may install Local programs.');
+  exact(input, ['machine']); required(input, ['machine']);
+  if (!INSTALL_PROGRAMS.includes(program)) fail(404, 'program_not_found', 'There is no such local program.');
+  const owner = ownerOf(context);
+  await thisComputer(context, owner, input.machine);
+  const found = await localFound(owner);
+  const state = installPublic(owner, program);
+  if (state && state.phase !== 'failed') return localAnswer(owner);
+  if (installRunning(owner)) fail(409, 'install_running', 'Another program is being installed.');
+  // The install ends by writing the installer's record: one that cannot be written stops it here, before anything is downloaded.
+  if (await recordProblem(owner)) fail(422, 'corrupt_resource', 'The installer record is not valid; it is left as it is.');
+  void startInstall(owner, program, found, name => finishLocalInstall(owner, name)).catch(() => {});
+  return localAnswer(owner);
+}
+
+export async function readLocalPanel(context) {
+  if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may read Local.');
+  return localAnswer(ownerOf(context));
+}
+
+// A program that is installed and not running is started, then waited for a few seconds; one that is running is left as it is.
+async function wakeProgram(owner, program) {
+  const running = program === 'ollama' ? (await localModels(owner).probe()).state === 'on' : Boolean(await (owner.lyra?.discover ?? discoverLyra)(owner.lyra ?? {}));
+  if (running) return;
+  const found = (await localFound(owner))[program];
+  if (!found || !await startProgram(owner, program)) return;
+  for (let waited = 0; waited < (owner.startWaitMs ?? 8000); waited += 250) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (program === 'ollama' ? (await localModels(owner).probe()).state === 'on' : Boolean(await (owner.lyra?.discover ?? discoverLyra)(owner.lyra ?? {}))) return;
+  }
+}
+
+// Turn Lyra or Ollama on or off for ONEM1ND. ONEM1ND keeps the choice on this computer; it never stops or removes the program.
+export async function changeLocal(context, program, input) {
+  if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may change Local.');
+  exact(input, ['machine', 'on']); required(input, ['machine', 'on']);
+  if (!LOCAL_PROGRAMS.includes(program)) fail(404, 'program_not_found', 'There is no such local program.');
+  if (typeof input.on !== 'boolean') fail(422, 'invalid_body', 'On must be true or false.');
+  const owner = ownerOf(context);
+  await thisComputer(context, owner, input.machine);
+  return withLocks(owner.store, [`settings-operation:${owner.paths.machine}`], async () => {
+    const next = nextLocalChoice(await readLocalChoice(owner), program, input.on);
+    await writeLocalChoice(owner, next);
+    // Ollama off: ONEM1ND lets go of its own downloads (Ollama keeps the parts it has); the program itself is left running.
+    if (!next.ollama) localModels(owner).close();
+    if (input.on) {
+      if (program === 'lyra') await wakeProgram(owner, 'ollama');
+      await wakeProgram(owner, program);
+    }
+    // The pickers read what ONEM1ND can use from the machine report.
+    await publishMachineSettings(owner, 'agents');
+    owner.agentsStale = true;
+    return localAnswer(owner);
+  });
+}
+
+async function assertOllamaUsed(owner) {
+  if (!(await readLocalChoice(owner)).ollama) fail(409, 'ollama_off', 'Ollama is turned off in ONEM1ND.');
+}
+
+export async function readLocalModels(context, query = {}) {
+  if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may read the local models.');
+  const owner = ownerOf(context);
+  await assertOllamaUsed(owner);
+  return localModels(owner).list(query);
+}
+
+export async function changeLocalModel(context, operation, input, params = {}) {
+  if (context.principal?.audience !== 'desktop') fail(403, 'forbidden', 'Only the desktop may change the local models.');
+  exact(input, MODEL_BODIES); required(input, MODEL_BODIES);
+  const owner = ownerOf(context);
+  await thisComputer(context, owner, input.machine);
+  await assertOllamaUsed(owner);
+  const models = localModels(owner);
+  return operation === 'remove' ? models.remove(params.modelId) : models.act(params.modelId, params.action);
 }
 
 export async function mutateMachineSettings(context, operation, input, id = null) {
@@ -854,10 +1195,10 @@ export async function processSettingsRequests(context) {
   context = ownerOf(context);
   const root = absolute(context, 'user/relay/settings-requests');
   await assertNoLinks(root, { root: context.paths.mind });
-  const sources = await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const sources = await listDurableDirectory(root, { withFileTypes: true });
   for (const source of sources) {
     if (!source.isDirectory() || source.isSymbolicLink()) continue;
-    const names = await readdir(path.join(root, source.name));
+    const names = await listDurableDirectory(path.join(root, source.name));
     for (const name of names) {
       if (!name.endsWith('.json') || !isUuid(name.slice(0, -5))) continue;
       const request = await json(context, `user/relay/settings-requests/${source.name}/${name}`);
@@ -1002,6 +1343,28 @@ function replaceListSection(source, title, lines) {
   const pattern = new RegExp(`(^## ${title}\\r?\\n)([\\s\\S]*?)(?=^## |$(?![\\s\\S]))`, 'm');
   if (!pattern.test(source)) return `${source}${source.endsWith('\n') || !source ? '' : '\n'}\n## ${title}\n${lines.join('\n')}\n`;
   return source.replace(pattern, (_match, header) => `${header}${lines.join('\n')}\n\n`);
+}
+
+// A repository cluster files its agents under a project, and Relay only knows the projects the routes list. A project
+// that is not listed yet is added to the routes and to this machine's paths, in the same change that files agents in it.
+export async function listedProjectEntries(context, projects) {
+  const routePath = absolute(context, 'user/routes.md'), routeBytes = await readBytes(context.store, routePath);
+  const source = routeBytes?.toString('utf8') ?? '', listed = new Set(parseRoutes(source).projects.map(project => project.name.toLowerCase()));
+  const missing = projects.filter(project => project.localPath && !listed.has(project.name.toLowerCase()));
+  if (!missing.length) return [];
+  const mappingPath = machineRecordPath(context.paths.mind, context.paths.machine), mappingBytes = await readBytes(context.store, mappingPath);
+  const { record: current } = await readMachineRecord(context.paths.mind, context.paths.machine);
+  const paths = [...(current?.paths ?? [])];
+  for (const project of missing) if (!paths.some(item => item.name.toLowerCase() === project.name.toLowerCase())) paths.push({ name: project.name, path: project.localPath });
+  const section = (text, title, lines) => {
+    const after = replaceListSection(text, title, lines);
+    return Buffer.from(text.includes('\r\n') ? after.replace(/\r?\n/g, '\r\n') : after);
+  };
+  const known = (source.match(/^## Projects\r?\n([\s\S]*?)(?=^## |$(?![\s\S]))/m)?.[1] ?? '').trimEnd().split(/\r?\n/).filter(Boolean);
+  const machine = mappingBytes?.toString('utf8') ?? serializeMachineRecord({ machine: context.paths.machine, mind: context.paths.mind, setup: 'done', agents: [], paths: [], excluded: [] });
+  return [{ resource: 'cluster-project-routes', recordPath: routePath, beforeRevision: revisionOf(routeBytes), beforeBytes: routeBytes, afterBytes: section(source, 'Projects', [...known, ...missing.map(project => `- ${project.name}`)]) },
+    { resource: `cluster-project-mapping:${context.paths.machine}`, recordPath: mappingPath, beforeRevision: revisionOf(mappingBytes), beforeBytes: mappingBytes,
+      afterBytes: section(machine, 'Paths', paths.map(item => `- ${item.name}: ${item.path}`)), private: true }];
 }
 
 // Plan the existing route, machine mapping and signed report together. Checkout
@@ -1201,8 +1564,9 @@ export async function answerDiscoveryOffer(context, offerId, input) {
       used.add(name.toLowerCase()); projects.push({ name, title: project.name, localPath: identity.path, identity });
     }
     const prepared = await prepareRepositoryClusters(context, projects, { cache });
+    const listing = await listedProjectEntries(context, projects);
     const result = { clusters: prepared.clusters, dismissed: true };
-    await commitChange(context, { id: randomUUID(), entries: [...prepared.entries, { resource: 'discovery-offer', recordPath: saved.file,
+    await commitChange(context, { id: randomUUID(), entries: [...prepared.entries, ...listing, { resource: 'discovery-offer', recordPath: saved.file,
       beforeRevision: revisionOf(saved.bytes), beforeBytes: saved.bytes, afterBytes: bytes({ ...record, dismissed: true }), private: true }],
       events: prepared.events, response: { status: 200, body: result } });
     await refreshClusterProjects(context);
@@ -1237,7 +1601,11 @@ export async function createClusterLink(context, input) {
     const localPath = await realpath(input.path), mapping = await readClusterMappings(context);
     const identity = input.kind === 'repository' ? await readRepositoryIdentity(localPath, ownerOf(context)) : null;
     if (Object.values(mapping.record.links).some(link => identity ? link.repositoryId === identity.id : link.kind === 'folder' && link.localPath && pathKey(link.localPath) === pathKey(localPath))) fail(409, 'cluster_changed', 'The directory already has a canonical mapping.');
-    const link = identity ? { kind: 'repository', projectId: `repo-${identity.id.slice(0, 8)}` } : { kind: 'folder', folderId: randomUUID() };
+    // A repository the mind already lists keeps its name.
+    const here = identity && [localPath, ...(identity.worktrees ?? []).map(tree => tree.path)].map(pathKey);
+    const listed = identity && (context.projects ?? ownerOf(context).projects ?? []).find(project => project.localPath && here.includes(pathKey(project.localPath))
+      && !mapping.record.links[`repository:${project.name}`]);
+    const link = identity ? { kind: 'repository', projectId: listed?.name ?? `repo-${identity.id.slice(0, 8)}` } : { kind: 'folder', folderId: randomUUID() };
     mapping.record.links[mappingKey(link)] = { ...link, machine: input.machine, localPath, identity: await directoryIdentity(localPath), repositoryId: identity?.id ?? null, worktrees: identity?.worktrees ?? [] };
     const after = bytes(mapping.record), result = { link, revision: revisionOf(after) };
     await commitChange(context, { id: randomUUID(), entries: [{ resource: 'cluster-mappings', recordPath: mapping.file, beforeRevision: revisionOf(mapping.bytes), beforeBytes: mapping.bytes, afterBytes: after, private: true }], events: [], response: { status: 201, body: result } });

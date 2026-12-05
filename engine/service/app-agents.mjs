@@ -1,5 +1,7 @@
+import { acceptedPolicy } from '../relay/record-auth.mjs';
+import { readDurableFile } from '../relan/durable-files.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { createPersonRelay } from '../relay/person.mjs';
 import { wakeCanRun } from '../relay/store.mjs';
@@ -80,8 +82,9 @@ async function person(context) {
       const now = scoped.now();
       for (const session of view.sessions.filter((item) => item.unitId === unitId && item.state !== 'stopped' && item.wake?.enabled === true)) {
         const key = createHash('sha256').update(JSON.stringify([session.unitId, session.nativeSessionId, session.client, session.machine])).digest('hex');
+        const bytes = await readDurableFile(path.join(scoped.paths.mind, 'user', 'relay', 'wake', 'policies', `${key}.json`));
         let policy;
-        try { policy = JSON.parse(await readFile(path.join(scoped.paths.mind, 'user', 'relay', 'wake', 'policies', `${key}.json`), 'utf8')); } catch { continue; }
+        try { policy = acceptedPolicy(scoped.paths, key, JSON.parse(bytes)); } catch { continue; }
         if (wakeCanRun(policy, now)) return true;
       }
       return false;

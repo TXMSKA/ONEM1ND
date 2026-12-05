@@ -1,7 +1,9 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { request } from 'node:http';
-import { createServer } from 'node:net';
+import { createServer, Server } from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { describe, test } from 'node:test';
@@ -9,12 +11,12 @@ import assert from 'node:assert/strict';
 import { addScreen, newSketch, rectangleNode } from '../features/blueprint/review/sketch-format.mjs';
 import { approvalRevision } from '../engine/service/approvals.mjs';
 import { createNativeAdapter } from '../engine/service/adapters.mjs';
-import { eligibleAddresses } from '../engine/service/home.mjs';
+import { eligibleAddresses, openHome } from '../engine/service/home.mjs';
 import { composeCore } from '../engine/service/service.mjs';
 import { writeBeat } from '../engine/service/service.mjs';
 import { createEventBus } from '../engine/service/events.mjs';
 import { readContent, readMachineSettings } from '../engine/service/settings.mjs';
-import { BROWSER_STATIC_FILES, routeTable, serveEvents } from '../engine/service/http.mjs';
+import { BROWSER_STATIC_FILES, createHttpServer, readJsonBody, routeTable, serveEvents } from '../engine/service/http.mjs';
 import { dispose, makeCoreFixture } from './core-fixture.mjs';
 import { hashBytes } from '../engine/service/identity.mjs';
 import { withLocalChanges } from '../engine/service/store.mjs';
@@ -557,7 +559,7 @@ test('unit, lead, layout and settings changes reach the running pulse', async (t
   assert.equal(notified.every((id) => typeof id === 'string' && id.length > 0), true);
 });
 
-test('home enable is memory-only and loopback cannot exchange it', async (t) => {
+test('home access holds no key, the old exchange is not a route, and a phone asks only on the home network', async (t) => {
   const fixture = await makeCoreFixture();
   const listeners = [];
   const core = await composeCore({
@@ -587,24 +589,17 @@ test('home enable is memory-only and loopback cannot exchange it', async (t) => 
     token: core.bootstrap.secret,
     body: { embedded: false, hostOrigin: null, look: null, language: null },
   });
-  const key = randomUUID();
-  const opened = await call(core.http.port, 'POST', '/api/v1/settings/home-network', {
-    token: local.json.data.token,
-    body: { enabled: true },
-    headers: { 'idempotency-key': key },
+  // Add a phone opens home access (B21e). It holds no key or code: a phone is let in only through the approved pairing, and it
+  // asks only on the home listener, never on loopback.
+  const pairing = await call(core.http.port, 'POST', '/api/v1/devices/pairing', {
+    token: local.json.data.token, body: { open: true }, headers: { 'idempotency-key': randomUUID() },
   });
-  assert.equal(opened.status, 201);
-  assert.equal(typeof opened.json.data.key, 'string');
-  const again = await call(core.http.port, 'POST', '/api/v1/settings/home-network', {
-    token: local.json.data.token,
-    body: { enabled: true },
-    headers: { 'idempotency-key': key },
-  });
-  assert.equal(again.json.meta.replayed, true);
-  assert.equal(again.json.data.key, opened.json.data.key);
-  const exchanged = await call(core.http.port, 'POST', '/api/v1/auth/home', { body: { key: opened.json.data.key } });
-  assert.equal(exchanged.status, 403);
-  assert.equal(JSON.stringify(opened.json.error ?? {}).includes(opened.json.data.key), false);
+  assert.equal(pairing.status, 200);
+  for (const field of ['key', 'code']) assert.equal(Object.hasOwn(core.http.home.grant, field), false, field);
+  const exchanged = await call(core.http.port, 'POST', '/api/v1/auth/home', { body: { key: 'k'.repeat(43) } });
+  assert.deepEqual([exchanged.status, exchanged.json.error.code], [404, 'not_found']);
+  const asked = await call(core.http.port, 'POST', '/api/v1/auth/phone', { body: { action: 'ask' } });
+  assert.deepEqual([asked.status, asked.json.error.code], [403, 'forbidden']);
 });
 
 test('a home listener keeps denial status, headers and the body deadline', async (t) => {
@@ -626,18 +621,14 @@ test('a home listener keeps denial status, headers and the body deadline', async
     token: core.bootstrap.secret,
     body: { embedded: false, hostOrigin: null, look: null, language: null },
   });
-  const opened = await call(core.http.port, 'POST', '/api/v1/settings/home-network', {
-    token: local.json.data.token,
-    body: { enabled: true },
-    headers: { 'idempotency-key': randomUUID() },
-  });
-  assert.equal(opened.status, 201);
+  const opened = { json: { data: await openHome(core.http.home, {}) } };
   const origin = new URL(opened.json.data.addresses[0].origin);
-  const denied = await lanCall(origin, 'POST', '/api/v1/auth/home', { code: '000000' });
-  assert.equal(denied.status, 401);
-  assert.equal(denied.json.error.code, 'invalid_home_key');
-  assert.equal(denied.json.error.details.triesLeft, 4);
+  const denied = await lanCall(origin, 'POST', '/api/v1/auth/phone', { action: 'poll', id: 'unknown', poll: 'p'.repeat(32) });
+  assert.equal(denied.status, 404);
+  assert.equal(denied.json.error.code, 'pairing_unknown');
   assert.equal(denied.raw.length > 0, true);
+  const gone = await lanCall(origin, 'POST', '/api/v1/auth/home', { code: '000000' });
+  assert.deepEqual([gone.status, gone.json.error.code], [404, 'not_found'], 'the old exchange is not a route on the home network either');
   assert.equal(denied.headers['cache-control'], 'no-store');
   assert.equal(denied.headers['x-content-type-options'], 'nosniff');
   assert.equal(denied.headers['referrer-policy'], 'no-referrer');
@@ -649,35 +640,14 @@ test('a home listener keeps denial status, headers and the body deadline', async
   assert.equal(desktop.json.error.code, 'forbidden');
   assert.equal(desktop.headers['cache-control'], 'no-store');
   assert.equal(desktop.raw.length > 0, true);
-  for (let count = 3; count >= 1; count -= 1) {
-    const failure = await lanCall(origin, 'POST', '/api/v1/auth/home', { code: '000000' });
-    assert.equal(failure.status, 401);
-    assert.equal(failure.json.error.details.triesLeft, count);
-  }
-  const locked = await lanCall(origin, 'POST', '/api/v1/auth/home', { code: '000000' });
-  assert.equal(locked.status, 429);
-  assert.equal(locked.json.error.code, 'pairing_locked');
-  assert.equal(locked.headers['retry-after'], '600');
-  assert.equal(Date.parse(locked.json.error.details.lockedUntil), fixture.clock.now + 600000);
-  const serialized = JSON.stringify(locked.json);
-  for (const secret of ['000000', opened.json.data.key, opened.json.data.shortCode]) assert.equal(serialized.includes(secret), false);
-  fixture.clock.now += 599999;
-  assert.equal((await lanCall(origin, 'POST', '/api/v1/auth/home', { code: opened.json.data.shortCode })).status, 429);
-  fixture.clock.now += 1;
-  assert.equal((await lanCall(origin, 'POST', '/api/v1/auth/home', { code: opened.json.data.shortCode })).status, 200);
-  for (let attempt = 0; attempt < 5; attempt++) await lanCall(origin, 'POST', '/api/v1/auth/home', { code: '000000' });
-  const replacement = await call(core.http.port, 'POST', '/api/v1/settings/home-network', {
-    token: local.json.data.token, body: { enabled: true }, headers: { 'idempotency-key': randomUUID() },
-  });
-  assert.equal(replacement.status, 201);
-  assert.equal((await lanCall(new URL(replacement.json.data.addresses[0].origin), 'POST', '/api/v1/auth/home', { code: replacement.json.data.shortCode })).status, 200);
+  const replacement = { json: { data: await openHome(core.http.home, {}) } };
   const stalledOrigin = new URL(replacement.json.data.addresses[0].origin);
   const stalled = await new Promise((resolve) => {
     const req = request({
       host: stalledOrigin.hostname,
       port: stalledOrigin.port,
       method: 'POST',
-      path: '/api/v1/auth/home',
+      path: '/api/v1/auth/phone',
       headers: {
         host: stalledOrigin.host,
         'content-type': 'application/json',
@@ -963,6 +933,10 @@ test('every contract route has a success result and an authority or boundary fai
       },
       commitContext: async input => contextReplacements.get(input.requestId)?.generationId === input.replacement.generationId,
     } },
+    // Ollama is a server that is not there, and the keys use a sealer of the test: no program of the computer is reached.
+    ollama: { url: 'http://127.0.0.1:1', find: async () => null, memory: async () => 32 * 1024 ** 3, graphicsMemory: async () => 8 * 1024 ** 3 },
+    keySeal: async bytes => Buffer.from(Buffer.from(bytes).map(byte => byte ^ 0x5a)).toString('base64'),
+    keyUnseal: async text => Buffer.from(Buffer.from(text, 'base64').map(byte => byte ^ 0x5a)),
     // Configuration review uses its injected owner handlers.
     settingsHandlers: {
       preview: async ({ context }) => ({ previewId: randomUUID(), revision: (await readMachineSettings(context, fixture.machine, 'agents')).revision, expiresAt: new Date(fixture.clock.now + 30000).toISOString(), changes: [], restartRequired: false }),
@@ -976,6 +950,8 @@ test('every contract route has a success result and an authority or boundary fai
   });
   clearInterval(core.runtime.beatTimer);
   core.runtime.beatTimer = null;
+  // Route coverage controls its own disk mutations; background observation is exercised by the lifecycle tests.
+  await core.runtime.unwatchProject();
   await core.runtime.pulse.close().done;
   await core.runtime.reconciling;
   t.after(async () => {
@@ -1069,7 +1045,7 @@ test('every contract route has a success result and an authority or boundary fai
     }
     if (template === '/settings') {
       assert.equal(response.json.data.service.machine, fixture.machine);
-      assert.equal(response.json.data.service.version, '1.0.0-beta.1');
+      assert.equal(response.json.data.service.version, '1.0.0');
       assert.equal(response.json.data.service.state, 'running');
       assert.equal(response.json.data.service.startWithWindows, false);
     }
@@ -1087,6 +1063,38 @@ test('every contract route has a success result and an authority or boundary fai
   assert.equal(accountsReport.json.data.clients.claude[0].id, 'default');
   expectStatus(await call(port, 'GET', '/api/v1/settings/accounts?unknown=true', { token }), 400, 'accounts unknown query');
   hit('GET', '/settings/accounts');
+  // Saved keys (P11): the list, add, replace, remove and import, each with the value of the test only; the answers are read in
+  // service-api-keys, vault-keys and key-never-printed. Local and the model list read an Ollama that is not running.
+  const idem = () => ({ 'idempotency-key': randomUUID() });
+  const keyBody = extra => ({ machine: fixture.machine, ...extra });
+  const keyValue = 'sk-test-ROUTE0123456789coverage-0001';
+  const keyList = await call(port, 'GET', '/api/v1/settings/keys', { token });
+  expectStatus(keyList, 200, '/settings/keys'); hit('GET', '/settings/keys');
+  assert.deepEqual(keyList.json.data, { vault: 'missing', items: [] });
+  expectStatus(await call(port, 'GET', '/api/v1/settings/keys?unknown=true', { token }), 400, 'keys unknown query');
+  const savedKey = await call(port, 'POST', '/api/v1/settings/keys', { token, body: keyBody({ name: 'Route', value: keyValue }), headers: idem() });
+  expectStatus(savedKey, 201, 'save a key'); hit('POST', '/settings/keys');
+  assert.equal(savedKey.raw.includes(keyValue), false);
+  const keyId = savedKey.json.data.id;
+  const replacedKey = await call(port, 'POST', `/api/v1/settings/keys/${keyId}/replace`, { token, body: keyBody({ value: `${keyValue}2` }), headers: idem() });
+  expectStatus(replacedKey, 200, 'replace a key'); hit('POST', '/settings/keys/:keyId/replace');
+  assert.equal(replacedKey.json.data.last4, '0012');
+  const importRefused = await call(port, 'POST', '/api/v1/settings/keys/import', { token, body: keyBody({ name: 'Vault' }), headers: idem() });
+  expectStatus(importRefused, 409, 'import with no Vault'); hit('POST', '/settings/keys/import');
+  assert.equal(importRefused.json.error.code, 'vault_missing');
+  expectStatus(await call(port, 'DELETE', `/api/v1/settings/keys/${keyId}`, { token, body: keyBody({}), headers: idem() }), 200, 'remove a key'); hit('DELETE', '/settings/keys/:keyId');
+  const localReport = await call(port, 'GET', '/api/v1/settings/local', { token });
+  expectStatus(localReport, 200, '/settings/local'); hit('GET', '/settings/local');
+  assert.deepEqual(localReport.json.data.ollama, { found: false, state: 'off' });
+  assert.deepEqual(localReport.json.data.computer, { memoryBytes: 32 * 1024 ** 3, graphicsMemoryBytes: 8 * 1024 ** 3 });
+  const modelsOff = await call(port, 'GET', '/api/v1/settings/local-models', { token });
+  expectStatus(modelsOff, 409, '/settings/local-models with Ollama off'); hit('GET', '/settings/local-models');
+  assert.equal(modelsOff.json.error.code, 'ollama_off');
+  expectStatus(await call(port, 'GET', '/api/v1/settings/local-models?unknown=true', { token }), 400, 'models unknown query');
+  const modelOff = await call(port, 'POST', '/api/v1/settings/local-models/qwen2.5-7b/download', { token, body: keyBody({}), headers: idem() });
+  expectStatus(modelOff, 409, 'download with Ollama off'); hit('POST', '/settings/local-models/:modelId/:action');
+  expectStatus(await call(port, 'POST', '/api/v1/settings/local-models/nope/download', { token, body: keyBody({}), headers: idem() }), 404, 'unknown model');
+  expectStatus(await call(port, 'DELETE', '/api/v1/settings/local-models/qwen2.5-7b', { token, body: keyBody({}), headers: idem() }), 409, 'remove with Ollama off'); hit('DELETE', '/settings/local-models/:modelId');
   const knownBinary = path.join(fixture.root, 'codex.cmd');
   await writeFile(knownBinary, 'Fixture binary; never executed.\n');
   const agentsReport = await call(port, 'GET', '/api/v1/settings/agents', { token });
@@ -1100,6 +1108,12 @@ test('every contract route has a success result and an authority or boundary fai
     ['POST', '/settings/accounts/confirm', '/settings/accounts/confirm', { client: 'codex', home: spareCodex, label: 'Extra' }],
     ['POST', '/settings/accounts/skip', '/settings/accounts/skip', { client: 'claude', home: spareClaude }],
     ['POST', '/settings/accounts/remove', '/settings/accounts/remove', { client: 'claude', accountId: 'second', confirmed: true }],
+    // P15: sign out of ONEM1ND only (the sign-in that follows takes the record away), and Local on or off for ONEM1ND (answers: p15-agents.test.mjs).
+    ['POST', '/settings/accounts/sign-out', '/settings/accounts/sign-out', { client: 'codex', accountId: 'default' }],
+    ['POST', '/settings/accounts/sign-in', '/settings/accounts/sign-in', { client: 'codex' }],
+    ['POST', '/settings/local/:program', '/settings/local/ollama', { machine: fixture.machine, on: false }],
+    // P16: Install from Local (answers: p16b-local-install.test.mjs); with no stand-ins the test runner downloads nothing.
+    ['POST', '/settings/local/:program/install', '/settings/local/ollama/install', { machine: fixture.machine }],
     ['POST', '/settings/agents/scan', '/settings/agents/scan', { machine: fixture.machine }],
     ['POST', '/settings/agents/find', '/settings/agents/find', { machine: fixture.machine, client: 'codex', path: knownBinary }],
     ['POST', '/settings/agents/:client/preview', '/settings/agents/codex/preview', { machine: fixture.machine, mode: 'on-demand', target: 'cli', allowGit: false }],
@@ -1142,9 +1156,8 @@ test('every contract route has a success result and an authority or boundary fai
     }
     hit(method, template);
   }
-  const homeDenied = await call(port, 'POST', '/api/v1/auth/home', { body: { key: 'not-a-grant' } });
-  expectStatus(homeDenied, 403, 'auth home');
-  hit('POST', '/auth/home');
+  // The old exchange of a key or a code is not a route (B21e): a phone is let in only through the approved pairing.
+  expectStatus(await call(port, 'POST', '/api/v1/auth/home', { body: { key: 'not-a-grant' } }), 404, 'the old home exchange');
 
   const created = await call(port, 'POST', '/api/v1/units', {
     token,
@@ -1189,16 +1202,16 @@ test('every contract route has a success result and an authority or boundary fai
     token, body: { machine: fixture.machine, runsIn, useAsDefault: false, expectedRevision: led.json.data.revision }, headers: { 'idempotency-key': randomUUID() },
   });
   expectStatus(chosen, 200, 'stored runtime'); hit('PATCH', '/units/:unitId/runs-in');
-  // Automatic native work is one grant for one agent and its client, created only by the desktop.
+  // Ask first is one grant for one agent and its client, created only by the desktop.
   const builder = await call(port, 'GET', '/api/v1/units/root:builder', { token });
   const claudeChoice = { client: 'claude', model: 'strong', effort: 'high', mode: null };
   expectStatus(await call(port, 'PATCH', '/api/v1/units/root:builder/runs-in', { token, body: { machine: fixture.machine, runsIn: claudeChoice, useAsDefault: false, expectedRevision: builder.json.data.revision },
     headers: { 'idempotency-key': randomUUID() } }), 200, 'Claude Code runtime');
   const grantsBefore = (await call(port, 'GET', '/api/v1/settings/permissions', { token })).json.data;
-  const grant = { machine: fixture.machine, unitId: 'root:builder', client: 'claude', action: 'native.automatic', expectedRevision: grantsBefore.revision }, grantKey = randomUUID();
+  const grant = { machine: fixture.machine, unitId: 'root:builder', client: 'claude', action: 'native.ask-first', expectedRevision: grantsBefore.revision }, grantKey = randomUUID();
   for (const denied of [phoneCredential.token, settingsAgent.token]) expectStatus(await call(port, 'POST', '/api/v1/settings/permissions', { token: denied, body: grant, headers: { 'idempotency-key': randomUUID() } }), 403, 'grant authority');
   expectStatus(await call(port, 'POST', '/api/v1/settings/permissions', { token, body: { ...grant, unknown: true }, headers: { 'idempotency-key': randomUUID() } }), 400, 'grant unknown body');
-  for (const [override, status, code] of [[{ action: 'git.commit' }, 422, 'invalid_body'], [{ client: 'codex' }, 422, 'invalid_body'], [{ expectedRevision: null }, 422, 'invalid_body'],
+  for (const [override, status, code] of [[{ action: 'git.commit' }, 422, 'invalid_body'], [{ client: 'lyra' }, 422, 'invalid_body'], [{ expectedRevision: null }, 422, 'invalid_body'],
     [{ unitId: 'root:missing' }, 404, 'unit_not_found'], [{ client: 'cursor' }, 409, 'scope_unresolved'], [{ machine: 'OFFLINE' }, 409, 'machine_unavailable'],
     [{ expectedRevision: 'f'.repeat(64) }, 409, 'revision_conflict']]) {
     const refused = await call(port, 'POST', '/api/v1/settings/permissions', { token, body: { ...grant, ...override }, headers: { 'idempotency-key': randomUUID() } });
@@ -1206,9 +1219,9 @@ test('every contract route has a success result and an authority or boundary fai
   }
   assert.deepEqual((await call(port, 'GET', '/api/v1/settings/permissions', { token })).json.data.agentPermissions, grantsBefore.agentPermissions, 'a refused grant changes nothing');
   const granted = await call(port, 'POST', '/api/v1/settings/permissions', { token, body: grant, headers: { 'idempotency-key': grantKey } });
-  expectStatus(granted, 201, 'grant automatic work');
+  expectStatus(granted, 201, 'grant ask first');
   assert.equal(routeTable().find(route => route.method === 'POST' && route.template === '/settings/permissions').operation, 'settings.write');
-  assert.deepEqual(granted.json.data.permission.actions, ['native.automatic']);
+  assert.deepEqual(granted.json.data.permission.actions, ['native.ask-first']);
   assert.equal(granted.json.data.permission.unitId, 'root:builder'); assert.equal(granted.json.data.permission.client, 'claude');
   assert.deepEqual((await call(port, 'POST', '/api/v1/settings/permissions', { token, body: grant, headers: { 'idempotency-key': grantKey } })).json.data, granted.json.data);
   const listedGrants = (await call(port, 'GET', '/api/v1/settings/permissions', { token })).json.data;
@@ -1268,7 +1281,7 @@ test('every contract route has a success result and an authority or boundary fai
   expectStatus(sessionCheckout, 200, 'session checkout');
   assert.deepEqual([sessionCheckout.json.data.sessionId, sessionCheckout.json.data.kind, sessionCheckout.json.data.branch, sessionCheckout.json.data.live],
     [sessionId, 'private', null, true]);
-  assert.equal(sessionCheckout.json.data.path, path.join(paths.localDirectory, 'sessions', requestId));
+  assert.equal(sessionCheckout.json.data.path, path.join(paths.localDirectory, 'sessions', requestId, 'work'));
   hit('GET', '/sessions/:sessionId/checkout');
   for (const denied of [phoneCredential.token, settingsAgent.token]) expectStatus(await call(port, 'GET', checkoutTarget, { token: denied }), 403, 'session checkout authority');
   expectStatus(await call(port, 'GET', `${checkoutTarget}?branch=main`, { token }), 400, 'session checkout takes no query');
@@ -1312,6 +1325,16 @@ test('every contract route has a success result and an authority or boundary fai
   assert.equal(clearedContext.json.data.operation.state, 'applied');
   assert.notEqual(clearedContext.json.data.generationId, sessionContext.json.data.generationId);
   assert.equal(contextReplacements.size, 1);
+  // Keep waiting (N8): the person only; a session with no turn awaiting output has nothing to wait for.
+  const waitTarget = `/api/v1/sessions/${sessionId}/keep-waiting`, waitKey = () => ({ 'idempotency-key': randomUUID() });
+  expectStatus(await call(port, 'POST', waitTarget, { token: settingsAgent.token, body: {}, headers: waitKey() }), 403, 'keep waiting authority');
+  expectStatus(await call(port, 'POST', waitTarget, { token, body: { unknown: true }, headers: waitKey() }), 400, 'keep waiting unknown body');
+  expectStatus(await call(port, 'POST', `/api/v1/sessions/${randomUUID()}/keep-waiting`, { token, body: {}, headers: waitKey() }), 409, 'keep waiting with no open turn');
+  (await import('../engine/service/watchdog.mjs')).turnAwaited({ store: fixture.store, now: () => fixture.clock.now }, sessionId);
+  const waited = await call(port, 'POST', waitTarget, { token, body: {}, headers: waitKey() });
+  expectStatus(waited, 200, 'keep waiting');
+  assert.deepEqual(waited.json.data, { sessionId, waiting: true });
+  hit('POST', '/sessions/:sessionId/keep-waiting');
   // Stopping the step ends only the running turn; the session stays open. Only the desktop may ask.
   const stepTarget = `/api/v1/sessions/${sessionId}/stop-step`, stepKey = randomUUID();
   await core.runtime.pulse.flush();
@@ -1397,6 +1420,20 @@ test('every contract route has a success result and an authority or boundary fai
   const messages = await call(port, 'GET', `/api/v1/chats/${chatId}/messages`, { token });
   expectStatus(messages, 200, 'chat messages');
   hit('GET', '/chats/:chatId/messages');
+  // The parts of a chat (P4): read, and the refusals of the routes that change them. Nothing here changes the chat.
+  const partList = await call(port, 'GET', `/api/v1/chats/${chatId}/parts`, { token });
+  expectStatus(partList, 200, 'chat parts');
+  hit('GET', '/chats/:chatId/parts');
+  assert.deepEqual(partList.json.data.items.map((item) => [item.id, item.current, item.messageCount]), [[chatDetail.json.data.partId, true, 1]]);
+  const partBody = { machine: 'ELSEWHERE', expectedRevision: chatDetail.json.data.revision };
+  expectStatus(await call(port, 'POST', `/api/v1/chats/${chatId}/parts`, { token, body: partBody, headers: { 'idempotency-key': randomUUID() } }), 409, 'start over on another machine');
+  hit('POST', '/chats/:chatId/parts');
+  expectStatus(await call(port, 'POST', `/api/v1/chats/${chatId}/parts/${randomUUID()}/restore`, { token, body: partBody, headers: { 'idempotency-key': randomUUID() } }), 404, 'restore of a part the chat does not have');
+  hit('POST', '/chats/:chatId/parts/:partId/restore');
+  expectStatus(await call(port, 'PATCH', '/api/v1/units/root:builder/folders', { token, body: { folders: ['relative'], machine: fixture.machine, expectedRevision: '0'.repeat(64) }, headers: { 'idempotency-key': randomUUID() } }), 409, 'folders of a stale revision');
+  hit('PATCH', '/units/:unitId/folders');
+  expectStatus(await call(port, 'POST', '/api/v1/units/root:builder/restore', { token, body: { machine: fixture.machine, expectedRevision: '0'.repeat(64) }, headers: { 'idempotency-key': randomUUID() } }), 422, 'restore of a unit that is not archived');
+  hit('POST', '/units/:unitId/restore');
   const read = await call(port, 'POST', `/api/v1/chats/${chatId}/read`, {
     token,
     body: { messageIds: [posted.json.data.message.id] },
@@ -1424,6 +1461,18 @@ test('every contract route has a success result and an authority or boundary fai
   expectStatus(shownImage, 200, 'chat image read');
   assert.equal(shownImage.headers['content-type'], 'image/png');
   hit('GET', '/chats/:chatId/assets/:assetId');
+  expectStatus(await call(port, 'POST', `/api/v1/chats/${chatId}/widgets/${randomUUID()}.html/frame`, { token: chatPhone.token, body: {} }), 404, 'a widget no message shows');
+  hit('POST', '/chats/:chatId/widgets/:assetId/frame');
+  expectStatus(await call(port, 'GET', `/api/v1/chats/${chatId}/widgets/${randomUUID()}.m1w/package`, { token: chatPhone.token }), 404, 'a widget package no message shows');
+  hit('GET', '/chats/:chatId/widgets/:assetId/package');
+  const widgetGrants = await call(port, 'GET', '/api/v1/widgets/grants', { token: chatPhone.token });
+  expectStatus(widgetGrants, 200, 'widget grants read');
+  assert.deepEqual(widgetGrants.json.data, { grants: [] });
+  hit('GET', '/widgets/grants');
+  expectStatus(await call(port, 'PUT', `/api/v1/widgets/grants/${'ab'.repeat(32)}`, { token, body: { network: [] }, headers: { 'idempotency-key': randomUUID() } }), 422, 'a widget package no chat shows');
+  hit('PUT', '/widgets/grants/:hash');
+  expectStatus(await call(port, 'DELETE', `/api/v1/widgets/grants/${'ab'.repeat(32)}`, { token, headers: { 'idempotency-key': randomUUID() } }), 404, 'a widget grant that was never given');
+  hit('DELETE', '/widgets/grants/:hash');
   const chatNow = await call(port, 'GET', `/api/v1/chats/${chatId}`, { token });
   const pinned = await call(port, 'PATCH', `/api/v1/chats/${chatId}`, {
     token,
@@ -1514,6 +1563,17 @@ test('every contract route has a success result and an authority or boundary fai
   expectStatus(revocation, 200, 'revocation');
   assert.equal(revocation.json.data.state, 'revoked');
   hit('GET', '/grant-revocations/:requestId');
+  // B21c: Undo of Take back gives the same permission back under a new id.
+  const revokedUnit = await call(port, 'GET', '/api/v1/units/root:executor', { token });
+  const grantBack = await call(port, 'POST', `/api/v1/units/root:executor/approval-grants/${answered.json.data.approval.grantId}/restore`, {
+    token,
+    body: { expectedRevision: revokedUnit.json.data.revision },
+    headers: { 'idempotency-key': randomUUID() },
+  });
+  expectStatus(grantBack, 200, 'restore');
+  assert.equal(grantBack.json.data.state, 'granted');
+  assert.notEqual(grantBack.json.data.grantId, answered.json.data.approval.grantId);
+  hit('POST', '/units/:unitId/approval-grants/:grantId/restore');
 
   const taskId = 'project:shop:029';
   await mkdir(path.join(fixture.paths.mind, 'user', 'tasks'), { recursive: true });
@@ -1558,14 +1618,6 @@ test('every contract route has a success result and an authority or boundary fai
     headers: { 'idempotency-key': randomUUID() },
   }), 404, 'missing imported look');
   hit('DELETE', '/settings/looks/:lookId');
-  const home = await call(port, 'POST', '/api/v1/settings/home-network', {
-    token,
-    body: { enabled: false },
-    headers: { 'idempotency-key': randomUUID() },
-  });
-  expectStatus(home, 200, 'home');
-  hit('POST', '/settings/home-network');
-
   const staleDocument = sketch('stale', 'Stale');
   const staleBoard = await call(port, 'POST', '/api/v1/blueprint/boards', {
     token,
@@ -1896,6 +1948,26 @@ test('every contract route has a success result and an authority or boundary fai
     body: { title: 'Route group', members: ['root:executor'] }, headers: { 'idempotency-key': randomUUID() } });
   expectStatus(groupCreated, 201, 'create group');
   hit('POST', '/groups');
+  // A room that is not archived cannot be restored (P4); nothing changes.
+  expectStatus(await call(port, 'POST', `/api/v1/groups/${groupCreated.json.data.id}/restore`, { token, body: { machine: fixture.machine, expectedRevision: '0'.repeat(64) }, headers: { 'idempotency-key': randomUUID() } }), 422, 'restore of a room that is not archived');
+  hit('POST', '/groups/:groupId/restore');
+  // Delete for good asks for its confirmation first; these calls delete nothing.
+  expectStatus(await call(port, 'DELETE', '/api/v1/units/root:builder/permanent', { token, body: { confirmed: false, expectedRevision: '0'.repeat(64) }, headers: { 'idempotency-key': randomUUID() } }), 422, 'delete of a unit for good without confirmation');
+  hit('DELETE', '/units/:unitId/permanent');
+  expectStatus(await call(port, 'DELETE', `/api/v1/groups/${groupCreated.json.data.id}/permanent`, { token, body: { confirmed: false, expectedRevision: '0'.repeat(64) }, headers: { 'idempotency-key': randomUUID() } }), 422, 'delete of a room for good without confirmation');
+  hit('DELETE', '/groups/:groupId/permanent');
+  // A group's chat is a room (B21d): its leader and rounds read by the desktop; only an agent passes the word.
+  const roomChat = groupCreated.json.data.chatId;
+  const roomRead = await call(port, 'GET', `/api/v1/chats/${roomChat}/room`, { token });
+  expectStatus(roomRead, 200, 'room');
+  assert.equal(roomRead.json.data.leaderId, 'root:executor');
+  assert.deepEqual(roomRead.json.data.rounds, []);
+  hit('GET', '/chats/:chatId/room');
+  const passPath = `/api/v1/chats/${roomChat}/rounds/${randomUUID()}/pass`;
+  expectStatus(await call(port, 'POST', passPath, { token, body: { unitId: 'root:executor' }, headers: { 'idempotency-key': randomUUID() } }), 403, 'pass word audience');
+  expectStatus(await call(port, 'POST', passPath, { token: agent.token, body: { unitId: 'root:executor', other: true }, headers: { 'idempotency-key': randomUUID() } }), 400, 'pass word unknown body');
+  expectStatus(await call(port, 'POST', passPath, { token: agent.token, body: { unitId: 'root:executor' }, headers: { 'idempotency-key': randomUUID() } }), 422, 'pass word to the leader itself');
+  hit('POST', '/chats/:chatId/rounds/:messageId/pass');
   const groupList = await call(port, 'GET', '/api/v1/groups', { token });
   expectStatus(groupList, 200, 'group list');
   assert.equal(groupList.json.data.items.some((item) => item.id === groupCreated.json.data.id), true);
@@ -2098,6 +2170,26 @@ test('every contract route has a success result and an authority or boundary fai
   const detached = await call(port, 'GET', `${clusterTarget}?machine=${fixture.machine}`, { token });
   expectStatus(await call(port, 'DELETE', clusterTarget, { token, body: { machine: fixture.machine, confirmed: true, expectedRevision: detached.json.data.revision }, headers: { 'idempotency-key': randomUUID() } }), 200, 'remove cluster'); hit('DELETE', '/clusters/:clusterId');
   expectStatus(await call(port, 'POST', `/api/v1/clusters/${repositoryCluster.id}/open-editor`, { token, body: { machine: fixture.machine }, headers: { 'idempotency-key': randomUUID() } }), 202, 'reviewed editor'); hit('POST', '/clusters/:clusterId/open-editor');
+  // One ask for everything (B21a): an agent asks through its tools, the desktop answers, stops and retries, the phone reads the list only.
+  const askApi = await import('../engine/service/asks.mjs');
+  const askAgent = { store: fixture.store, paths, now: () => fixture.clock.now, principal: { audience: 'agent', unitId: 'root:one', sessionId: randomUUID() } };
+  const askFolder = path.join(fixture.root, 'ask-read');
+  await mkdir(askFolder, { recursive: true }); await writeFile(path.join(askFolder, 'notes.md'), 'Read me.\n');
+  const choice = await askApi.createAsk(askAgent, { shape: 'choose', title: 'Which one?', purpose: 'Fixture.', options: [{ label: 'One' }, { label: 'Two' }], requestId: randomUUID() });
+  const readAsk = await askApi.requestRead(askAgent, { paths: [askFolder], purpose: 'Fixture read.', requestId: randomUUID() });
+  const listedAsks = await call(port, 'GET', '/api/v1/asks', { token }); expectStatus(listedAsks, 200, 'asks'); hit('GET', '/asks');
+  assert.ok(listedAsks.json.data.items.some(item => item.askId === choice.id && item.shape === 'choose'));
+  expectStatus(await call(port, 'GET', '/api/v1/asks', { token: phone.token }), 200, 'phone asks');
+  expectStatus(await call(port, 'GET', `/api/v1/asks/${choice.id}`, { token }), 200, 'ask detail'); hit('GET', '/asks/:askId');
+  expectStatus(await call(port, 'POST', `/api/v1/asks/${choice.id}/answer`, { token: phone.token, body: { decision: 'not-now' }, headers: { 'idempotency-key': randomUUID() } }), 403, 'phone ask answer');
+  expectStatus(await call(port, 'POST', `/api/v1/asks/${choice.id}/answer`, { token, body: { decision: 'choose', optionId: choice.options[1].id }, headers: { 'idempotency-key': randomUUID() } }), 200, 'ask answer'); hit('POST', '/asks/:askId/answer');
+  expectStatus(await call(port, 'POST', `/api/v1/asks/${readAsk.id}/answer`, { token, body: { decision: 'grant', itemIds: 'all' }, headers: { 'idempotency-key': randomUUID() } }), 200, 'read grant');
+  const stoppedAsk = await call(port, 'POST', `/api/v1/asks/${readAsk.id}/stop`, { token, body: {}, headers: { 'idempotency-key': randomUUID() } });
+  expectStatus(stoppedAsk, 200, 'read stop'); assert.equal(stoppedAsk.json.data.state, 'stopped'); hit('POST', '/asks/:askId/stop');
+  expectStatus(await call(port, 'POST', `/api/v1/asks/${readAsk.id}/retry`, { token, body: {}, headers: { 'idempotency-key': randomUUID() } }), 200, 'read retry'); hit('POST', '/asks/:askId/retry');
+  const askRecords = await call(port, 'GET', '/api/v1/ask-records', { token }); expectStatus(askRecords, 200, 'ask records'); hit('GET', '/ask-records');
+  assert.deepEqual(askRecords.json.data.items.filter(item => item.kind === 'ask').map(item => item.answer.decision), ['choose', 'grant']);
+  assert.ok(askRecords.json.data.items.some(item => item.kind === 'approval'), 'an answered permission writes its record line');
   const discovery = (await call(port, 'GET', '/api/v1/settings/projects', { token })).json.data.discoveryOffer;
   expectStatus(await call(port, 'POST', `/api/v1/discovery/offers/${discovery.id}/answer`, { token, body: { machine: fixture.machine, repositoryIds: [], confirmed: false, expectedRevision: discovery.revision }, headers: { 'idempotency-key': randomUUID() } }), 200, 'dismiss discovery'); hit('POST', '/discovery/offers/:offerId/answer');
   for (const route of routeTable().filter(route => route.handler === 'cluster')) {
@@ -2136,7 +2228,7 @@ test('every contract route has a success result and an authority or boundary fai
   assert.deepEqual([planCheckout.json.data.kind, planCheckout.json.data.live, planCheckout.json.data.path],
     ['private', true, path.join(paths.localDirectory, 'runs', runId, 'sessions', planSessionId)]);
   expectStatus(await call(port, 'GET', `/api/v1/sessions/${planSessionId}/checkout`, { token: phone.token }), 403, 'private plan checkout'); hit('GET', '/sessions/:sessionId/checkout');
-  for (const suffix of ['work', 'transcript']) {
+  for (const suffix of ['work', 'transcript', 'turns']) {
     expectStatus(await call(port, 'GET', `/api/v1/sessions/${planSessionId}/${suffix}`, { token }), 200, suffix); hit('GET', `/sessions/:sessionId/${suffix}`);
     expectStatus(await call(port, 'GET', `/api/v1/sessions/${planSessionId}/${suffix}`, { token: phone.token }), 403, 'private plan ' + suffix); hit('GET', `/sessions/:sessionId/${suffix}`);
   }
@@ -2199,6 +2291,78 @@ test('every contract route has a success result and an authority or boundary fai
   }
   expectStatus(await call(port, 'POST', '/api/v1/conversations', { token, body: conversationBody, headers: { 'idempotency-key': randomUUID() } }), 201, 'create conversation');
   hit('POST', '/conversations');
+  // B21c: stop all and resume all, and the usage limit wait the service keeps; the person's desktop only.
+  const key = () => ({ 'idempotency-key': randomUUID() });
+  expectStatus(await call(port, 'GET', '/api/v1/stop-all', { token }), 200, 'stop all record'); hit('GET', '/stop-all');
+  for (const denied of [phoneCredential.token, settingsAgent.token]) expectStatus(await call(port, 'POST', '/api/v1/stop-all', { token: denied, body: {}, headers: key() }), 403, 'stop all authority');
+  expectStatus(await call(port, 'POST', '/api/v1/stop-all', { token, body: { unknown: true }, headers: key() }), 400, 'stop all unknown body');
+  const stoppedAll = await call(port, 'POST', '/api/v1/stop-all', { token, body: {}, headers: key() });
+  expectStatus(stoppedAll, 200, 'stop all'); hit('POST', '/stop-all');
+  assert.ok(stoppedAll.json.data.stoppedAt);
+  const resumedAll = await call(port, 'POST', '/api/v1/stop-all/resume', { token, body: {}, headers: key() });
+  expectStatus(resumedAll, 200, 'resume all'); hit('POST', '/stop-all/resume');
+  expectStatus(await call(port, 'POST', '/api/v1/stop-all/resume', { token, body: {}, headers: key() }), 409, 'nothing left to resume');
+  // B21e: the devices list, Add a phone, a phone's answer, names, putting a device out; and the phone's own ask, refused on loopback.
+  const listedDevices = await call(port, 'GET', '/api/v1/devices', { token });
+  expectStatus(listedDevices, 200, 'devices'); hit('GET', '/devices');
+  assert.equal(listedDevices.json.data.items[0].self, true);
+  assert.equal(listedDevices.json.data.pairing.open, false);
+  expectStatus(await call(port, 'GET', '/api/v1/devices', { token: phoneCredential.token }), 403, 'devices desktop only');
+  expectStatus(await call(port, 'POST', '/api/v1/devices/pairing', { token, body: { open: 'yes' }, headers: key() }), 422, 'pairing body');
+  expectStatus(await call(port, 'POST', '/api/v1/devices/pairing', { token, body: { open: false }, headers: key() }), 200, 'pairing closed'); hit('POST', '/devices/pairing');
+  expectStatus(await call(port, 'POST', '/api/v1/devices/pairing', { token: phoneCredential.token, body: { open: false }, headers: key() }), 403, 'pairing authority');
+  expectStatus(await call(port, 'POST', '/api/v1/devices/phone-requests/unknown/answer', { token, body: { decision: 'decline' }, headers: key() }), 404, 'no such phone request'); hit('POST', '/devices/phone-requests/:requestId/answer');
+  const renamedDevice = await call(port, 'PATCH', `/api/v1/devices/${fixture.paths.machine}`, { token, body: { name: 'Office tower' }, headers: key() });
+  expectStatus(renamedDevice, 200, 'rename device'); hit('PATCH', '/devices/:deviceId');
+  assert.equal((await call(port, 'GET', '/api/v1/devices', { token })).json.data.items[0].name, 'Office tower');
+  expectStatus(await call(port, 'POST', '/api/v1/devices/STUDIO/put-out', { token, body: {}, headers: key() }), 409, 'putting a computer out needs a network'); hit('POST', '/devices/:deviceId/put-out');
+  expectStatus(await call(port, 'POST', '/api/v1/auth/phone', { body: { action: 'ask' } }), 403, 'a phone asks only on the home network'); hit('POST', '/auth/phone');
+  const resetAt = new Date(Date.now() + 3600000).toISOString();
+  expectStatus(await call(port, 'POST', '/api/v1/units/root:executor/limit-wait', { token: phoneCredential.token, body: { resetAt }, headers: key() }), 403, 'limit wait authority');
+  const waiting = await call(port, 'POST', '/api/v1/units/root:executor/limit-wait', { token, body: { resetAt }, headers: key() });
+  expectStatus(waiting, 200, 'limit wait'); hit('POST', '/units/:unitId/limit-wait');
+  assert.equal(waiting.json.data.resetAt, resetAt);
+  expectStatus(await call(port, 'DELETE', '/api/v1/units/root:executor/limit-wait', { token, body: {}, headers: key() }), 200, 'limit wait cancelled'); hit('DELETE', '/units/:unitId/limit-wait');
+  // Agents writing in one folder (P20): the copies and joins of a conversation, Git, and "Stop waiting"; the person only.
+  expectStatus(await call(port, 'GET', '/api/v1/work-copies?unitId=root%3Aexecutor', { token: phoneCredential.token }), 403, 'work copies authority');
+  const copiesRead = await call(port, 'GET', '/api/v1/work-copies?unitId=root%3Aexecutor', { token });
+  expectStatus(copiesRead, 200, 'work copies'); hit('GET', '/work-copies');
+  assert.deepEqual(copiesRead.json.data, { copies: [], joins: [] });
+  expectStatus(await call(port, 'GET', '/api/v1/git', { token: phoneCredential.token }), 403, 'git authority');
+  const gitRead = await call(port, 'GET', '/api/v1/git', { token });
+  expectStatus(gitRead, 200, 'git'); hit('GET', '/git');
+  assert.equal(typeof gitRead.json.data.installed, 'boolean');
+  expectStatus(await call(port, 'POST', '/api/v1/units/root:executor/stop-waiting', { token: phoneCredential.token, body: {}, headers: key() }), 403, 'stop waiting authority');
+  const stoppedWait = await call(port, 'POST', '/api/v1/units/root:executor/stop-waiting', { token, body: {}, headers: key() });
+  expectStatus(stoppedWait, 200, 'stop waiting'); hit('POST', '/units/:unitId/stop-waiting');
+  assert.deepEqual(stoppedWait.json.data, { stopped: 0 });
+  // The person stops a waiting agent from the phone as from the desktop (G2 follow-up): the one queue action the phone has.
+  const phoneCalledOff = await call(port, 'POST', '/api/v1/units/root:executor/call-off-waiting', { token: phoneCredential.token, body: {}, headers: key() });
+  expectStatus(phoneCalledOff, 200, 'call off waiting from the phone');
+  assert.deepEqual(phoneCalledOff.json.data, { calledOff: 0 });
+  const calledOff = await call(port, 'POST', '/api/v1/units/root:executor/call-off-waiting', { token, body: {}, headers: key() });
+  expectStatus(calledOff, 200, 'call off waiting'); hit('POST', '/units/:unitId/call-off-waiting');
+  assert.deepEqual(calledOff.json.data, { calledOff: 0 });
+  // Check and protocols (P19, boards 9-1, 9-2): the catalogue, Check, Run, Not now, Stop and Run again; the person only.
+  expectStatus(await call(port, 'GET', '/api/v1/protocols', { token: phoneCredential.token }), 403, 'protocols authority');
+  const protocolsRead = await call(port, 'GET', '/api/v1/protocols', { token });
+  expectStatus(protocolsRead, 200, 'protocols'); hit('GET', '/protocols');
+  assert.ok(Array.isArray(protocolsRead.json.data.protocols));
+  expectStatus(await call(port, 'GET', '/api/v1/checks?unitId=root%3Aexecutor', { token: phoneCredential.token }), 403, 'checks authority');
+  expectStatus(await call(port, 'GET', '/api/v1/checks?unitId=root%3Aexecutor', { token }), 200, 'checks'); hit('GET', '/checks');
+  expectStatus(await call(port, 'POST', '/api/v1/units/root:executor/check', { token: phoneCredential.token, body: {}, headers: key() }), 403, 'check authority');
+  const checkStarted = await call(port, 'POST', '/api/v1/units/root:executor/check', { token, body: {}, headers: key() });
+  expectStatus(checkStarted, 201, 'check started'); hit('POST', '/units/:unitId/check');
+  const checkId = checkStarted.json.data.id;
+  for (const [action, body, template] of [['run', { names: ['interface'] }, '/checks/:checkId/run'], ['decline', {}, '/checks/:checkId/decline'], ['rerun', { name: 'interface' }, '/checks/:checkId/rerun']]) {
+    expectStatus(await call(port, 'POST', `/api/v1/checks/${checkId}/${action}`, { token: phoneCredential.token, body, headers: key() }), 403, `check ${action} authority`);
+    expectStatus(await call(port, 'POST', `/api/v1/checks/${checkId}/${action}`, { token, body, headers: key() }), 409, `check ${action} boundary`); hit('POST', template);
+  }
+  expectStatus(await call(port, 'POST', `/api/v1/checks/${checkId}/seen`, { token: phoneCredential.token, body: {}, headers: key() }), 403, 'check seen authority');
+  const checkSeen = await call(port, 'POST', `/api/v1/checks/${checkId}/seen`, { token, body: {}, headers: key() });
+  expectStatus(checkSeen, 200, 'check seen'); hit('POST', '/checks/:checkId/seen'); assert.equal(checkSeen.json.data.seen, true);
+  expectStatus(await call(port, 'POST', `/api/v1/checks/${checkId}/stop`, { token: phoneCredential.token, body: {}, headers: key() }), 403, 'check stop authority');
+  expectStatus(await call(port, 'POST', `/api/v1/checks/${checkId}/stop`, { token, body: {}, headers: key() }), 200, 'check stopped'); hit('POST', '/checks/:checkId/stop');
   const loggedOut = await call(port, 'POST', '/api/v1/auth/logout', { token });
   expectStatus(loggedOut, 204, 'logout');
   hit('POST', '/auth/logout');
@@ -2231,6 +2395,12 @@ test('conversation HTTP creation binds role revisions, runtime defaults, authori
   assert.equal(overseer.status, 201);
   assert.equal((await post({ templateId: 'overseer', agentChoice: runsIn })).json.error.code, 'overseer_exists');
   const body = { templateId: 'helper', templateRevision: helper.revision, position: { x: 92, y: -13 } }, key = randomUUID();
+  // A watcher could recover the interrupted write before the HTTP retry exercises receipt recovery.
+  await core.runtime.unwatchProject();
+  clearInterval(core.runtime.beatTimer);
+  core.runtime.beatTimer = null;
+  await core.runtime.pulse.close().done;
+  await core.runtime.reconciling;
   fixture.store.fault = { afterRenames: 2 };
   assert.equal((await post(body, key)).status, 500);
   const recovered = await post(body, key);
@@ -2421,7 +2591,7 @@ function fakeStream() {
 
 test('the package exports the GUI host from the root and from ./gui', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.0.0-beta.1');
+  assert.equal(pkg.version, '1.0.0');
   assert.equal(pkg.main, 'gui/index.mjs');
   assert.equal(pkg.exports['.'], './gui/index.mjs');
   assert.equal(pkg.exports['./gui'], './gui/index.mjs');
@@ -2455,6 +2625,220 @@ test('an oversized body returns body_too_large and the service keeps answering',
   const alive = await call(port, 'GET', '/api/v1/units', { token });
   assert.equal(alive.status, 200);
   assert.deepEqual(alive.json.data.items, []);
+});
+
+async function inMemoryHttp(t, fixture, audience) {
+  const listener = t.mock.method(Server.prototype, 'listen', function (port, host, ready) {
+    this.address = () => ({ address: host, port });
+    ready();
+    return this;
+  });
+  let http;
+  try {
+    http = await createHttpServer({
+      paths: fixture.paths,
+      store: fixture.store,
+      now: () => fixture.clock.now,
+      port: 12345,
+      credentials: { verify: () => ({ audience, unitId: 'root:master' }) },
+    });
+    t.after(() => http.close());
+  } finally {
+    listener.mock.restore();
+  }
+  const host = `127.0.0.1:${http.port}`;
+  return (method, url, chunks = [], headers = {}) => new Promise((resolve, reject) => {
+    const req = Readable.from(chunks);
+    Object.assign(req, {
+      method, url, socket: { remoteAddress: '127.0.0.1' },
+      headers: {
+        host, origin: `http://${host}`, authorization: 'Bearer fixture',
+        accept: 'application/json, text/event-stream', 'content-type': 'application/json',
+        ...headers,
+      },
+    });
+    const res = new EventEmitter();
+    res.writeHead = (status) => { res.statusCode = status; res.headersSent = true; };
+    res.end = (payload) => {
+      res.writableEnded = true;
+      res.emit('finish');
+      resolve({ status: res.statusCode, json: JSON.parse(payload) });
+    };
+    res.destroy = () => reject(new Error('The fixture response was closed.'));
+    http.server.emit('request', req, res);
+  });
+}
+
+test('QA 084 requires the complete JSON media type on REST and MCP', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const send = await inMemoryHttp(t, fixture, 'agent');
+  const mixed = ' Application/JSON ; charset=utf-8';
+  const sequence = 'application/json-seq';
+  const rest = (type) => readJsonBody(Object.assign(Readable.from([Buffer.from('{}')]), {
+    headers: { 'content-type': type },
+  }));
+  const ping = (type) => send('POST', '/mcp', [Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping"}')], {
+    'content-type': type,
+  });
+
+  assert.deepEqual(await rest(mixed), {});
+  await assert.rejects(() => rest(sequence), { status: 415, code: 'unsupported_media_type' });
+  assert.deepEqual(await ping(mixed), { status: 200, json: { jsonrpc: '2.0', id: 1, result: {} } });
+  const rejected = await ping(sequence);
+  assert.equal(rejected.status, 415);
+  assert.equal(rejected.json.error.code, 'unsupported_media_type');
+});
+
+test('QA 085 returns newest-first mailbox pages and continues to older messages', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const mailbox = path.join(fixture.paths.mind, 'user', 'inbox', 'master');
+  await mkdir(mailbox, { recursive: true });
+  for (const [id, hour] of [['earliest', '09'], ['middle', '10'], ['latest', '11']]) {
+    await writeFile(path.join(mailbox, `${id}.md`),
+      `id: ${id}\nto-id: root:master\ntimestamp: 2026-10-10T${hour}:00:00.000Z\n\nMessage\n`);
+  }
+  const send = await inMemoryHttp(t, fixture, 'desktop');
+  const target = '/api/v1/mailboxes/root:master/messages?limit=2';
+  const first = await send('GET', target);
+  assert.equal(first.status, 200);
+  const { items, total, nextCursor } = first.json.data;
+  assert.deepEqual(items.map(({ id }) => id), ['latest', 'middle']);
+  assert.equal(total, 3);
+  assert.ok(nextCursor);
+  const next = await send('GET', `${target}&cursor=${encodeURIComponent(nextCursor)}`);
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.json.data.items.map(({ id }) => id), ['earliest']);
+  assert.equal(next.json.data.nextCursor, null);
+});
+
+test('QA 087 keeps MCP stream size errors distinct from malformed JSON', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const send = await inMemoryHttp(t, fixture, 'agent');
+  const malformed = await send('POST', '/mcp', [Buffer.from('{')]);
+  assert.equal(malformed.status, 200);
+  assert.equal(malformed.json.error.code, -32700);
+  assert.equal(malformed.json.error.data.code, 'invalid_json');
+  const oversized = await send('POST', '/mcp', [Buffer.alloc(16_000_000), Buffer.from('}')]);
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.json.error.code, 'body_too_large');
+});
+
+test('QA 099 rejects an explicit empty chat boundary with or without a cursor', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const chatId = randomUUID();
+  const chat = path.join(fixture.paths.mind, 'user', 'relay', 'chats', chatId);
+  await mkdir(chat, { recursive: true });
+  await writeFile(path.join(chat, 'chat.md'), `id: ${chatId}\nkind: direct\nmembers: ["root:master"]\n\n`);
+  for (const [id, hour] of [['oldest', '09'], ['middle', '10'], ['latest', '11']]) {
+    await writeFile(path.join(chat, `${id}.md`),
+      `id: ${id}\nfrom-id: root:master\nto-id: chat:${chatId}\ntimestamp: 2026-10-10T${hour}:00:00.000Z\n\nMessage\n`);
+  }
+  const send = await inMemoryHttp(t, fixture, 'desktop');
+  const target = `/api/v1/chats/${chatId}/messages?limit=1`;
+  const first = await send('GET', `${target}&before=latest`);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.json.data.items.map(({ id }) => id), ['middle']);
+  assert.ok(first.json.data.nextCursor);
+  const continued = `${target}&cursor=${encodeURIComponent(first.json.data.nextCursor)}`;
+  const next = await send('GET', continued);
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.json.data.items.map(({ id }) => id), ['oldest']);
+
+  const cases = [
+    [`${continued}&before=latest`, 'invalid_cursor'],
+    [`${continued}&before=`, 'invalid_cursor'],
+    [`${target}&before=`, 'invalid_query'],
+  ];
+  const results = [];
+  for (const [url] of cases) {
+    const result = await send('GET', url);
+    results.push([result.status, result.json.error?.code]);
+  }
+  assert.deepEqual(results, cases.map(([, code]) => [400, code]));
+});
+
+test('QA 100 rejects an unknown task status over HTTP on an empty collection', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const send = await inMemoryHttp(t, fixture, 'desktop');
+  const valid = await send('GET', '/api/v1/tasks?status=open');
+  assert.equal(valid.status, 200);
+  assert.deepEqual(valid.json.data.items, []);
+  const invalid = await send('GET', '/api/v1/tasks?status=open,invalid');
+  assert.deepEqual([invalid.status, invalid.json.error?.code], [422, 'invalid_query']);
+});
+
+test('QA 114 rejects empty ordinary and chat message cursors over HTTP', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const chatId = randomUUID();
+  const chat = path.join(fixture.paths.mind, 'user', 'relay', 'chats', chatId);
+  await mkdir(chat, { recursive: true });
+  await writeFile(path.join(chat, 'chat.md'), `id: ${chatId}\nkind: direct\nmembers: ["root:master"]\n\n`);
+  const send = await inMemoryHttp(t, fixture, 'desktop');
+  const results = {};
+  for (const [name, route] of [['ordinary', '/api/v1/tasks'], ['messages', `/api/v1/chats/${chatId}/messages`]]) {
+    assert.equal((await send('GET', route)).status, 200);
+    const result = await send('GET', `${route}?cursor=`);
+    results[name] = [result.status, result.json.error?.code];
+  }
+  assert.deepEqual(results, { ordinary: [400, 'invalid_cursor'], messages: [400, 'invalid_cursor'] });
+});
+
+test('QA 115 rejects cross-collection status values over HTTP', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const send = await inMemoryHttp(t, fixture, 'desktop');
+  assert.equal((await send('GET', '/api/v1/tasks?status=open,closed')).status, 200);
+  assert.equal((await send('GET', '/api/v1/units?status=working')).status, 200);
+  const tasks = await send('GET', '/api/v1/tasks?status=open,working');
+  const units = await send('GET', '/api/v1/units?status=closed');
+  assert.deepEqual([
+    [tasks.status, tasks.json.error?.code],
+    [units.status, units.json.error?.code],
+  ], [[422, 'invalid_query'], [422, 'invalid_query']]);
+});
+
+test('QA 116 rejects empty chat booleans over HTTP and preserves the defaults', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const listedIds = [];
+  for (const [listed, pinned] of [[true, true], [true, false], [false, false]]) {
+    const chatId = randomUUID();
+    const chat = path.join(fixture.paths.mind, 'user', 'relay', 'chats', chatId);
+    await mkdir(chat, { recursive: true });
+    await writeFile(path.join(chat, 'chat.md'),
+      `id: ${chatId}\nkind: direct\nmembers: ["root:master"]\nlisted: ${listed}\npinned: ${pinned}\n\n`);
+    if (listed) listedIds.push(chatId);
+  }
+  const send = await inMemoryHttp(t, fixture, 'desktop');
+  const omitted = await send('GET', '/api/v1/chats');
+  assert.equal(omitted.status, 200);
+  assert.deepEqual(omitted.json.data.items.map(({ id }) => id).sort(), listedIds.sort());
+  const results = {};
+  for (const flag of ['listed', 'pinned', 'archived']) {
+    const result = await send('GET', `/api/v1/chats?${flag}=`);
+    results[flag] = [result.status, result.json.error?.code];
+  }
+  assert.deepEqual(results, {
+    listed: [422, 'invalid_query'], pinned: [422, 'invalid_query'], archived: [422, 'invalid_query'],
+  });
+});
+
+test('QA 118 accepts 200 Unicode search code points and rejects 201 over HTTP', async (t) => {
+  const fixture = await makeCoreFixture();
+  t.after(() => dispose(fixture));
+  const send = await inMemoryHttp(t, fixture, 'desktop');
+  const q = encodeURIComponent('\u{1F680}'.repeat(150) + 'a'.repeat(50));
+  const invalid = await send('GET', `/api/v1/tasks?q=${q}${encodeURIComponent('\u0301')}`);
+  assert.deepEqual([invalid.status, invalid.json.error?.code], [422, 'invalid_query']);
+  const valid = await send('GET', `/api/v1/tasks?q=${q}`);
+  assert.equal(valid.status, 200);
+  assert.deepEqual(valid.json.data.items, []);
 });
 
 test('an agent cannot read another unit chat or session request', async (t) => {

@@ -31,7 +31,6 @@ export function createApi({ location, history, fetch: fetchImpl, clock, createOb
     createObjectURL: createObjectURL ?? globalThis.URL?.createObjectURL?.bind(globalThis.URL),
     revokeObjectURL: revokeObjectURL ?? globalThis.URL?.revokeObjectURL?.bind(globalThis.URL),
     token: credentials.token,
-    homeKey: credentials.homeKey,
     storage,
     storageKey: credentials.storageKey,
     deadlineMs: REQUEST_DEADLINE_MS,
@@ -118,7 +117,8 @@ export async function request(api, method, path, options = {}) {
         throw new ApiError(response.status, "invalid_response", "The response was not JSON.", {}, null, retryAfter);
       }
     }
-    if (response.status === 401 || json?.error?.code === "home_expired") forgetSession(api);
+    // A Cosmic authentication failure belongs to the remote account. Only a local session failure closes the viewer.
+    if ((response.status === 401 && (suffix !== "/relay-plus" || json?.error?.code === "invalid_session")) || json?.error?.code === "home_expired") forgetSession(api);
     if (response.ok) {
       if (json?.contract !== "hivem1nd-gui-v3" || !json.meta?.requestId || !json.meta.readAt || json.meta.eventCursor == null || !["local", "pending", "published"].includes(json.meta?.sync)) { // Compatibility: retain the service wire contract and existing viewer session key.
         throw new ApiError(response.status, "invalid_response", "The response envelope is not valid.", {}, null, retryAfter);
@@ -178,6 +178,30 @@ export async function fetchAsset(api, asset, options = {}) {
   });
 }
 
+// The bytes of a file the service holds, read with the credential, the way an image's bytes are. The caller says which content type it
+// accepts; `disposition` is the answer's content-disposition, from which a file name is taken.
+export async function fetchFile(api, asset, options = {}) {
+  if (!api.token) throw new ApiError(401, "sign_in_required", "Open the app again to continue.");
+  const url = resolveAssetUrl(api.location.origin, asset?.url);
+  return withDeadline(api, { signal: options.signal, deadlineMs: options.deadlineMs ?? api.deadlineMs }, async (signal) => {
+    const response = await api.fetch(url, {
+      headers: {
+        Authorization: `Bearer ${api.token}`,
+        Accept: asset?.contentType ?? "*/*",
+        ...(typeof document === "undefined" ? { Origin: api.location.origin } : {}),
+      },
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+    if (!response.ok) throw new ApiError(response.status, "file_not_found", "The file could not be read.");
+    const mime = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (asset?.contentType && mime !== asset.contentType) throw new ApiError(response.status, "invalid_file", "The file is not of the expected kind.");
+    const blob = await readBlob(response, signal);
+    return { bytes: new Uint8Array(await blob.arrayBuffer()), contentType: mime, disposition: String(response.headers.get("content-disposition") ?? "") };
+  });
+}
+
 export function dispose(api) {
   api.closed = true;
   clearCredentials(api);
@@ -194,7 +218,6 @@ export function dispose(api) {
 
 export function clearCredentials(api) {
   api.token = null;
-  api.homeKey = null;
 }
 
 // A session the service refused is also dropped from the tab, so the next reload does not offer it again.
@@ -237,20 +260,18 @@ function readFragment(location, history, storage) {
   const viewer = /^\/gui\/([^/]+)\//.exec(String(location.pathname ?? ""))?.[1] ?? null;
   const storageKey = viewer ? `hivem1nd.viewer.${viewer}` : null; // Compatibility: retain the service wire contract and existing viewer session key.
   let token = params.get("session");
-  const homeKey = params.get("home");
   try {
     if (storageKey && token !== null) storage?.setItem(storageKey, token);
-    else if (storageKey && homeKey === null) token = storage?.getItem(storageKey) ?? null;
+    else if (storageKey) token = storage?.getItem(storageKey) ?? null;
   } catch { /* Without storage a reload signs the window out, as before. */ }
-  if (token !== null || homeKey !== null) {
+  if (token !== null) {
     params.delete("session");
-    params.delete("home");
     const rest = params.toString();
     const next = `${location.pathname ?? "/"}${location.search ?? ""}${rest ? `#${rest}` : ""}`;
     if (!history?.replaceState) throw new ApiError(0, "invalid_url", "The view cannot clear its fragment.");
     history.replaceState(history.state ?? null, "", next);
   }
-  return { token, homeKey, storageKey };
+  return { token, storageKey };
 }
 
 function assertSuffix(path) {
@@ -274,7 +295,7 @@ function withQuery(path, query) {
 
 function isAuthExchange(path) {
   const pathname = path.split("?")[0];
-  return pathname === "/auth/local" || pathname === "/auth/home";
+  return pathname === "/auth/local" || pathname === "/auth/phone";
 }
 
 async function withDeadline(api, options, work) {
@@ -389,9 +410,7 @@ function retryAfterMs(response, now) {
 
 function redact(message, api) {
   let text = String(message);
-  for (const secret of [api.token, api.homeKey]) {
-    if (secret) text = text.split(secret).join("[redacted]");
-  }
+  if (api.token) text = text.split(api.token).join("[redacted]");
   return text;
 }
 

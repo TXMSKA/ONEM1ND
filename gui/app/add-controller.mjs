@@ -69,7 +69,15 @@ function clearTimers(controller) {
 }
 function remember(controller, preview) {
   const model = controller.model, previous = model.preview;
-  if (!previous || previous.id !== preview.id) {
+  model.preview = preview; model.choices = preview.choices;
+  model.errorCode = preview.error?.code ?? null;
+  // Reinspection starts with no candidates. Their IDs are stable for the same source's kind, path and name.
+  if (preview.state === 'inspecting' && previous && preview.sourceDisplay === previous.sourceDisplay
+    && (previous.id === preview.id || controller.state.pending === 'reinspect')) return;
+  if (preview.state === 'ready' && previous?.id === preview.id && previous.state === 'inspecting') {
+    model.selected = preview.candidates.filter(item => item.supported && model.selected.includes(item.id)).map(item => item.id);
+    model.scopes = Object.fromEntries(model.selected.map(id => [id, model.scopes[id] ?? emptyScope()]));
+  } else if (!previous || previous.id !== preview.id) {
     const chosen = previous?.candidates.filter(item => model.selected.includes(item.id)) ?? [];
     const scopes = model.scopes;
     model.selected = preview.candidates.filter(item => item.supported && (chosen.length
@@ -79,7 +87,6 @@ function remember(controller, preview) {
       return [item.id, scopes[old?.id] ?? emptyScope()];
     }));
   }
-  model.preview = preview; model.choices = preview.choices;
   if (controller.state.updateTitle && !model.selected.length) {
     const item = preview.candidates.find(item => item.supported && item.title === controller.state.updateTitle);
     if (item) { model.selected = [item.id]; model.scopes[item.id] = structuredClone(controller.state.updateScope ?? emptyScope()); }
@@ -90,7 +97,6 @@ function remember(controller, preview) {
     scope.units = scope.units.filter(id => preview.choices.units.some(unit => unit.id === id));
     scope.groups = scope.groups.filter(id => preview.choices.groups.some(cluster => cluster.id === id));
   }
-  model.errorCode = preview.error?.code ?? null;
 }
 async function accepted(controller, result) {
   controller.state.operation = null; controller.state.pending = null;
@@ -202,7 +208,7 @@ export function retryAdd(controller) {
   }
   if (preview?.state === 'failed') return execute(controller, 'retry', () => api.retryAdditionPreview(controller.api, preview.id));
   if (controller.model.errorCode === 'unknown' && preview) return execute(controller, 'poll', () => api.getAdditionPreview(controller.api, preview.id));
-  controller.model.stage = 'source'; state.pending = 'inspect';
+  controller.model.stage = 'source'; state.pending = preview ? 'reinspect' : 'inspect';
   return execute(controller, 'inspect', () => api.inspectAdditionSource(controller.api, state.machine, state.source, state.updateOf ?? null));
 }
 

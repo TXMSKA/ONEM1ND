@@ -95,7 +95,9 @@ export function createPairing({ getKey, ensureKey, now = () => Date.now() } = {}
       const nonce = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', key, nonce);
       cipher.setAAD(context);
-      const plaintext = Buffer.from(JSON.stringify({ relanId: material.relanId, keyId: material.keyId, key: material.key.toString('base64url') }));
+      // B21e security: the code releases no key. It proves that the joining machine reached the one whose screen shows the code and
+      // tells it the network; the key then comes only through a named join ask the person approves (enrollment.mjs).
+      const plaintext = Buffer.from(JSON.stringify({ relanId: material.relanId }));
       const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
       return { nonce: nonce.toString('base64url'), encrypted: encrypted.toString('base64url'), tag: cipher.getAuthTag().toString('base64url'), proof: confirmation(key, 'server', context).toString('base64url') };
     },
@@ -123,9 +125,9 @@ export async function pairRelan({ address, port, code, timeoutMs = 5000, onWire 
     const decipher = createDecipheriv('aes-256-gcm', key, bytes(response.nonce, 12));
     decipher.setAAD(context); decipher.setAuthTag(bytes(response.tag, 16));
     const value = JSON.parse(Buffer.concat([decipher.update(Buffer.from(response.encrypted, 'base64url')), decipher.final()]).toString('utf8'));
-    if (typeof value.relanId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.relanId)
-      || typeof value.keyId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.keyId)) throw refused();
-    return { relanId: value.relanId, keyId: value.keyId, key: bytes(value.key, 32) };
+    if (typeof value.relanId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.relanId)) throw refused();
+    // The code channel: the network it names and the key both sides derived from the code for this exchange, never the network key.
+    return { relanId: value.relanId, session: server.session, key };
   } catch { throw refused(); }
 }
 
@@ -136,7 +138,7 @@ function post(address, port, route, value, timeoutMs, onWire) {
     const req = request({ hostname: address, port, path: route, method: 'POST', timeout: timeoutMs,
       headers: { 'content-type': 'application/json', 'content-length': body.length }, agent: false }, response => {
       const chunks = []; let size = 0;
-      response.on('data', chunk => { size += chunk.length; if (size > 16384) response.destroy(refused()); else chunks.push(chunk); });
+      response.on('data', chunk => { size += chunk.length; if (size > 65536) response.destroy(refused()); else chunks.push(chunk); });
       response.on('error', reject);
       response.on('end', () => {
         const packed = Buffer.concat(chunks); onWire?.(packed);

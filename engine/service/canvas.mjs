@@ -1,5 +1,5 @@
+import { listDurableDirectory, readDurableFile } from '../relan/durable-files.mjs';
 import path from 'node:path';
-import { readFile, readdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { CoreError, canonicalJson, isUuid, parseUnitId, validateName } from './identity.mjs';
 import { readUnitStates, stateHeader, stateUnitId } from './state.mjs';
@@ -20,7 +20,7 @@ async function readCanvasBytes(context, relative) {
   const file = absolute(context, relative);
   await assertNoLinks(file, { root: context.paths.mind });
   if (context.store) return readBytes(context.store, file);
-  return readFile(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  return readDurableFile(file);
 }
 function limitReached(message) { return new CoreError(413, 'canvas_limit', message); }
 function title(value) {
@@ -96,7 +96,7 @@ async function inventory(context, entries = []) {
   }
   const units = [...states.values()].map(state => ({ id: state.id, role: stateHeader(state.bytes, 'role'), removed: stateHeader(state.bytes, 'removed') === 'true',
     leadId: stateHeader(state.bytes, 'lead-id'), clusterId: stateHeader(state.bytes, 'cluster-id'), revision: revisionOf(state.bytes) }));
-  const names = await readdir(absolute(context, 'user/projects'), { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const names = await listDurableDirectory(absolute(context, 'user/projects'), { withFileTypes: true });
   const projects = new Set((context.projects ?? []).map(project => project.name));
   for (const unit of units) if (unit.id.startsWith('project:')) projects.add(unit.id.split(':')[1]);
   for (const name of names.filter(name => name.isDirectory())) {
@@ -122,7 +122,7 @@ export async function readCanvasRecords(context, collection, entries = [], issue
   if (!['cards', 'groups', 'connections'].includes(collection)) invalid();
   const directory = `${ROOT}/${collection}`;
   await assertNoLinks(absolute(context, directory), { root: context.paths.mind });
-  const names = await readdir(absolute(context, directory)).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const names = await listDurableDirectory(absolute(context, directory));
   const paths = new Set(names.filter(name => /^[a-f0-9-]{36}\.json$/.test(name)).map(name => `${directory}/${name}`));
   const overrides = new Map(entries.filter(entry => entry.target?.kind === 'mind' && entry.target.path.startsWith(`${directory}/`)).map(entry => [entry.target.path, entry]));
   for (const relative of overrides.keys()) paths.add(relative);
@@ -242,6 +242,10 @@ export async function validateCanvasBundle(context, entries, machine = null) {
       resources.add(key);
     }
   }
+  // The limits hold for every write that reaches the canvas, a peer's packet and a new connection included, so no
+  // writer can take the stored canvas past what the view reads (projection.mjs, 16 MB). A canvas already past a limit
+  // still accepts writes that do not grow it.
+  await assertBundleRoom(context, changed, cards);
   const live = cards.filter(card => !stale.has(card.ref));
   for (const group of groups.filter(group => !group.deleted)) (written.has(`${ROOT}/groups/${group.id}.json`) ? group.members : group.members.filter(ref => !stale.has(ref))).forEach(ref => resolveRef(ref, live, source));
   const connections = new Set();
@@ -276,7 +280,7 @@ async function canvasUsage(context) {
   for (const collection of ['cards', 'groups', 'connections']) {
     const directory = `${ROOT}/${collection}`;
     await assertNoLinks(absolute(context, directory), { root: context.paths.mind });
-    const names = await readdir(absolute(context, directory)).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+    const names = await listDurableDirectory(absolute(context, directory));
     for (const name of names.filter(name => /^[a-f0-9-]{36}\.json$/.test(name))) {
       const raw = await readCanvasBytes(context, `${directory}/${name}`);
       if (!raw) continue;
@@ -293,6 +297,25 @@ async function assertCanvasRoom(context, entry, { id, kind = null } = {}) {
     throw limitReached(kind === 'note' ? `A canvas holds at most ${LIMITS.notes} notes.` : `A canvas holds at most ${LIMITS.cards} repository and board cards.`);
   }
   if (usage.bytes - (usage.sizes.get(id) ?? 0) + added > LIMITS.storedBytes) throw limitReached('The stored canvas cannot grow past 8 MB.');
+}
+async function assertBundleRoom(context, changed, cards) {
+  const records = changed.filter(entry => entry.target.path.startsWith(`${ROOT}/`));
+  if (!records.length) return;
+  const usage = await canvasUsage(context);
+  let bytes = usage.bytes;
+  for (const entry of records) {
+    const id = path.posix.basename(entry.target.path, '.json');
+    bytes += Buffer.byteLength(entry.bytes) - (usage.sizes.get(id) ?? 0);
+    usage.sizes.set(id, Buffer.byteLength(entry.bytes));
+  }
+  for (const entry of records.filter(entry => entry.target.path.startsWith(`${ROOT}/cards/`))) {
+    const card = cards.find(record => record.id === path.posix.basename(entry.target.path, '.json'));
+    if (card?.kind === 'note' && !card.deleted) noteLength(card.text);
+  }
+  const live = cards.filter(card => !card.deleted), notes = live.filter(card => card.kind === 'note').length;
+  if (notes > LIMITS.notes && notes > usage.notes) throw limitReached(`A canvas holds at most ${LIMITS.notes} notes.`);
+  if (live.length - notes > LIMITS.cards && live.length - notes > usage.cards) throw limitReached(`A canvas holds at most ${LIMITS.cards} repository and board cards.`);
+  if (bytes > LIMITS.storedBytes && bytes > usage.bytes) throw limitReached('The stored canvas cannot grow past 8 MB.');
 }
 function noteLength(value) {
   if (typeof value === 'string' && [...value].length > LIMITS.noteCharacters) throw limitReached(`A note holds at most ${LIMITS.noteCharacters} characters.`);
@@ -371,7 +394,7 @@ export async function createCanvasCard(context, input) {
   fields(input, ['kind', 'resourceId', 'title', 'text', 'position', 'expectedLayoutRevision']);
   if (input.kind === 'note') noteLength(input.text);
   if (input.kind === 'repository' && !(context.projects ?? []).some(project => project?.name === input.resourceId && project.localPath)) {
-    throw new CoreError(422, 'project_not_local', 'The project has no local path on this machine.');
+    throw new CoreError(422, 'project_not_local', 'The project has no local path on this device.');
   }
   return withLocalChanges(context.store, async () => {
     const id = randomUUID(), at = new Date(context.now()).toISOString();

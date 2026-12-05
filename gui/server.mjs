@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { text as engineText } from "../engine/texts.mjs";
 import { pickFolder } from "./folder-picker.mjs";
+import { skipPrograms } from "../engine/setup-programs-session.mjs";
 
 const HOST = "127.0.0.1";
 const MAX_BODY_BYTES = 64 * 1024;
@@ -17,6 +18,10 @@ const UI_KEYS = [
   "stepOfFour", "stepOfTwo", "startSetup", "folder", "cancel", "retry", "openMap",
   "progressDone", "progressBusy", "progressTodo", "progressFail", "onMachine",
   "sessionMissing", "requestFailed", "browseUnavailable",
+  "wLocationTitle", "wCreated", "wFilled", "wJoin", "wRefused", "wInvalid", "wInvalidDetail", "wPickerFailed", "wAdditionals", "wKnowledge", "wCount",
+  "wLocalAi", "wOllamaLine", "wOllamaIncluded", "wLyraLine", "wShortcut", "wShare", "wShareHint",
+  "wModuleSecurity", "wModuleSecurityLine", "wModuleDesign", "wModuleDesignLine", "wModuleCopy", "wModuleCopyLine", "wModuleProduct", "wModuleProductLine",
+  "wPublishing", "wFileExists", "wKeep", "wReplace", "wServiceFailed", "wServiceFailedDetail", "wRunning", "wAddDevice", "wAppNotOpened", "wDownloading", "wFilesOf",
 ];
 
 function buildUi(language) {
@@ -252,10 +257,12 @@ export async function createWizardServer({
           if (step.id === "location") {
             allowedFields.add("changeFolder");
             if (step.legacy) allowedFields.add("closeLegacy");
+            // The Additionals screen answers with the installer's last request.
+            if (step.additionals) for (const key of ["modules", "lyra", "ollama", "share"]) allowedFields.add(key);
           }
           if (step.id === "service") { allowedFields.add("confirm"); allowedFields.add("conflicts"); }
           requireExactKeys(body.values, allowedFields);
-          for (const key of ["changeFolder", "closeLegacy", "attach", "migrateLegacy", "desktopShortcut", "confirm"]) {
+          for (const key of ["changeFolder", "closeLegacy", "attach", "migrateLegacy", "desktopShortcut", "confirm", "lyra", "ollama", "share"]) {
             if (Object.hasOwn(body.values, key) && typeof body.values[key] !== "boolean") throw new HttpError(400, "invalid_values", `${key} must be a boolean.`);
           }
           return activeSession.answer(body.values);
@@ -284,7 +291,8 @@ export async function createWizardServer({
       }
       if (url.pathname === "/api/v1/install" && request.method === "POST") {
         const body = await readJson(request);
-        requireExactKeys(body, new Set(["confirm", "conflicts"]));
+        requireExactKeys(body, new Set(["confirm", "conflicts", "skipPrograms"]));
+        if (body.skipPrograms !== undefined && body.skipPrograms !== true) throw new HttpError(400, "invalid_values", "skipPrograms must be true.");
         if (body.confirm !== true) throw new HttpError(400, "confirmation_required", "Installation must be confirmed.");
         if (!isPlainObject(body.conflicts ?? {})) throw new HttpError(400, "invalid_conflicts", "conflicts must be an object.");
         const result = await enqueue(async () => {
@@ -298,6 +306,8 @@ export async function createWizardServer({
             if (!choices.has(selection)) throw new HttpError(400, "conflict_unresolved", `Choose how to handle ${conflictPath}.`);
           }
           await activeSession.answer({ confirm: true, conflicts: body.conflicts ?? {} });
+          // Continue after a program could not be installed: the install goes on to the Map without it.
+          if (body.skipPrograms === true && !skipPrograms(activeSession)) throw new HttpError(409, "invalid_step", "No program is waiting for a decision.");
           const result = await activeSession.install();
           return result;
         });

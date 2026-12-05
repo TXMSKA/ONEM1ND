@@ -7,8 +7,23 @@ import { assertNoLinks, safeRelative } from './paths.mjs';
 import { parseGitStatus, publicGitRemote } from './cluster-git-data.mjs';
 import { paginate } from './projection.mjs';
 import { commitChange, commitTransaction, readBytes, revisionOf, withLocalChanges, withLocks } from './store.mjs';
+import { programOnPath } from '../program-path.mjs';
 
 function unavailable() { throw new CoreError(409, 'git_unavailable', 'Read-only Git information is unavailable.'); }
+
+// Git from PATH, never a `git.exe` in the folder it reads (program-path.mjs); none on PATH reads as Git missing.
+function nativeGit(args, settings) {
+  const program = programOnPath('git', settings.env);
+  if (!program) return Promise.reject(Object.assign(new Error('Git was not found on PATH.'), { code: 'ENOENT' }));
+  const result = Promise.withResolvers();
+  const child = execFile(program, args, { ...settings, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
+    if (error) result.reject(Object.assign(error, { stdout, stderr }));
+    else result.resolve({ stdout, stderr, code: 0 });
+  });
+  // execFile can call back on a kill error before the child actually closes.
+  const closed = new Promise(resolve => child.once('close', resolve));
+  return result.promise.finally(() => closed);
+}
 
 export async function gitRead(directory, command, options = {}) {
   const env = Object.fromEntries(Object.entries(options.env ?? process.env).filter(([key]) => !/^GIT_/i.test(key)));
@@ -20,16 +35,16 @@ export async function gitRead(directory, command, options = {}) {
     ...(options.filterConfig ?? []), ...command];
   const remaining = Math.min(30000, (options.deadline ?? Date.now() + 30000) - Date.now());
   if (remaining <= 0) unavailable();
-  const controller = new AbortController();
-  const settings = { cwd: directory, shell: false, windowsHide: true, timeout: remaining, maxBuffer: 1048576, encoding: 'utf8', env, signal: controller.signal };
+  const settings = { cwd: directory, shell: false, windowsHide: true, timeout: remaining, maxBuffer: 1048576, encoding: 'utf8', env };
   let timer;
   try {
-    const operation = options.gitRunner ? Promise.resolve(options.gitRunner('git', args, settings)) : new Promise((resolve, reject) => {
-      execFile('git', args, settings, (error, stdout, stderr) => error ? reject(Object.assign(error, { stdout, stderr })) : resolve({ stdout, stderr, code: 0 }));
-    });
-    const result = await Promise.race([operation, new Promise((_resolve, reject) => {
-      timer = setTimeout(() => { controller.abort(); reject(new CoreError(409, 'git_unavailable', 'Git did not finish within its deadline.')); }, remaining);
-    })]);
+    let result;
+    if (options.gitRunner) {
+      const controller = new AbortController();
+      result = await Promise.race([options.gitRunner('git', args, { ...settings, signal: controller.signal }), new Promise((_resolve, reject) => {
+        timer = setTimeout(() => { controller.abort(); reject(new CoreError(409, 'git_unavailable', 'Git did not finish within its deadline.')); }, remaining);
+      })]);
+    } else result = await nativeGit(args, settings);
     const code = result?.code ?? result?.status ?? 0;
     if (code !== 0 && !(options.allowMissing && code === 1)) unavailable();
     const output = result?.stdout;
@@ -40,7 +55,7 @@ export async function gitRead(directory, command, options = {}) {
     }
     return code === 1 ? null : output;
   } catch (error) {
-    if (options.allowMissing && error.code === 1) return null;
+    if (options.allowMissing && error.code === 1 && (options.gitRunner || !error.killed)) return null;
     unavailable();
   } finally {
     clearTimeout(timer);

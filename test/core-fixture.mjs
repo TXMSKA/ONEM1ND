@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+// No test of this fixture starts an installed agent program with the person's account.
+import './installed-program.mjs';
 import { CoreError } from '../engine/service/identity.mjs';
 import { servicePaths } from '../engine/service/paths.mjs';
 import { stubAclRunner } from '../engine/service/security.mjs';
